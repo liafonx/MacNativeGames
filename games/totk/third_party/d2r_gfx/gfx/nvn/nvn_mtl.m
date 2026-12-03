@@ -13808,7 +13808,10 @@ static id<MTLTexture> mip_feedback_view(id<MTLTexture> t, uint64_t serial, const
                          (unsigned long)ty, (unsigned long)t.pixelFormat, (unsigned long)first, (unsigned long)slices];
         id<MTLTexture> v = cache[key];
         if (!v) {
-            if (cache.count > 512) [cache removeAllObjects];
+            if (cache.count > 512) {   // the residency set holds each view, and a view holds its parent: retire them, or none is ever freed
+                for (id<MTLTexture> old in cache.objectEnumerator) defer_obj_release(old);
+                [cache removeAllObjects];
+            }
             v = [root newTextureViewWithPixelFormat:t.pixelFormat textureType:ty levels:NSMakeRange((NSUInteger)from, (NSUInteger)count) slices:NSMakeRange(first, slices)];
             if (!v) { RED_ONCE(100, "mip-chain feedback view failed (levels %d+%d)", from, count); return nil; }
             res_add(v); cache[key] = v;
