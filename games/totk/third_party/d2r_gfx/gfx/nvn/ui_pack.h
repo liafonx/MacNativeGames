@@ -130,6 +130,9 @@ void ui_pack_uploaded(void *pk_, const tex_t *t) {
     if (!(pk->tp_cls = tp_class(t, pk->tex))) return;
     if (!pkg_hash_guarded(t, &pk->tp_hash)) { pk->tp_cls = 0; return; }   // streaming may have taken the memory since the upload
     if (!g_tp_index) return;
+    /* A copy for a finalized serial (dead_put_note) is made again for every submission and dropped after it: its decode
+       finishes too late to be used, and a queued block would keep the copy alive (in a menu, thousands a minute). */
+    if (serial_is_dead(t->serial)) return;
     NSString *key = tp_key(pk, t);
     if (![g_tp_index containsObject:key]) return;
     g_tp_matched++;
