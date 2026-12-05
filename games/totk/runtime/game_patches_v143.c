@@ -41,6 +41,17 @@ static const Patch fps60[] = {
     {0x2db340, 0xb9400288, 0x52800028},
     {0x2db34c, 0x2a0a03f5, 0x1a9fa555},
 };
+/* 60 FPS: the event flow can release the event-skip duck at once (state 6) in the frame after its faders reach 0,
+   before a sound update has seen the duck down (state 2, faders at rest). The BGM stop on event skip (0xcfdac0) and
+   the duck query (0xd5edc0) of the sound-effect stop on event skip then never pass, and the music and sounds of the
+   skipped event play on. Both checks also take state 6: its faders are still at rest at 0, because the fader step
+   that restores them runs after these checks in the same sound update. State 2 or 6: bit 0 clear, bit 1 set. */
+static const Patch skip_stop60[] = {
+    {0xcfdae4, 0x7100093f, 0x37000049},   /* cmp w9,#2 -> tbnz w9,#0,0xcfdaec (not down) */
+    {0xcfdae8, 0x54000320, 0x37080329},   /* b.eq 0xcfdb4c -> tbnz w9,#1,0xcfdb4c (2 or 6: check the faders) */
+    {0xd5edc4, 0x7100091f, 0x37000288},   /* cmp w8,#2 -> tbnz w8,#0,0xd5ee14 (return 0) */
+    {0xd5edc8, 0x54000261, 0x36080268},   /* b.ne 0xd5ee14 -> tbz w8,#1,0xd5ee14 */
+};
 
 
 static _Atomic uint64_t *frame_step_data;
@@ -1688,6 +1699,19 @@ void runtime_game_patches(Module *m) {
         memcpy(m->base + fps60[i].off, &fps60[i].replacement, 4);
  #endif
     fprintf(stderr, "[totk] 1.4.3 60 FPS: seven verified controller instructions; original game frame-time calculation\n");
+    for (unsigned i = 0; i < sizeof skip_stop60 / sizeof *skip_stop60; i++) {
+        uint32_t word; memcpy(&word, m->base + skip_stop60[i].off, 4);
+#if TARGET_OS_IPHONE
+        if (word != skip_stop60[i].replacement) runtime_fail("1.4.3 embedded skip-stop patch mismatch");
+#else
+        if (word != skip_stop60[i].original) runtime_fail("1.4.3 skip-stop patch original instruction mismatch");
+#endif
+    }
+#if !TARGET_OS_IPHONE
+    for (unsigned i = 0; i < sizeof skip_stop60 / sizeof *skip_stop60; i++)
+        memcpy(m->base + skip_stop60[i].off, &skip_stop60[i].replacement, 4);
+#endif
+    fprintf(stderr, "[totk] 1.4.3 60 FPS: event-skip sound stop also at an immediate duck release (4 verified instructions)\n");
 }
 
 /* New display configuration object: +0x10 is display 0's canvas size, +0x508
