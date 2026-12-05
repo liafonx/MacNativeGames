@@ -28,6 +28,7 @@ static uint64_t restart(void) {
 int main(int argc, char **argv) {
     assert(argc == 2); file = argv[1]; remove(file);
     setenv("TOTK_PICTURE_MODE", file, 1);
+    screen_k = 0;   /* no screen size above 1080p until the screen-size checks set one, whatever this Mac's display is */
     output_w = 2560; output_h = 1440;
     atomic_store(&page[4], pack_size(1920, 1080)); atomic_store(&page[5], 0);
     atomic_store(&output_page, (uint8_t *)page);
@@ -104,6 +105,25 @@ int main(int argc, char **argv) {
     runtime_output_mode_set(OUTPUT_MODE_OFF); runtime_output_mode_set(OUTPUT_MODE_720P);
     float v[2]; memcpy(v, scene + 16, sizeof v); assert(v[0] == 1920 && v[1] == 1080);   /* x 1280 / 1920 by the game: 1280x720 */
     runtime_output_mode_set(OUTPUT_MODE_OFF); expect_file("off");
+
+    /* Screen size (a 3456x2234 display: 3456x1944): offered where it fits the swapchain, kept as one word. */
+    mfx_on = 0; screen_k = 216; output_w = 2560; output_h = 1440;
+    assert(!(runtime_output_modes() & 1 << OUTPUT_MODE_NATIVE_SCREEN) && !runtime_output_mode_set(OUTPUT_MODE_NATIVE_SCREEN));
+    write_file("native-screen"); assert(restart() == pack_size(2560, 1440));   /* a 2K app: the largest that fits */
+    output_w = 3840; output_h = 2160;
+    unsigned sw = 0, sh = 0;
+    assert(runtime_output_modes() & 1 << OUTPUT_MODE_NATIVE_SCREEN);
+    assert(runtime_output_native(OUTPUT_MODE_NATIVE_SCREEN, &sw, &sh) && sw == 3456 && sh == 1944);
+    assert(runtime_output_native(OUTPUT_MODE_NATIVE, &sw, &sh) && sw == 2560 && sh == 1440);
+    atomic_store(&page[4], pack_size(1920, 1080)); mfx_on = 1;   /* no MetalFX variant: picking it turns MetalFX off */
+    assert(runtime_output_mode_set(OUTPUT_MODE_NATIVE_SCREEN) && !mfx_on);
+    expect_file("native-screen");
+    assert(restart() == pack_size(3456, 1944) && !mfx_on && runtime_output_mode() == OUTPUT_MODE_NATIVE_SCREEN);
+    screen_k = 0; assert(restart() == pack_size(3840, 2160));   /* another display: the largest that fits */
+    screen_k = 240;   /* a 4K display: native 4K is that size, so no screen mode */
+    assert(!(runtime_output_modes() & 1 << OUTPUT_MODE_NATIVE_SCREEN));
+    screen_k = 160; assert(!(runtime_output_modes() & 1 << OUTPUT_MODE_NATIVE_SCREEN));   /* a 2560-wide display: 2K */
+    screen_k = 320; output_w = 5120; output_h = 2880; assert(!(runtime_output_modes() & 1 << OUTPUT_MODE_NATIVE_SCREEN));
 
     remove(file);
     printf("pass: picture mode kept between runs\n");

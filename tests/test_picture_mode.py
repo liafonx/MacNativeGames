@@ -20,7 +20,8 @@ class PictureMode(unittest.TestCase):
             build = subprocess.run(
                 [compiler, '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations', '-DTOTK_GAME_V143=1',
                  '-I' + str(ROOT / 'games/totk/third_party/d2r_gfx/gfx/nvn/include'), '-Wl,-undefined,dynamic_lookup',
-                 '-Wl,-dead_strip', str(ROOT / 'tests/picture_mode_probe.c'), '-o', str(executable)],
+                 '-Wl,-dead_strip', str(ROOT / 'tests/picture_mode_probe.c'),
+                 '-framework', 'CoreFoundation', '-framework', 'CoreGraphics', '-o', str(executable)],
                 capture_output=True, text=True, timeout=90)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
             run = subprocess.run([str(executable), str(Path(directory) / 'picture-mode.txt')],

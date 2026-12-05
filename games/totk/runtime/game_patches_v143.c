@@ -1799,10 +1799,21 @@ static int vr_big_start(unsigned *w,unsigned *h){
     fprintf(stderr,"[totk] VR: this app has no headset-shaped 4K / 6K heap overlay (build_app.py VR_BIG_SIZES); the usual sizes\n");
     return 0;
 }
-/* TOTK_OUTPUT_RES=screen (the owner's port of Breath of the Wild's, 2026-11-11): the game starts at the largest 16:9 size of the
-   main display's native mode (3456x1944 on a 3456x2234 panel). That size is the Resolution row's native size; with MetalFX
-   the row's canvas stays 2K. The swapchain is that size when its HeapDef overlay exists, else the smallest bigger one the
-   app carries (the usual native 4K one), so a stock app needs no extra overlay. 0: not "screen". */
+/* The screen size: the largest 16:9 size above 1920x1080 of the main display's native mode (3456x1944 on a 3456x2234
+   panel), a multiple of 8, 5120x2880 at most. It is 16*screen_k x 9*screen_k; 0: the display has none; -1: not asked yet. */
+static int screen_k=-1;
+static int screen_canvas(unsigned *w,unsigned *h){
+    if(screen_k<0){
+        unsigned pw,ph,k;native_screen_pixels(&pw,&ph);k=(pw/16<ph/9?pw/16:ph/9)&~7u;if(k>320)k=320;
+        screen_k=k>120?(int)k:0;
+        fprintf(stderr,"[totk] screen size: main display %ux%u (native mode) -> %ux%u\n",pw,ph,16u*screen_k,9u*screen_k);
+    }
+    if(!screen_k)return 0;
+    *w=16u*screen_k;*h=9u*screen_k;return 1;
+}
+/* TOTK_OUTPUT_RES=screen: the game starts at the screen size (the picture mode OUTPUT_MODE_NATIVE_SCREEN) whatever mode is
+   saved. The swapchain is that size when its HeapDef overlay exists, else the smallest bigger one the app carries (the
+   usual native 4K one), so a stock app needs no extra overlay. output_screen_*: the start's canvas under "screen", else 0. */
 static unsigned output_screen_w,output_screen_h;
 static int overlay_carried(unsigned w,unsigned h){
     const char *dir=getenv("TOTK_ROMFS_PATCHES_OUT");char path[4096];
@@ -1840,11 +1851,11 @@ int runtime_output_res(unsigned *w,unsigned *h){
             }
             output_full_at_start=0;
         }else if(!strcmp(e,"screen")){
-            unsigned pw,ph,k;native_screen_pixels(&pw,&ph);k=(pw/16<ph/9?pw/16:ph/9)&~7u;if(k>320)k=320;   /* 5120x2880 at most, a multiple of 8 */
-            if(k<=120){fprintf(stderr,"[totk] native size from the screen: main display %ux%u has no 16:9 size above 1920x1080; the game's own size\n",pw,ph);on=0;}
+            unsigned sw,sh;
+            if(!screen_canvas(&sw,&sh)){fprintf(stderr,"[totk] native size from the screen: the main display has no 16:9 size above 1920x1080; the game's own size\n");on=0;}
             else{
                 static const unsigned bigger[][2]={{3840,2160},{5120,2880}};
-                output_screen_w=cw=16*k;output_screen_h=ch=9*k;on=1;output_full_at_start=1;
+                output_screen_w=cw=sw;output_screen_h=ch=sh;on=1;output_full_at_start=1;
                 for(unsigned i=0;!overlay_carried(cw,ch)&&i<sizeof bigger/sizeof *bigger;i++)
                     if(bigger[i][0]>=output_screen_w&&overlay_carried(bigger[i][0],bigger[i][1])){cw=bigger[i][0];ch=bigger[i][1];}
                 if(!overlay_carried(cw,ch)){   /* no overlay of the screen size or larger (a 5K screen, a 4K-only app): the largest smaller one the app carries */
@@ -1854,7 +1865,7 @@ int runtime_output_res(unsigned *w,unsigned *h){
                     fprintf(stderr,"[totk] native size from the screen: the app carries no heap overlay for %ux%u or larger; %s\n",w0,h0,on?"the largest smaller one it carries":"the game's own size");
                     if(!on){output_screen_w=output_screen_h=0;output_full_at_start=0;}
                 }
-                fprintf(stderr,"[totk] native size from the screen: main display %ux%u (native mode) -> %ux%u, swapchain %ux%u\n",pw,ph,output_screen_w,output_screen_h,cw,ch);
+                fprintf(stderr,"[totk] native size from the screen: %ux%u, swapchain %ux%u\n",output_screen_w,output_screen_h,cw,ch);
             }
         }else{
             char tail;
@@ -1910,12 +1921,23 @@ static int picture_4k_to_5k_available(void) {
 #endif
 }
 
+/* OUTPUT_MODE_NATIVE_SCREEN's canvas, offered where it fits the swapchain and no other mode has that size (2K, 4K, 5K).
+   0 when not offered; *w and *h are then untouched. */
+static int screen_mode_canvas(unsigned *w,unsigned *h){
+    unsigned sw,sh;
+    if(vr_active()||vr_canvas_a()>0||!screen_canvas(&sw,&sh)||sw>output_w||sh>output_h)return 0;
+    uint64_t size=pack_size(sw,sh);
+    if(size==pack_size(2560,1440)||size==pack_size(3840,2160)||size==pack_size(5120,2880))return 0;
+    *w=sw;*h=sh;return 1;
+}
+
 static void picture_mode_save(uint64_t size){
     const char *path=getenv("TOTK_PICTURE_MODE");if(!path||!*path)return;
     size=std_shape(size);   /* zeldaVR: the headset-shaped canvas is named by its 16:9 size */
     extern int mfxup_output_enabled(void);
+    unsigned sw=0,sh=0;const int screen=screen_mode_canvas(&sw,&sh)&&size==pack_size(sw,sh);
     const char *mode=runtime_metalfx_5k_output()?"4k-to-5k-metalfx":mfxup_output_enabled()?(size==pack_size(2560,1440)?"native-2k-metalfx":size==pack_size(3840,2160)?"native-4k-metalfx":size==pack_size(1280,720)?"720p-metalfx":"metalfx"):
-                     size==pack_size(5760,3240)?"native-6k":size==pack_size(5120,2880)?"native-5k":size==pack_size(2560,1440)?"native-2k":
+                     screen?"native-screen":size==pack_size(5760,3240)?"native-6k":size==pack_size(5120,2880)?"native-5k":size==pack_size(2560,1440)?"native-2k":
                      size==pack_size(3840,2160)?"native-4k":size==pack_size(1280,720)?"720p":"off";
     FILE *f=fopen(path,"w");
     if(!f||fprintf(f,"%s\n",mode)<0||fclose(f)){fprintf(stderr,"[totk] picture mode: cannot write %s\n",path);return;}
@@ -1935,15 +1957,16 @@ static void picture_mode_restore(uint8_t *page){
     if(!strcmp(mode,"native-4k-metalfx")){extern void dm_gfx_set_flag(const char *,int);dm_gfx_set_flag("mfx_output",1);dm_gfx_set_flag("mfx_upscale",1);strcpy(mode,"native-4k");}
     if(!strcmp(mode,"native-6k")&&!vr_big_fits(OUTPUT_MODE_NATIVE_6K))strcpy(mode,"native-4k");   /* zeldaVR: a swapchain too small for 6K starts in 4K */
     if(!strcmp(mode,"native-6k")){w=5760;h=3240;}
+    else if(!strcmp(mode,"native-screen")&&screen_mode_canvas(&w,&h)){}
     else if(!strcmp(mode,"native-5k")&&output_w>=5120&&output_h>=2880){w=5120;h=2880;}
-    else if((!strcmp(mode,"native-5k")||!strcmp(mode,"native-4k"))&&output_w>=3840&&output_h>=2160){w=3840;h=2160;}
-    else if((!strcmp(mode,"native-5k")||!strcmp(mode,"native-4k")||!strcmp(mode,"native-2k"))&&output_w>=2560&&output_h>=1440){w=2560;h=1440;}
+    else if((!strcmp(mode,"native-5k")||!strcmp(mode,"native-screen")||!strcmp(mode,"native-4k"))&&output_w>=3840&&output_h>=2160){w=3840;h=2160;}
+    else if((!strcmp(mode,"native-5k")||!strcmp(mode,"native-screen")||!strcmp(mode,"native-4k")||!strcmp(mode,"native-2k"))&&output_w>=2560&&output_h>=1440){w=2560;h=1440;}
     else if(!strcmp(mode,"native-2k-metalfx")&&output_w>=2560&&output_h>=1440){extern void dm_gfx_set_flag(const char *,int);
         w=2560;h=1440;dm_gfx_set_flag("mfx_output",1);dm_gfx_set_flag("mfx_upscale",1);}
     else if(!strcmp(mode,"metalfx")){extern void dm_gfx_set_flag(const char *,int);dm_gfx_set_flag("mfx_output",1);dm_gfx_set_flag("mfx_upscale",1);}
     else if(!strcmp(mode,"720p")){w=1280;h=720;}
     else if(!strcmp(mode,"720p-metalfx")){extern void dm_gfx_set_flag(const char *,int);w=1280;h=720;dm_gfx_set_flag("mfx_output",1);dm_gfx_set_flag("mfx_upscale",1);}
-    else if(strcmp(mode,"off")){fprintf(stderr,"[totk] picture mode: %s holds \"%s\", not off, metalfx, native-2k, native-2k-metalfx, native-4k, native-4k-metalfx, native-5k, native-6k, 720p or 720p-metalfx; starting off\n",path,mode);return;}
+    else if(strcmp(mode,"off")){fprintf(stderr,"[totk] picture mode: %s holds \"%s\", not off, metalfx, native-2k, native-2k-metalfx, native-4k, native-4k-metalfx, native-5k, native-6k, native-screen, 720p or 720p-metalfx; starting off\n",path,mode);return;}
     atomic_store((_Atomic uint64_t *)(void *)(page+32),pack_size(w,h));
     fprintf(stderr,"[totk] picture mode: starts in %s (kept from the last run, %s)\n",mode,path);
 }
@@ -1984,6 +2007,11 @@ static void patch_output_res(Module *m){
     for(unsigned i=0;i<3;i++)memcpy(m->base+guards[i].off,words+i,4);
  #endif
     uint8_t *page=m->base+data;output_w=w;output_h=h;
+    {   /* the FPS box names this size "screen" */
+        extern void fps_overlay_set_screen_size(int,int);
+        unsigned sw=output_screen_w,sh=output_screen_h;
+        if(sw||screen_mode_canvas(&sw,&sh))fps_overlay_set_screen_size((int)sw,(int)sh);
+    }
     atomic_store((_Atomic uint64_t *)(void *)(page+32),output_full_at_start?pack_size(output_screen_w?output_screen_w:w,output_screen_w?output_screen_h:h):pack_size(1920,1080));
     atomic_store((_Atomic uint64_t *)(void *)(page+40),0);
     if(vr_active()&&!getenv("TOTK_EXPORT_IOS")){
@@ -2138,6 +2166,7 @@ int runtime_vr_render_size_set(unsigned w,unsigned h){
 int runtime_output_native(int mode,unsigned *w,unsigned *h){
     if(!output_page)return 0;
     if(vr_canvas_a()>0&&vr_big_mode(mode,w,h))return 1;   /* zeldaVR: offered in VR, maybe from the next start (vr_big_fits) */
+    if(mode==OUTPUT_MODE_NATIVE_SCREEN)return screen_mode_canvas(w,h);
     if(mode==OUTPUT_MODE_NATIVE_5K){if(output_w<5120||output_h<2880)return 0;*w=5120;*h=2880;return 1;}
     if(mode==OUTPUT_MODE_4K_TO_5K_METALFX){
         if(!picture_4k_to_5k_available())return 0;
@@ -2145,19 +2174,17 @@ int runtime_output_native(int mode,unsigned *w,unsigned *h){
     }
     if(mode==OUTPUT_MODE_NATIVE_4K){if(output_w<3840||output_h<2160)return 0;*w=3840;*h=2160;return 1;}   /* a native 4K app */
     if(mode!=OUTPUT_MODE_NATIVE&&mode!=OUTPUT_MODE_NATIVE_METALFX)return 0;
-    if(output_screen_w){   /* TOTK_OUTPUT_RES=screen: native is the screen's size, native + MetalFX the 2K canvas (a screen below 2560 wide: its own) */
-        if(mode==OUTPUT_MODE_NATIVE||output_screen_w<2560){*w=output_screen_w;*h=output_screen_h;}else{*w=2560;*h=1440;}
-        return 1;
-    }
     if(output_w>2560){*w=2560;*h=1440;return 1;}   /* a 4K app's 2K stays 2560x1440 */
     *w=output_w;*h=output_h;return 1;
 }
 int runtime_output_modes(void){
     if(vr_active()&&!getenv("TOTK_EXPORT_IOS"))return 1<<OUTPUT_MODE_NATIVE;
     if(!output_page)return 0;
+    unsigned sw,sh;
     return 1<<OUTPUT_MODE_OFF|1<<OUTPUT_MODE_METALFX|1<<OUTPUT_MODE_720P|1<<OUTPUT_MODE_720P_METALFX|1<<OUTPUT_MODE_NATIVE|1<<OUTPUT_MODE_NATIVE_METALFX|
            (output_w>=3840&&output_h>=2160?1<<OUTPUT_MODE_NATIVE_4K:0)|
            (output_w>=5120&&output_h>=2880?1<<OUTPUT_MODE_NATIVE_5K:0)|
+           (screen_mode_canvas(&sw,&sh)?1<<OUTPUT_MODE_NATIVE_SCREEN:0)|
            (picture_4k_to_5k_available()?1<<OUTPUT_MODE_4K_TO_5K_METALFX:0)|
            (vr_canvas_a()>0?1<<OUTPUT_MODE_NATIVE_4K|1<<OUTPUT_MODE_NATIVE_4K_METALFX|1<<OUTPUT_MODE_NATIVE_6K:0);
 }
@@ -2172,6 +2199,8 @@ int runtime_output_mode(void){
     if(now==pack_size(3840,2160)&&vr_canvas_a()>0&&mfxup_output_enabled())return OUTPUT_MODE_NATIVE_4K_METALFX;
     if(now==pack_size(5120,2880)&&!mfxup_output_enabled())return OUTPUT_MODE_NATIVE_5K;
     if(now==pack_size(3840,2160)&&!mfxup_output_enabled())return OUTPUT_MODE_NATIVE_4K;
+    unsigned sw,sh;
+    if(screen_mode_canvas(&sw,&sh)&&now==pack_size(sw,sh)&&!mfxup_output_enabled())return OUTPUT_MODE_NATIVE_SCREEN;
     if((unsigned)now>1920)return mfxup_output_enabled()?OUTPUT_MODE_NATIVE_METALFX:OUTPUT_MODE_NATIVE;
     return mfxup_output_enabled()?OUTPUT_MODE_METALFX:OUTPUT_MODE_OFF;
 }
@@ -2184,12 +2213,12 @@ int runtime_output_mode_set(int mode){
                 mode==OUTPUT_MODE_NATIVE_6K?"native 6K":mode==OUTPUT_MODE_NATIVE_4K?"native 4K":"4K + MetalFX",mode==OUTPUT_MODE_NATIVE_6K?"only":"in full",output_w,output_h);
         if(mode==OUTPUT_MODE_NATIVE_6K)return 1;   /* 4K: until then as large as the swapchain allows, as before */
     }
-    if(mode==OUTPUT_MODE_720P||mode==OUTPUT_MODE_720P_METALFX){w=1280;h=720;}else if(mode==OUTPUT_MODE_NATIVE||mode==OUTPUT_MODE_NATIVE_METALFX||mode==OUTPUT_MODE_NATIVE_4K||mode==OUTPUT_MODE_NATIVE_5K||mode==OUTPUT_MODE_4K_TO_5K_METALFX||mode==OUTPUT_MODE_NATIVE_4K_METALFX||mode==OUTPUT_MODE_NATIVE_6K)runtime_output_native(mode,&w,&h);
+    if(mode==OUTPUT_MODE_720P||mode==OUTPUT_MODE_720P_METALFX){w=1280;h=720;}else if(mode==OUTPUT_MODE_NATIVE||mode==OUTPUT_MODE_NATIVE_METALFX||mode==OUTPUT_MODE_NATIVE_4K||mode==OUTPUT_MODE_NATIVE_5K||mode==OUTPUT_MODE_4K_TO_5K_METALFX||mode==OUTPUT_MODE_NATIVE_4K_METALFX||mode==OUTPUT_MODE_NATIVE_6K||mode==OUTPUT_MODE_NATIVE_SCREEN)runtime_output_native(mode,&w,&h);
     output_size_set(pack_size(w,h));
     int mfx=mode==OUTPUT_MODE_METALFX||mode==OUTPUT_MODE_NATIVE_METALFX||mode==OUTPUT_MODE_NATIVE_4K_METALFX||mode==OUTPUT_MODE_720P_METALFX;
     dm_gfx_set_flag("mfx_output",mfx);dm_gfx_set_flag("mfx_upscale",mfx);
     picture_4k_to_5k_set(mode==OUTPUT_MODE_4K_TO_5K_METALFX);
-    fprintf(stderr,"[totk] picture: %s\n",mode==OUTPUT_MODE_NATIVE_6K?"native 6K":mode==OUTPUT_MODE_NATIVE_4K_METALFX?"native 4K, MetalFX to the headset":mode==OUTPUT_MODE_4K_TO_5K_METALFX?"4K, MetalFX to 5K":mode==OUTPUT_MODE_NATIVE_5K?"native 5K":mode==OUTPUT_MODE_NATIVE_4K?"native 4K":mode==OUTPUT_MODE_720P?"720p":mode==OUTPUT_MODE_720P_METALFX?"720p, MetalFX to the window":mode==OUTPUT_MODE_NATIVE_METALFX?"native 2K, MetalFX to the window":
+    fprintf(stderr,"[totk] picture: %s\n",mode==OUTPUT_MODE_NATIVE_6K?"native 6K":mode==OUTPUT_MODE_NATIVE_4K_METALFX?"native 4K, MetalFX to the headset":mode==OUTPUT_MODE_4K_TO_5K_METALFX?"4K, MetalFX to 5K":mode==OUTPUT_MODE_NATIVE_5K?"native 5K":mode==OUTPUT_MODE_NATIVE_4K?"native 4K":mode==OUTPUT_MODE_NATIVE_SCREEN?"screen size":mode==OUTPUT_MODE_720P?"720p":mode==OUTPUT_MODE_720P_METALFX?"720p, MetalFX to the window":mode==OUTPUT_MODE_NATIVE_METALFX?"native 2K, MetalFX to the window":
             mode==OUTPUT_MODE_NATIVE?"native":mode==OUTPUT_MODE_METALFX?"MetalFX 2K":"off (1080p)");
     picture_mode_save(atomic_load((_Atomic uint64_t *)(void *)(output_page+32)));
     return 1;

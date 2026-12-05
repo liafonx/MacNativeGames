@@ -13,10 +13,10 @@
                                                              gpu-keepalive.txt above the game's folder (both games);
                                                              TOTK_GPU_KEEPALIVE first (greyed out)
      resolution           slider: 720p / 1080p / 2K /        the render size; runtime_output_mode_set (game_patches*.c) with
-                          4K / 5K (what the app offers)      MetalFX's mode (OUTPUT_MODE_*) when the switch is on; 1080p is
+                          screen size / 4K / 5K (what the   MetalFX's mode (OUTPUT_MODE_*) when the switch is on; 1080p is
                                                              the start until a choice is saved (graphics-output.txt); the
                                                              window takes that size at once (settings_window_for)
-     MetalFX              switch                             the render size's MetalFX mode; greyed where it has none (5K)
+     MetalFX              switch                             the render size's MetalFX mode; greyed where it has none (5K, screen)
      upscale to           slider: window / 1920×1080 /       the flag mfx_target (gfx/nvn/mfx_target.h, nvn_mtl.m
                           2560×1440 / 3840×2160 / 5120×2880   output_upscale): only sizes larger than the render (4K: 5K
                                                              only), greyed while MetalFX is off (then no target is sent);
@@ -240,7 +240,7 @@ static void settings_window_for(int mode) {
  else if(mode==OUTPUT_MODE_NATIVE_METALFX||mode==OUTPUT_MODE_NATIVE_4K||mode==OUTPUT_MODE_NATIVE_4K_METALFX||mode==OUTPUT_MODE_NATIVE_6K){w=3840;h=2160;}
  else if(mode==OUTPUT_MODE_NATIVE_5K||mode==OUTPUT_MODE_4K_TO_5K_METALFX){w=5120;h=2880;}
  else if(mode==OUTPUT_MODE_720P){w=1280;h=720;}
- else if(mode==OUTPUT_MODE_NATIVE&&!runtime_output_native(mode,&w,&h)){w=1920;h=1080;}
+ else if((mode==OUTPUT_MODE_NATIVE||mode==OUTPUT_MODE_NATIVE_SCREEN)&&!runtime_output_native(mode,&w,&h)){w=1920;h=1080;}
  double ratio=runtime_aspect_ratio()>0?runtime_aspect_ratio():(double)w/h;
  settings_window_size(w,h,ratio);
 }
@@ -765,12 +765,13 @@ static void settings_picture_set(int mode) {   /* the mode, then the target it a
    is off). */
 static void settings_picture_rows(NSMutableArray<TOTKSettingRow *> *rows, int modes, NSString *resolution) {
  settings_mfx_wanted_sync();
- static const int order[]={OUTPUT_MODE_720P,OUTPUT_MODE_OFF,OUTPUT_MODE_NATIVE,OUTPUT_MODE_NATIVE_4K,OUTPUT_MODE_NATIVE_5K};
+ static const int order[]={OUTPUT_MODE_720P,OUTPUT_MODE_OFF,OUTPUT_MODE_NATIVE,OUTPUT_MODE_NATIVE_SCREEN,OUTPUT_MODE_NATIVE_4K,OUTPUT_MODE_NATIVE_5K};
  NSMutableArray<NSString *> *sizes=[NSMutableArray array];NSMutableArray<NSNumber *> *plains=[NSMutableArray array];
  for(unsigned i=0;i<sizeof order/sizeof *order;i++){
   int m=order[i];if(!(modes&1<<m))continue;unsigned nw=0,nh=0;runtime_output_native(m,&nw,&nh);
   [sizes addObject:m==OUTPUT_MODE_720P?@"720p":m==OUTPUT_MODE_OFF?@"1080p":
    m==OUTPUT_MODE_NATIVE_4K?settings_text("4K（3840×2160）","4K (3840×2160)"):m==OUTPUT_MODE_NATIVE_5K?settings_text("5K（5120×2880）","5K (5120×2880)"):
+   m==OUTPUT_MODE_NATIVE_SCREEN?[NSString stringWithFormat:settings_text("屏幕大小（%u×%u）","Screen size (%u×%u)"),nw,nh]:
    nw==2560&&nh==1440?settings_text("2K（2560×1440）","2K (2560×1440)"):[NSString stringWithFormat:@(TOTK_UI("原生 %u×%u","Native %u×%u")),nw,nh]];
   [plains addObject:@(m)];
  }
@@ -783,9 +784,9 @@ static void settings_picture_rows(NSMutableArray<TOTKSettingRow *> *rows, int mo
   return settings_mode_mfx(settings_mode_plain(m))>=0&&mfx_target_stops(w,h,s)>0;};
  [rows addObject:mfx];
  unsigned rw,rh;settings_mode_render(runtime_output_mode(),&rw,&rh);
- uint32_t stops[5];unsigned n=mfx_target_stops(rw,rh,stops);
+ uint32_t stops[5];unsigned n=runtime_output_mode()==OUTPUT_MODE_NATIVE_SCREEN?0:mfx_target_stops(rw,rh,stops);
  NSString *upscale=settings_text("放大到","Upscale to");
- if(!n){[rows addObject:settings_fixed(upscale,@"—")];return;}   /* 5K: nothing larger */
+ if(!n){[rows addObject:settings_fixed(upscale,@"—")];return;}   /* 5K: nothing larger; screen size: shown 1:1 */
  NSMutableArray<NSString *> *names=[NSMutableArray array];NSMutableArray<NSNumber *> *values=[NSMutableArray array];
  for(unsigned i=0;i<n;i++){unsigned w,h;mfx_target_unpack(stops[i],&w,&h);
   [names addObject:stops[i]?[NSString stringWithFormat:@"%u×%u",w,h]:settings_text("窗口","Window")];[values addObject:@((int)stops[i])];}

@@ -40,6 +40,8 @@ static const Glyph FONT[] = {
 /* The settings panel's overlay choice (key 1 opens it, runtime/frontend.m): all, FPS full information, minimal (FPS only)
    or off. */
 static _Atomic int g_hud_mode = HUD_MODE_ALL;
+static _Atomic int g_screen_w, g_screen_h;   // fps_overlay_set_screen_size; 0 = none
+void fps_overlay_set_screen_size(int w, int h) { atomic_store(&g_screen_w, w); atomic_store(&g_screen_h, h); }
 /* TOTK_HUD_MODE=<HUD_MODE_*> starts on that mode: the iPhone / iPad's choice (the Settings pane's and Advanced's
    "性能信息" row, games/totk/ios; user 2026-11-20: "进阶 可以选 fps格式 比如 关闭"), as the Mac's graphics-overlay.txt. */
 static pthread_once_t g_hud_once = PTHREAD_ONCE_INIT;
@@ -199,10 +201,12 @@ void fps_overlay_text(const fps_overlay_info *info, char *text, size_t n) {
     else res = info->big == 3 ? "  5K" : info->big == 2 ? "  4K" : "";   // upstream's native 4K / 5K labels (no "2K": the size above says it)
     snprintf(text, n, "FPS %s%s  %s%s%s%s", fps, gen, ss, sc, info->mfx ? TOTK_UI("  MetalFX已开启", "  MetalFX on") : "", res);
 #elif defined(TOTK_FPS_SCREEN_LABEL)   // set by games/totk/Makefile's GFX_FLAGS: the other games keep the plain "2K"
-    // Local patch 0041 (owner 2026-11-17): "2K" only at 2560x1440; a larger output of TOTK_OUTPUT_RES=screen says "screen".
+    // "2K" only at 2560x1440; "screen" at the screen size (fps_overlay_set_screen_size), and at another larger output of
+    // TOTK_OUTPUT_RES=screen.
     const char *e = getenv("TOTK_OUTPUT_RES");
     const char *big = info->big == 3 ? "  5K" : info->big == 2 ? "  4K" : !info->big ? "" :
-                      info->screen_w == 2560 && info->screen_h == 1440 ? "  2K" : e && !strcmp(e, "screen") ? "  screen" : "";
+                      info->screen_w == 2560 && info->screen_h == 1440 ? "  2K" :
+                      (info->screen_w == atomic_load(&g_screen_w) && info->screen_h == atomic_load(&g_screen_h)) || (e && !strcmp(e, "screen")) ? "  screen" : "";
     snprintf(text, n, "FPS %s%s  %s%s%s%s", fps, gen, ss, sc, info->mfx ? TOTK_UI("  MetalFX已开启", "  MetalFX on") : "", big);
 #else
     snprintf(text, n, "FPS %s%s  %s%s%s%s", fps, gen, ss, sc, info->mfx ? TOTK_UI("  MetalFX已开启", "  MetalFX on") : "", info->big == 3 ? "  5K" : info->big == 2 ? "  4K" : info->big ? "  2K" : "");
