@@ -5,8 +5,8 @@ geometry stage's and our own passes'.
 
 A Metal call that makes a library or a pipeline may stand only in
 - the counted makers (nvn_mtl.m mtl_counted_*), which add to the counts themselves;
-- the game's own paths, counted where they are called: lib_from_file / totk_msl_library (shader_get, the variants'
-  statistics), pso_new (pso_get), cs_new_ (the dispatch), mtk_build (mtk_pso);
+- the game's own paths, counted where they are called: lib_from_file / totk_msl_library / totk_game_msl_library (both
+  through msl_library_with; shader_get, the variants' statistics), pso_new (pso_get), cs_new_ (the dispatch), mtk_build (mtk_pso);
 - a probe (a function or file named so): tests, never a frame.
 Anything else fails here, so a new pass cannot be left out again."""
 from pathlib import Path
@@ -21,7 +21,7 @@ FUNCTION = re.compile(r'^(?:static\s+|inline\s+)*[A-Za-z_][\w<>\s\*]*?\b(\w+)\s*
 COUNTED_MAKERS = {'mtl_counted_library', 'mtl_counted_render', 'mtl_counted_compute'}
 # par4_make (nvn_pso4_build.h, the Metal 4 pipeline archive, 2026-11-17): the pipeline pso_new / cs_new_ are making, taken
 # from the archive or compiled by the period's compiler; reached only from those two, so it is counted with them
-GAME_PATHS = {'lib_from_file', 'totk_msl_library', 'pso_new', 'cs_new_', 'mtk_build', 'par4_make'}
+GAME_PATHS = {'lib_from_file', 'totk_msl_library', 'msl_library_with', 'pso_new', 'cs_new_', 'mtk_build', 'par4_make'}
 # par4_capture_chunk_n: a period of the archive whose file could not be written is compiled again in halves, and one
 # dropped after a compiler service death is compiled again whole, on the archive's own queue (par4_write -> par4_resplit /
 # par4_recapture); the frame that first made each of those pipelines counted it

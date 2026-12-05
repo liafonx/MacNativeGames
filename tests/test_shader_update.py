@@ -151,6 +151,7 @@ class ExpressUpdateBringsTheNewestList(unittest.TestCase):
         libs = self.tmp / 'ShaderData.bundle/shader-libs'
         libs.mkdir(parents=True)
         (libs / 'abc.metallib').write_bytes(b'lib')
+        (libs / 'compiler.txt').write_text(self.ur.build_app.shader_lib_identity('fake 1', 'v143'))   # this math rule
         (res / 'build/shader-libs').symlink_to(libs)
         tree = self.tmp / 'work/totk'
         with mock.patch.object(self.ur.build_app, 'romfs_mismatch', return_value='there is none'), \
@@ -158,13 +159,27 @@ class ExpressUpdateBringsTheNewestList(unittest.TestCase):
             self.ur.work_files_from_app(tree, app, 'v143', self.tmp / 'logs')
         self.assertEqual((tree / 'rewritten/v143/main.patched.bin').read_bytes(), b'the rewritten main module')
         adopt.assert_called_once_with(tree, app, 'v143', tree / 'extracted/v143/romfs', self.tmp / 'logs')
-        self.assertEqual((tree / 'build/shader-libs/abc.metallib').read_bytes(), b'lib')
+        self.assertEqual((self.ur.build_app.shader_lib_folder(tree, 'v143') / 'abc.metallib').read_bytes(), b'lib')
         # a module that is not the one the game data names is never taken
         module.write_bytes(b'another module')
         (tree / 'rewritten/v143/main.patched.bin').unlink()
         with mock.patch.object(self.ur.build_app, 'romfs_mismatch', return_value=None):
             self.ur.work_files_from_app(tree, app, 'v143', self.tmp / 'logs')
         self.assertFalse((tree / 'rewritten/v143/main.patched.bin').exists())
+
+    def test_check_shaders_takes_the_app_s_libraries_before_it_compiles(self):
+        order = mock.Mock()
+        ba, ur = order.ba, order.ur
+        ba.recorded_work_folder.return_value = (self.tmp / 'work', 'recorded')
+        ba.step_shader_libs.side_effect = RuntimeError('stop')
+        found = {'game': 'totk', 'version': 'v143', 'new_shaders': 1, 'new_pipelines': 0}
+        with mock.patch.object(su, 'tools', return_value=(ba, ur)), mock.patch.object(su, 'check', return_value=found), \
+                mock.patch.object(su, 'can_translate', return_value=''), mock.patch.object(su, 'say'), \
+                self.assertRaisesRegex(RuntimeError, 'stop'):
+            su.update(self.tmp / 'Game.app', self.tmp / 'list.tsv')
+        calls = [c[0] for c in order.mock_calls]
+        self.assertLess(calls.index('ur.adopt_app_libs'), calls.index('ba.step_shader_libs'))
+        ur.adopt_app_libs.assert_called_once_with(self.tmp / 'work/totk', self.tmp / 'Game.app', 'v143')
 
     def test_the_update_uses_that_list_for_shaders_lists_and_pipelines(self):
         text = (REPO / 'update_runtime.py').read_text()

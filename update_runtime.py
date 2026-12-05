@@ -221,7 +221,7 @@ def make_seed(tree, work, game, version, logs, env, shader_list=None, *, app=Non
     else:
         build_app.step_shaders(tree, logs, version=version, shader_list=shader_list)
     if app is not None:
-        adopt_app_libs(tree, app)
+        adopt_app_libs(tree, app, version)
     build_app.step_shader_libs(tree, logs, version=version)
     build_app.build_warm_tool(tree, logs, env)
 
@@ -232,11 +232,12 @@ def app_shader_folder(app, name):
     return folder if folder.is_dir() else None
 
 
-def adopt_app_libs(tree, app):
+def adopt_app_libs(tree, app, version):
     """The app's compiled shader libraries into a work folder that has none: they are the ones the app runs now, each
-    named by its source's SHA-256, so step_shader_libs compiles only the shaders that have none yet."""
-    libs, found = tree / 'build/shader-libs', app_shader_folder(app, 'shader-libs')
-    if found and not libs.exists():
+    named by its source's SHA-256, so step_shader_libs compiles only the shaders that have none yet. Libraries of another
+    math rule (lib_rule_stale) stay out: step_shader_libs would compile them all again."""
+    libs, found = build_app.shader_lib_folder(tree, version), app_shader_folder(app, 'shader-libs')
+    if found and not libs.exists() and not lib_rule_stale(app, version):
         build_app.copy_tree(found, libs)
         say(f'   the app\'s {sum(1 for _ in libs.glob("*.metallib")):,} compiled shader libraries taken into the work folder ({libs})')
 
@@ -257,7 +258,7 @@ def adopt_app_seed(tree, app, version):
     seed.parent.mkdir(parents=True, exist_ok=True)
     build_app.copy_tree(found, seed)
     say(f'   the app\'s startup shader seed taken into the work folder ({seed})')
-    adopt_app_libs(tree, app)
+    adopt_app_libs(tree, app, version)
 
 
 def missing_shader_libs(app, refused=frozenset()):
@@ -280,6 +281,21 @@ def missing_shader_libs(app, refused=frozenset()):
     libs = app_shader_folder(app, 'shader-libs')
     have = {p.stem for p in libs.glob('*.metallib')} if libs else set()
     return sum(1 for digest in set(named) if digest not in have and digest not in refused)
+
+
+def lib_rule_stale(app, version):
+    """The app's compiled shader libraries follow another math rule than this repository compiles for `version`
+    (build_app.frag_math_rule; the id is in the libraries' stamp, compiler.txt in the shader data bundle). An app
+    without the stamp compiled every library with safe math."""
+    libs = app_shader_folder(app, 'shader-libs')
+    if libs is None or not any(libs.glob('*.metallib')):
+        return False
+    try:
+        words = (libs / 'compiler.txt').read_text().split()
+    except OSError:
+        words = []
+    have = next((w.split('=', 1)[1] for w in words if w.startswith('math-rule=')), None)
+    return have != build_app.frag_math_rule(version)
 
 
 def no_compiler_warning(gaps):
@@ -333,7 +349,7 @@ def work_files_from_app(tree, app, version, logs):
         folder = tree / f'extracted/{version}/romfs'
         if build_app.romfs_mismatch(folder, VERSIONS[version], need_pass=True):
             build_app.adopt_game_data(tree, app, version, folder, logs)
-        adopt_app_libs(tree, app)
+        adopt_app_libs(tree, app, version)
     except (OSError, BuildError) as e:
         say(f'   the work folder\'s game files were not taken from the app: {e}')
 
@@ -381,7 +397,9 @@ def migrate_shader_data(tmp, version, logs, work, bundle_id):
     (signed in the work folder, about a minute); later updates move it from app to app."""
     res = tmp / 'Contents/Resources/totk/build'
     bundle = work / f'build/shader-bundles/migrated/ShaderData-{version}.bundle'
-    build_app.seal_shader_bundle(bundle, res / 'shader-seed', sorted((res / 'shader-libs').glob('*.metallib')), version, logs, bundle_id)
+    stamp = res / 'shader-libs/compiler.txt'
+    build_app.seal_shader_bundle(bundle, res / 'shader-seed', sorted((res / 'shader-libs').glob('*.metallib')), version, logs, bundle_id,
+                                 stamp if stamp.is_file() else None)
     (tmp / 'Contents/Helpers').mkdir(parents=True, exist_ok=True)
     bundle.rename(tmp / 'Contents/Helpers' / bundle.name)   # the seed's pipelines-* stay out: mac_pipelines makes build/pipelines
     build_app.link_shader_data(tmp, tmp / 'Contents/Resources/totk', bundle.name)
@@ -756,10 +774,13 @@ def plan(app, work=None):
         return result('fast', reason, **shown)
     reason = 'the code modules, game data and startup shaders fit this repository: only the runtime is rebuilt'
     compiler = build_app.metal_compiler()
-    gaps = missing_shader_libs(app, build_app.refused_shader_libs(folder / 'totk', compiler[1]) if compiler else frozenset())
+    gaps = missing_shader_libs(app, build_app.refused_shader_libs(folder / 'totk', compiler[1], version) if compiler else frozenset())
     if gaps:   # main(): an express update completes them with a compiler at hand (after PR #2297)
         reason += (f'; {gaps:,} startup shaders have no compiled library, which it compiles' if compiler
                    else f'; {gaps:,} startup shaders have no compiled library and stay so: {build_app.NO_METAL_COMPILER}')
+    if lib_rule_stale(app, version):   # main() compiles them again, as it completes gaps
+        reason += ('; its compiled shader libraries follow another math rule, so it compiles them again' if compiler
+                   else f'; its compiled shader libraries follow another math rule and stay so: {build_app.NO_METAL_COMPILER}')
     return result('express', reason, **shown, shader_lib_gaps=gaps or 0)
 
 
@@ -897,12 +918,15 @@ def main(argv):
     # startup shaders of the app's seed without a compiled library (a seed made without a compiler), less those this
     # compiler refused before: an express update with a compiler completes them as --shader-libs does, so no player
     # needs to know that option (after PR #2297)
-    refused = build_app.refused_shader_libs(tree, compiler[1]) if compiler else frozenset()
+    refused = build_app.refused_shader_libs(tree, compiler[1], version) if compiler else frozenset()
     gaps = None if (translate or stale) else missing_shader_libs(app, refused)
-    complete = args.shader_libs or bool(gaps and compiler)
+    # libraries of another math rule (nvn_frag_math.h): compiled again the same way; step_shader_libs sees their stamp
+    rule = bool(compiler) and not (translate or stale) and lib_rule_stale(app, version)
+    complete = args.shader_libs or bool(gaps and compiler) or rule
     if complete:
         say('completing the compiled shader libraries of the app\'s startup seed (only the shaders without one are compiled'
-            + (f'; {gaps:,} have none)' if gaps else ')'))
+            + (f'; {gaps:,} have none' if gaps else '')
+            + ('; the app\'s libraries follow another math rule, so all are compiled again)' if rule else ')'))
         adopt_app_seed(tree, app, version)
         build_app.step_shader_libs(tree, logs, version=version, required=True)
         translate = True

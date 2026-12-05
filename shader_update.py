@@ -212,6 +212,7 @@ def update(app, listfile, work=None):
             ba.step_shaders_botw(tree, folder / 'botw', logs, version=version, shader_list=listfile)
         else:
             ba.step_shaders(tree, logs, version=version, shader_list=listfile)
+        ur.adopt_app_libs(tree, app, version)   # a work folder without libraries of this rule: only the new shaders compile
         ba.step_shader_libs(tree, logs, version=version)
     say(f'assembling the updated app next to {app.name}')
     tmp = app.with_name(app.name + '.partial')

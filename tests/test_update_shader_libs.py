@@ -30,6 +30,7 @@ class AdoptAppSeed(unittest.TestCase):
         (bundle / 'shader-seed/a_b.metal').write_text('// a')
         (bundle / 'shader-libs').mkdir()
         (bundle / 'shader-libs' / ('a' * 64 + '.metallib')).write_bytes(b'lib a')
+        (bundle / 'shader-libs/compiler.txt').write_text(build_app.shader_lib_identity('fake 1', 'v143'))
         build = self.app / 'Contents/Resources/totk/build'   # the links the game reads them by (link_shader_data)
         build.mkdir(parents=True)
         for name in build_app.SHADER_DATA:
@@ -44,14 +45,19 @@ class AdoptAppSeed(unittest.TestCase):
         seed = self.tree / 'build/shader-seed/v143'
         self.assertFalse(seed.is_symlink())
         self.assertEqual(sorted(p.name for p in seed.iterdir()), ['a_b.metal', 'seed-manifest.json'])
-        self.assertEqual((self.tree / 'build/shader-libs' / ('a' * 64 + '.metallib')).read_bytes(), b'lib a')
+        self.assertEqual((build_app.shader_lib_folder(self.tree, 'v143') / ('a' * 64 + '.metallib')).read_bytes(), b'lib a')
+
+    def test_libraries_of_another_math_rule_stay_out(self):   # step_shader_libs would compile them all again
+        (self.app / 'Contents/Helpers/ShaderData-v143.bundle/Contents/Resources/shader-libs/compiler.txt').unlink()
+        self.adopt()
+        self.assertFalse(build_app.shader_lib_folder(self.tree, 'v143').exists())
 
     def test_another_seed_in_the_work_folder_is_replaced_and_its_libraries_kept(self):
         old = self.tree / 'build/shader-seed/v143'
         old.mkdir(parents=True)
         (old / 'old_b.metal').write_text('// old')
         old.with_name('v143.verified.json').write_text('{}')
-        libs = self.tree / 'build/shader-libs'
+        libs = build_app.shader_lib_folder(self.tree, 'v143')
         libs.mkdir(parents=True)
         (libs / ('b' * 64 + '.metallib')).write_bytes(b'work lib')
         self.adopt()
@@ -202,8 +208,21 @@ class ShaderLibsRoute(FakeApp):
         refused = frozenset({'r' * 64})
         with mock.patch.object(build_app, 'refused_shader_libs', return_value=refused) as asked:
             steps, tree = self.route()
-        asked.assert_called_once_with(tree, COMPILER[1])
+        asked.assert_called_once_with(tree, COMPILER[1], 'v143')
         self.assertEqual(update_runtime.missing_shader_libs.call_args.args, (self.app.resolve(), refused))
+
+    def test_a_plain_update_compiles_libraries_of_another_math_rule(self):   # a complete set from before the rule
+        with mock.patch.object(update_runtime, 'lib_rule_stale', return_value=True):
+            steps, tree = self.route()
+        steps.adopt_app_seed.assert_called_once_with(tree, self.app.resolve(), 'v143')
+        self.assertTrue(steps.step_shader_libs.call_args.kwargs['required'])
+        steps.make_seed.assert_not_called()
+
+    def test_without_a_compiler_libraries_of_another_rule_stay(self):
+        with mock.patch.object(update_runtime, 'lib_rule_stale', return_value=True):
+            steps, _ = self.route(compiler=None)
+        steps.adopt_app_seed.assert_not_called()
+        steps.step_shader_libs.assert_not_called()
 
     def test_without_a_compiler_a_plain_update_leaves_them(self):
         steps, _ = self.route(gaps=15994, compiler=None)
@@ -257,6 +276,34 @@ class MissingShaderLibs(unittest.TestCase):
         self.assertIsNone(update_runtime.missing_shader_libs(app))
 
 
+class LibRuleStale(unittest.TestCase):
+    """The math rule of the app's libraries (their stamp in the shader data bundle) against this repository's rule for
+    the version (build_app.frag_math_rule): a complete set compiled before the rule is stale for TOTK 1.4.3."""
+    def app(self, stamp, libs=('a' * 64,)):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        app = fake_app_with_seed(Path(tmp.name), {'k1_v.metal': 'a' * 64}, libs)
+        if stamp is not None:
+            (app / 'Contents/Resources/totk/build/shader-libs/compiler.txt').write_text(stamp)
+        return app
+
+    def test_old_stamp(self):
+        app = self.app('Apple metal 1 -fmetal-math-mode=safe')
+        self.assertEqual(update_runtime.missing_shader_libs(app), 0)
+        self.assertTrue(update_runtime.lib_rule_stale(app, 'v143'))
+        self.assertFalse(update_runtime.lib_rule_stale(app, 'botw190'))
+
+    def test_this_rule(self):
+        app = self.app(build_app.shader_lib_identity('Apple metal 1', 'v143'))
+        self.assertFalse(update_runtime.lib_rule_stale(app, 'v143'))
+        self.assertTrue(update_runtime.lib_rule_stale(app, 'v121'))
+
+    def test_no_stamp_or_no_libraries(self):
+        self.assertTrue(update_runtime.lib_rule_stale(self.app(None), 'v143'))
+        self.assertFalse(update_runtime.lib_rule_stale(self.app(None), 'botw190'))
+        self.assertFalse(update_runtime.lib_rule_stale(self.app(None, libs=()), 'v143'))
+
+
 class PlanSaysIt(unittest.TestCase):
     """plan() (MNG Launcher picks the update by it) says before the update starts what the update does about the
     libraries: an express update compiles the missing ones, or leaves them without a compiler; a fast update without a
@@ -300,6 +347,12 @@ class PlanSaysIt(unittest.TestCase):
         found = self.plan(gaps=15994, compiler=None)
         self.assertEqual(found['kind'], 'express')
         self.assertIn('MetalToolchain', found['reason'])
+
+    def test_express_compiles_libraries_of_another_math_rule(self):
+        with mock.patch.object(update_runtime, 'lib_rule_stale', return_value=True):
+            found = self.plan(gaps=0, compiler=COMPILER)
+        self.assertEqual(found['kind'], 'express')
+        self.assertIn('another math rule, so it compiles them again', found['reason'])
 
     def test_fast_without_a_compiler_names_the_toolchain(self):
         found = self.plan(gaps=None, compiler=None, stale=True)

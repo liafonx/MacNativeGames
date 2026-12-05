@@ -1421,6 +1421,90 @@ def metal_compiler():
 
 # The options of totk_precise_opts() in nvn_mtl.m: the translated shaders need exactly rounded float arithmetic.
 METAL_FLAGS = ['-fmetal-math-mode=safe']
+# Tears of the Kingdom 1.4.3: the fragment shaders that the rule of nvn_frag_math.h allows compile with relaxed math
+# (totk_relaxed_opts() in nvn_mtl.m). This is that rule line for line, so a library compiled here is the one the
+# runtime would compile; tests/frag_math_cases.txt checks both copies. Its id goes into the library stamp.
+METAL_FLAGS_RELAXED = ['-fmetal-math-mode=relaxed']
+FRAG_MATH_RULE = 'frag-relaxed-1'   # TOTK_FRAG_MATH_RULE
+FRAG_MATH_RELAXED, FRAG_MATH_NOT_FRAGMENT, FRAG_MATH_DEPTH, FRAG_MATH_ULP_STEP = range(4)
+
+
+def frag_math_rule(version):
+    """The relaxed-math rule that the libraries of `version` follow, or None: every library compiles with safe math."""
+    return FRAG_MATH_RULE if version == 'v143' else None
+
+
+def _fm_entry(s, kind):
+    return s.startswith(kind) or b'\n' + kind in s
+
+
+def _fm_int_type(t):
+    if t.startswith(b'u'):
+        t = t[1:]
+    return any(t == k or (len(t) == len(k) + 1 and t.startswith(k) and t[-1:] in (b'2', b'3', b'4'))
+               for k in (b'int', b'short', b'long', b'char'))
+
+
+def _fm_ulp_step(s):
+    n, i = len(s), 0
+    while (i := s.find(b'as_type<', i)) >= 0:
+        e = s.find(b'>', i + 8)
+        e = n if e < 0 else e
+        i += 1
+        if e + 1 >= n or s[e + 1] != 0x28 or not _fm_int_type(s[i + 7:e]):
+            continue
+        j, depth = e + 2, 0
+        while j < n:
+            if s[j] == 0x28:
+                depth += 1
+            elif s[j] == 0x29:
+                if not depth:
+                    break
+                depth -= 1
+            j += 1
+        if j >= n:
+            return False
+        j += 1
+        while j < n and s[j] == 0x20:
+            j += 1
+        if j >= n or s[j] not in b'+-':
+            continue
+        j += 1
+        while j < n and s[j] == 0x20:
+            j += 1
+        j += j < n and s[j] == 0x28
+        j += j < n and s[j] == 0x2d
+        d0, v = j, 0
+        while j < n and 0x30 <= s[j] <= 0x39 and j - d0 < 6:
+            v, j = v * 10 + s[j] - 0x30, j + 1
+        if j == d0 or (j < n and (s[j] == 0x2e or 0x30 <= s[j] <= 0x39)):
+            continue
+        if v <= 16:
+            return True
+    return False
+
+
+def frag_math_verdict(msl):
+    """FRAG_MATH_RELAXED when the MSL (bytes) of one library may compile with relaxed math, else why it stays safe."""
+    if not _fm_entry(msl, b'fragment ') or _fm_entry(msl, b'vertex ') or _fm_entry(msl, b'kernel '):
+        return FRAG_MATH_NOT_FRAGMENT
+    if b'[[depth(' in msl:
+        return FRAG_MATH_DEPTH
+    return FRAG_MATH_ULP_STEP if _fm_ulp_step(msl) else FRAG_MATH_RELAXED
+
+
+def shader_lib_identity(compiler, version):
+    """The stamp of the libraries (compiler.txt in shader_lib_folder): the compiler, its flags and the math rule of `version`."""
+    rule = frag_math_rule(version)
+    return ' '.join([compiler, *METAL_FLAGS, *([f'math-rule={rule}'] if rule else [])])
+
+
+def shader_lib_folder(tree, version):
+    """The work folder's compiled libraries of `version`: build/shader-libs-<rule> for a version with a math rule
+    (frag_math_rule), else build/shader-libs. Builds of another rule share the work folder, so each rule keeps its own set
+    (about 0.9 GB) instead of compiling all 29,000 libraries again at each switch."""
+    rule = frag_math_rule(version)
+    return tree/'build'/(f'shader-libs-{rule}' if rule else 'shader-libs')
 # Adapted from stan69b/nxnative oot-clean 56b73f21 (seedds, MIT); see THIRD_PARTY_NOTICES.md.
 METAL_BRACKET_LIMIT = 256
 _BRACKETS = bytes.maketrans(b'([{)]}', b'((()))')
@@ -1464,15 +1548,16 @@ NO_METAL_COMPILER = ('no Metal shader compiler was found: it comes with an Xcode
                      'DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer (its path)')
 
 
-REFUSED_LIBS = 'refused.json'   # build/shader-libs/: the digests the compiler of compiler.txt did not compile
+REFUSED_LIBS = 'refused.json'   # shader_lib_folder(): the digests the compiler of compiler.txt did not compile
 
 
-def refused_shader_libs(tree, compiler):
+def refused_shader_libs(tree, compiler, version):
     """The startup shaders (by their source's SHA-256) the Metal compiler `compiler` (metal_compiler()'s second item)
-    refused in the work folder's last step_shader_libs; empty when another compiler made those libraries or none did."""
-    libs = tree/'build/shader-libs'
+    refused in the work folder's last step_shader_libs of `version`'s rule; empty when another compiler or rule made
+    those libraries or none did."""
+    libs = shader_lib_folder(tree, version)
     try:
-        if (libs/'compiler.txt').read_text() != ' '.join([compiler, *METAL_FLAGS]):
+        if (libs/'compiler.txt').read_text() != shader_lib_identity(compiler, version):
             return frozenset()
         return frozenset(json.loads((libs/REFUSED_LIBS).read_text()))
     except (OSError, ValueError, TypeError):
@@ -1495,10 +1580,11 @@ def step_shader_libs(tree, logs, *, version='v0', required=False):
             "go into Metal's cache for the app's location at the end of the build instead; moving the app makes them cold again")
         return
     metal, compiler, metal_env = found
-    libs = tree/'build/shader-libs'
+    libs = shader_lib_folder(tree, version)
     stamp = libs/'compiler.txt'
-    identity = ' '.join([compiler, *METAL_FLAGS])
-    if stamp.is_file() and stamp.read_text() != identity:
+    identity, rule = shader_lib_identity(compiler, version), frag_math_rule(version)
+    # with a math rule, libraries without a stamp are of an unknown rule
+    if (stamp.read_text() != identity) if stamp.is_file() else (rule and libs.is_dir()):
         shutil.rmtree(libs)
     libs.mkdir(parents=True, exist_ok=True)
     stamp.write_text(identity)
@@ -1518,6 +1604,8 @@ def step_shader_libs(tree, logs, *, version='v0', required=False):
         digest, src = item
         partial = libs/f'{digest}.partial'
         flags = metal_flags(src) if ns2_game(version) else METAL_FLAGS
+        if rule and frag_math_verdict(src.read_bytes()) == FRAG_MATH_RELAXED:
+            flags = METAL_FLAGS_RELAXED
         r = subprocess.run([metal, *flags, '-o', partial, src], capture_output=True, text=True, env=metal_env)
         if r.returncode:
             partial.unlink(missing_ok=True)
@@ -2046,14 +2134,14 @@ def check_seed(tree, version, *, game='totk'):
 def shader_libs_of(tree, version, report):
     """The compiled libraries the app carries: the startup shaders' (step_shader_libs, named in the seed's manifest) and
     the recorded variants' (variants-<version>.json)."""
-    libs = []
+    libs, folder = [], shader_lib_folder(tree, version)
     for src in sorted((tree/f'build/shader-seed/{version}').glob('*.metal')):   # each named in the manifest, its hash checked
-        lib = tree/f'build/shader-libs/{report["files"][src.name]}.metallib'
+        lib = folder/f'{report["files"][src.name]}.metallib'
         if lib.is_file():
             libs.append(lib)
-    listed = tree/f'build/shader-libs/variants-{version}.json'
+    listed = folder/f'variants-{version}.json'
     for digest in json.loads(listed.read_text()) if listed.is_file() else []:
-        lib = tree/f'build/shader-libs/{digest}.metallib'
+        lib = folder/f'{digest}.metallib'
         if len(digest) == 64 and all(c in '0123456789abcdef' for c in digest) and lib.is_file() and lib not in libs:
             libs.append(lib)
     return libs
@@ -2076,8 +2164,10 @@ def shader_bundle(tree, version, logs, *, game='totk', bundle_id=BUNDLE_ID):
     bundle = tree/f'build/shader-bundles/ShaderData-{version}.bundle'
     stamp = bundle.with_name(bundle.name + '.json')
     files = sorted(p for p in seed.iterdir() if p.is_file())
+    lib_stamp = shader_lib_folder(tree, version)/'compiler.txt'   # the same names compiled again (another compiler or math rule)
     want = dict(format=1, seed=hashlib.sha256(''.join(f'{p.name} {p.stat().st_size} {p.stat().st_mtime_ns}\n' for p in files).encode()).hexdigest(),
-                libs=hashlib.sha256(''.join(f'{p.name}\n' for p in libs).encode()).hexdigest())
+                libs=hashlib.sha256(''.join(f'{p.name}\n' for p in libs).encode()).hexdigest(),
+                stamp=lib_stamp.read_text() if lib_stamp.is_file() else '')
     try:
         have = json.loads(stamp.read_text()) if (bundle / 'Contents/_CodeSignature/CodeResources').is_file() else None
     except (OSError, ValueError):
@@ -2087,16 +2177,19 @@ def shader_bundle(tree, version, logs, *, game='totk', bundle_id=BUNDLE_ID):
     say('4/4 app: the shader data bundle is made again: ' + (
         'there is none in this work folder' if have is None else
         'files of the startup shader seed changed' if have.get('seed') != want['seed'] else
-        'the list of shader libraries changed' if have.get('libs') != want['libs'] else 'its record is of another format'))
+        'the list of shader libraries changed' if have.get('libs') != want['libs'] else
+        'the libraries were compiled again (compiler or math rule)' if have.get('stamp') != want['stamp'] else
+        'its record is of another format'))
     stamp.unlink(missing_ok=True)
-    seal_shader_bundle(bundle, seed, libs, version, logs, bundle_id)
+    seal_shader_bundle(bundle, seed, libs, version, logs, bundle_id, lib_stamp if lib_stamp.is_file() else None)
     stamp.write_text(json.dumps(want))
     return bundle
 
 
-def seal_shader_bundle(bundle, seed, libs, version, logs, bundle_id):
+def seal_shader_bundle(bundle, seed, libs, version, logs, bundle_id, lib_stamp=None):
     """A ShaderData bundle at `bundle` from the seed folder and the library files, signed and checked. The Mac's pipeline
-    files an older app kept in its seed (pipelines-*) stay out: build/pipelines holds them now."""
+    files an older app kept in its seed (pipelines-*) stay out: build/pipelines holds them now. lib_stamp: the libraries'
+    compiler.txt, which the game logs and update_runtime.py checks (the math rule they were compiled with)."""
     say('4/4 app: signing the startup shaders once (about a minute; later builds and updates reuse them)')
     tmp = bundle.with_name(bundle.name + '.partial')
     if tmp.exists():
@@ -2108,6 +2201,8 @@ def seal_shader_bundle(bundle, seed, libs, version, logs, bundle_id):
     (res / 'shader-libs').mkdir(parents=True, exist_ok=True)
     for lib in libs:
         clone(lib, res / 'shader-libs' / lib.name)
+    if lib_stamp:
+        shutil.copyfile(lib_stamp, res / 'shader-libs/compiler.txt')
     import plistlib
     (tmp / 'Contents/Info.plist').write_bytes(plistlib.dumps(dict(
         CFBundleIdentifier=f'{bundle_id}.shaders.{version}', CFBundleName='Startup shaders', CFBundlePackageType='BNDL',
@@ -2846,6 +2941,8 @@ def mac_pipelines(tree, res, version, logs, installed=None, mac_gpus=None):
     # while a shader was compiled from source may not match the function its offline library holds (a wrong file is a
     # miss, totk_pipeline_archive.h), so a new library set checks the archive against them (TOTK_PAR_RECHECK).
     libs = ''.join(f'{p.name}\n' for p in sorted((build / 'shader-libs').glob('*.metallib'))).encode()
+    lib_stamp = build / 'shader-libs/compiler.txt'   # the same names compiled again (another compiler or math rule)
+    libs += lib_stamp.read_bytes() if lib_stamp.is_file() else b''
     want = hashlib.sha256(b''.join(p.read_bytes() for p in [manifest, *lists, build / 'totk-native']) + libs).hexdigest()
     stamp = work / 'inputs.txt'
     was = stamp.read_text().split() if stamp.is_file() else []

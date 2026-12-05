@@ -1,0 +1,60 @@
+@@ relaxed plain fragment shader
+#include <metal_stdlib>
+using namespace metal;
+struct main0_out { float4 c [[color(0)]]; };
+fragment main0_out main0(float4 p [[position]])
+{
+    main0_out out = {};
+    out.c = float4(p.xy * 0.5, 1.0 / p.z, select(p.w, 0.0, isnan(p.w)));
+    return out;
+}
+@@ relaxed fragment entry on the first line
+fragment float4 main0() { return float4(1.0); }
+@@ relaxed bit-casts that tolerate a changed last bit
+fragment main0_out main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
+{
+    int _81 = as_type<int>((*spvDescriptorSet0.fp_c3)._m0[146].z) & 65535;
+    int _453 = -as_type<int>(_413);
+    int _455 = _453 + 2129859015;
+    float _471 = as_type<float>(_455) * _443;
+    uint _154 = max(as_type<uint>(_143), as_type<uint>(_149));
+    float _160 = -as_type<float>(_156);
+    float2 _170 = float2(as_type<half2>(_168));
+    int _172 = as_type<int>(_171) + (-2000);
+    int _174 = as_type<int>(_173) + _175;
+    float _176 = as_type<float>(_177) + (-2.0);
+    int _178 = as_type<int>(_179) << 16;
+}
+@@ relaxed a literal of six digits or more is not an ulp step
+fragment void main0() { int _1 = as_type<int>(_2) + 1234567; uint _3 = as_type<uint>(_4) - 100000u; }
+@@ relaxed a decimal is not an integer literal
+fragment void main0() { int _1 = as_type<int>(_2) + 1.5; }
+@@ depth fragment shader with depth output
+struct main0_out { float4 color [[color(0)]]; float gl_FragDepth [[depth(any)]]; };
+fragment main0_out main0() { main0_out out = {}; out.gl_FragDepth = 0.5; return out; }
+@@ ulp-step reciprocal of the translated integer division
+fragment main0_out main0()
+{
+    float _1153 = 1.0 / _1115;
+    int _1201 = as_type<int>(_1153) + (-2);
+    float _1252 = _1143 * as_type<float>(_1201);
+}
+@@ ulp-step unsigned, with the cast argument in nested parentheses
+fragment void main0() { uint _1 = as_type<uint>(fma(_2, (_3 + 1.0), _4)) - 1u; }
+@@ ulp-step one ulp up
+fragment void main0() { int _1 = as_type<int>(_2) + 1; }
+@@ ulp-step vector integer type
+fragment void main0() { int2 _1 = as_type<int2>(_2) + (-16); }
+@@ not-fragment vertex shader with an integer division
+vertex main0_out main0(main0_in in [[stage_in]])
+{
+    int _1201 = as_type<int>(_1153) + (-2);
+}
+@@ not-fragment compute kernel
+kernel void main0(uint3 g [[thread_position_in_grid]]) { }
+@@ not-fragment vertex and fragment entries in one library
+vertex float4 cq_vs(uint id [[vertex_id]]) { return float4(0.0); }
+fragment float4 cq_fs() { return float4(1.0); }
+@@ not-fragment the word fragment inside a line
+// a fragment shader would follow here
+vertex float4 main0() { return float4(0.0); }

@@ -255,8 +255,9 @@ class UpdateRuntime(unittest.TestCase):
         (seed / 'seed-manifest.json').write_text(json.dumps(dict(
             version='v143', chain=update_runtime.runtime_chain(), shaders=8000,
             files={'new_b.metal': hashlib.sha256(b'new').hexdigest()})))
-        (tree / 'build/shader-libs').mkdir(parents=True)
-        (tree / f'build/shader-libs/{hashlib.sha256(b"new").hexdigest()}.metallib').write_text('lib')
+        libs = build_app.shader_lib_folder(tree, 'v143')
+        libs.mkdir(parents=True)
+        (libs / f'{hashlib.sha256(b"new").hexdigest()}.metallib').write_text('lib')
         removed = []
         with patch.object(build_app, 'remove_in_background', side_effect=removed.append), patch.object(build_app, 'say'):
             update_runtime.replace_seed(tree, app, 'v143', 'totk', self.root / 'logs', 'org.example.totk')
