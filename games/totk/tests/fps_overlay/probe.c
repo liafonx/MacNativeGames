@@ -109,6 +109,8 @@ int main(void) {
       fps_overlay_set_screen_size(3456, 1944);   /* the screen-size picture mode: named by its size, without the variable */
       fps_overlay_text(&(fps_overlay_info){54, 3456, 1944, 0, 0, 1, 0, 0}, fl, sizeof fl);
       CHECK(!strcmp(fl, "FPS 54  3456x1944  screen"), "screen size mode label: %s", fl);
+      fps_overlay_text(&(fps_overlay_info){54, 3456, 1944, 1, 0, 1, 0, 0}, fl, sizeof fl);
+      CHECK(!strstr(fl, "screen"), "no screen label where MetalFX upscaled to that size: %s", fl);
       fps_overlay_text(&(fps_overlay_info){60, 3840, 2160, 0, 0, 2, 0, 0}, fl, sizeof fl);
       CHECK(!strcmp(fl, "FPS 60  3840x2160  4K"), "native 4K label beside a screen size: %s", fl);
       fps_overlay_set_screen_size(0, 0);
