@@ -19,6 +19,7 @@ C_TEST_CFLAGS = -std=c11 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitiz
 C_TESTS = \
 	romfs_paths \
 	totk_fog \
+	totk_patch_layout \
 	feedback_settings \
 	controller_map \
 	keyboard_map \

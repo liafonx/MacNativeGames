@@ -19,6 +19,7 @@
 #include "prompt_cache_v143.h"
 #include "pchtxt.h"
 #include "suit_equip_v143.h"   /* local mod: suit auto-equip */
+#include "patch_layout_v143.h"   /* where each patch below puts its stubs and values; tests/test_totk_patch_layout.c */
 #include "font_raster_v143.h"   /* local mod 0026: sharp text (fonts rasterized at the start canvas) */
 #include "../third_party/d2r_gfx/gfx/nvn/mfx_target.h"   /* mfx_target_pack: the fixed MetalFX output size */
 _Static_assert(PAD_V143_ASPECT_LEN == 4 * ASPECT_STUB && PAD_V143_VERT_LEN == 2 * ASPECT_VSTUB, "1.4.3 padding: aspect stub sizes");
@@ -190,8 +191,8 @@ static void patch_realtime(Module *m){
  #else
     for(unsigned i=0;i<sizeof guards/sizeof *guards;i++)memcpy(m->base+guards[i].off,words+i,4);
  #endif
-    frame_step_data=(_Atomic uint64_t *)(void *)(m->base+data);
-    frame_interval_data=(_Atomic uint32_t *)(void *)(m->base+data+8);frame_step_store(1.0f/60.0f);
+    frame_step_data=(_Atomic uint64_t *)(void *)(m->base+data+PL_D_FRAME_STEP);
+    frame_interval_data=(_Atomic uint32_t *)(void *)(m->base+data+PL_D_FRAME_INTERVAL);frame_step_store(1.0f/60.0f);
     patch_secondary_animation(m,data,((m->text_end+15)&~15ULL)+PAD_V143_CLOTH);
     fprintf(stderr,"[totk] 1.4.3 real-time frame step: 7 guarded sites, producer veneer +%#llx; original half-step selector and ratio/inverse/seconds/FPS calculations retained\n",(unsigned long long)stub);
 }
@@ -313,13 +314,13 @@ static void patch_fade_increment(Module *m){
    unrelated function in 1.4.3, so the benchmark sets no time: the save's time runs on as in citron.
    The stub sits after the rewriter's patch area (main+file_size up to the data page, executable like the rest of that
    area and never written by the rewriter): main's text padding is taken by the veneers above, the aspect and Vert+ stubs. */
-#define BENCH_CAM_DATA 0x100u
+#define BENCH_CAM_DATA PL_D_BENCH
 static void patch_bench_cam(Module *m){
 #if TARGET_OS_IPHONE
     (void)m;
 #else
     const char *survey=getenv("TOTK_SURVEY");if(!survey||strcmp(survey,"1"))return;
-    uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=(m->file_size+15)&~15ULL;   /* the patch area's tail */
+    uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+PL_T_BENCH;   /* the patch area's tail */
     static const uint32_t body[]={
         0x91040129, /* add x9, x9, #0x100 */
         0xb940012a, /* ldr w10, [x9]: active? */
@@ -332,6 +333,7 @@ static void patch_bench_cam(Module *m){
         0xb940612a,0xb9013e6a,                         /* ldr w10, [x9, #96] / str w10, [x19, #0x13c]: FOV */
         0xf84107ea}; /* restore: ldr x10, [sp], #16 */
     enum { N = 2 + sizeof body / 4 + 2 };
+    _Static_assert(4*N<=PL_LEN_BENCH,"1.4.3 benchmark camera stub outgrew its room (patch_layout_v143.h)");
     uint32_t words[N];
     words[0]=0xf81f0fea;   /* str x10, [sp, #-16]! */
     words[1]=adrp(9,(uintptr_t)m->base+stub+4,(uintptr_t)m->base+data);
@@ -340,9 +342,9 @@ static void patch_bench_cam(Module *m){
     words[N-1]=branch(stub+(N-1)*4,0x62882c);
     uint32_t got;memcpy(&got,m->base+0x628828,4);
     if(got!=0xf0019a29)runtime_fail("1.4.3 benchmark camera: the camera code does not match");
-    if(stub<m->patch_off||stub+sizeof words>data||data+BENCH_CAM_DATA+112>m->size)runtime_fail("1.4.3 benchmark camera layout");
+    if(stub<m->patch_off||stub+sizeof words>data||data+BENCH_CAM_DATA+PL_LEN_BENCH_DATA>m->size)runtime_fail("1.4.3 benchmark camera layout");
     for(unsigned i=0;i<sizeof words;i++)if(m->base[stub+i])runtime_fail("1.4.3 benchmark camera padding not empty");
-    memset(m->base+data+BENCH_CAM_DATA,0,112);
+    memset(m->base+data+BENCH_CAM_DATA,0,PL_LEN_BENCH_DATA);
     memcpy(m->base+stub,words,sizeof words);
     uint32_t jump=branch(0x628828,stub);memcpy(m->base+0x628828,&jump,4);
     runtime_bench_cam=m->base+data+BENCH_CAM_DATA;
@@ -358,7 +360,7 @@ static void patch_bench_cam(Module *m){
    data page at every call, so the level at depth d is the one the game picks at d / K (K = 1: the same bits as fadd).
    "lodscale <K>" changes K live. The community "LOD Improvement" pchtxt patches only the function, which the inlined
    copies never call. Always installed on the Mac: at K = 1 the level is the game's own, bit for bit. */
-#define LOD_DATA_SLOT 0x180u
+#define LOD_DATA_SLOT PL_D_LOD
 #if !TARGET_OS_IPHONE
 /* The LOD, render distance, field of view, shadow resolution and depth of field patches read their factors from the
    data page, which only the Mac's settings panel and input commands write. The iOS export (TOTK_EXPORT_IOS) runs these
@@ -383,7 +385,8 @@ static void patch_lod_distance(Module *m){
     static const uint64_t sites[]={0x7ad1c,0x7c00c,0x7c4b0,0x7d4a8,0x80f30,0x1ee8474,
                                    0x2870578,0x287200c,0x2872a30,0x2874924,0x2874cfc,0x287f53c};
     enum{N=sizeof sites/sizeof *sites,W=5};
-    uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+128;   /* after the benchmark camera */
+    _Static_assert(4*N*W==PL_LEN_LOD,"1.4.3 LOD stubs: size differs from patch_layout_v143.h");
+    uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+PL_T_LOD;   /* after the benchmark camera */
     if(stub+N*W*4>data||data+LOD_DATA_SLOT+4>m->size)runtime_fail("1.4.3 LOD distance layout");
     for(unsigned i=0;i<N*W*4;i++)if(m->base[stub+i])runtime_fail("1.4.3 LOD distance padding not empty");
     for(unsigned i=0;i<N;i++){
@@ -413,7 +416,7 @@ static void patch_lod_distance(Module *m){
    the sin / cos / tan calls that follow, so the stub may use both. The game's far is 25000 (measured 2026-10-30 in the
    field and in Lookout Landing), more than the whole map: a smaller factor cuts the distance (fewer distant draws); the
    panel offers 1x to 10x (user 2026-10-30), past what the map needs. Always installed on the Mac: at 1 the far plane is the game's own. */
-#define FAR_DATA_SLOT 0x184u
+#define FAR_DATA_SLOT PL_D_FAR
 #if !TARGET_OS_IPHONE
 static _Atomic uint32_t *far_factor;
 static const float *far_game;
@@ -424,8 +427,8 @@ static void patch_far_distance(Module *m){
 #else
     if(!live_tuned())return;
     double k=env_factor("TOTK_FAR_SCALE",0.001);if(k)far_k=k;else k=far_k;
-    uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+128+12*5*4;   /* after the LOD stubs */
-    if(stub+24>data||data+FAR_DATA_SLOT+8>m->size)runtime_fail("1.4.3 render distance layout");
+    uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+PL_T_FAR;   /* after the LOD stubs */
+    if(stub+PL_LEN_FAR>data||data+FAR_DATA_SLOT+PL_LEN_FAR_DATA>m->size)runtime_fail("1.4.3 render distance layout");
     for(unsigned i=0;i<24;i++)if(m->base[stub+i])runtime_fail("1.4.3 render distance padding not empty");
     static const Patch guards[]={{0x628c30,0xbd413a60,0},{0x628c38,0xbd009e80,0},{0x628c6c,0x91051268,0}};
     for(unsigned i=0;i<3;i++){uint32_t w;memcpy(&w,m->base+guards[i].off,4);if(w!=guards[i].original)runtime_fail("1.4.3 render distance: the camera code does not match");}
@@ -450,7 +453,7 @@ static void patch_far_distance(Module *m){
    widening only the tangent left the lighting wrong). The game's own zooms (bow, scope) scale with it. x8 and s2 are free
    there as at the far load; s1 holds the 0.5 the next instruction uses. Vert+ (TOTK_ASPECT_VERT=1) takes that load
    first; the FOV then stays the game's. The event camera setup (main+0xb43420..) keeps its own. */
-#define FOV_DATA_SLOT 0x190u
+#define FOV_DATA_SLOT PL_D_FOV
 #if !TARGET_OS_IPHONE
 static _Atomic uint32_t *fov_factor;
 static double fov_k=1;
@@ -463,8 +466,8 @@ static void patch_fov(Module *m){
     if(!live_tuned())return;
     double k=env_factor("TOTK_FOV_SCALE",0.5);if(k)fov_k=k;else k=fov_k;
     if(k>2)runtime_fail("TOTK_FOV_SCALE takes 0.5 to 2");
-    uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+128+12*5*4+24;   /* after the far stub */
-    if(stub+24>data||data+FOV_DATA_SLOT+8>m->size)runtime_fail("1.4.3 field of view layout");
+    uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+PL_T_FOV;   /* after the far stub */
+    if(stub+PL_LEN_FOV>data||data+FOV_DATA_SLOT+PL_LEN_FOV_DATA>m->size)runtime_fail("1.4.3 field of view layout");
     for(unsigned i=0;i<24;i++)if(m->base[stub+i])runtime_fail("1.4.3 field of view padding not empty");
     uint32_t w;memcpy(&w,m->base+0x628c3c,4);
     if(w!=0xbd413e60){fov_taken=1;fprintf(stderr,"[totk] 1.4.3 field of view: the FOV load is taken (Vert+, TOTK_ASPECT_VERT=1); the game's FOV\n");return;}
@@ -496,7 +499,7 @@ static void patch_fov(Module *m){
    picks for the sun follows, and no other target is touched. The table goes up to 3072, so the product is capped at
    8192: the map has four layers, and at 16384 their 2 GiB would overflow the int nvnTextureGetStorageSize returns.
    s18, s19, w14 and the flags are free there: on every path each is written again before it is read. */
-#define SHADOW_DATA_SLOT 0x198u
+#define SHADOW_DATA_SLOT PL_D_SHADOW
 #if !TARGET_OS_IPHONE
 static _Atomic uint32_t *shadow_factor;
 static double shadow_k=1;
@@ -510,9 +513,9 @@ static void patch_shadow_res(Module *m){
     if(k>8)runtime_fail("TOTK_SHADOW_SCALE takes 0.25 to 8");
     static const Patch sites[]={{0xf5998,0x1e220801,0x1e230821},{0xf59b8,0x1e210800,0x1e230800}};   /* fmul s1,s0,s2 / s0,s0,s1; then x K in s3 */
     static const Patch next[]={{0xf599c,0x1e380029,0},{0xf59bc,0x1e38000a,0}};   /* fcvtzs w9,s1 / w10,s0 */
-    uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+128+12*5*4+24+24;   /* after the FOV stub */
-    if(stub+32>data||data+SHADOW_DATA_SLOT+4>m->size)runtime_fail("1.4.3 shadow resolution layout");
-    for(unsigned i=0;i<32;i++)if(m->base[stub+i])runtime_fail("1.4.3 shadow resolution padding not empty");
+    uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+PL_T_SHADOW;   /* after the FOV stub */
+    if(stub+PL_LEN_SHADOW>data||data+SHADOW_DATA_SLOT+4>m->size)runtime_fail("1.4.3 shadow resolution layout");
+    for(unsigned i=0;i<PL_LEN_SHADOW;i++)if(m->base[stub+i])runtime_fail("1.4.3 shadow resolution padding not empty");
     for(unsigned i=0;i<2;i++){uint32_t w,n;memcpy(&w,m->base+sites[i].off,4);memcpy(&n,m->base+next[i].off,4);
         if(w!=sites[i].original||n!=next[i].original)runtime_fail("1.4.3 shadow resolution: the shadow setup does not match");}
     for(unsigned i=0;i<2;i++){
@@ -523,16 +526,17 @@ static void patch_shadow_res(Module *m){
     shadow_factor=(_Atomic uint32_t *)(void *)(m->base+data+SHADOW_DATA_SLOT);factor_store(shadow_factor,k);
     for(unsigned i=0;i<2;i++){uint32_t j=branch(sites[i].off,stub+i*16);memcpy(m->base+sites[i].off,&j,4);}
     static const Patch sun={0x683604,0x11001d6b,0};   /* add w11,w11,#7: the sun's size, before the and that aligns it */
-    uint64_t sun_stub=stub+32+48;   /* after the depth of field stubs: +496..+532 (the font raster's stubs follow at +544) */
-    if(sun_stub+36>data)runtime_fail("1.4.3 shadow resolution layout");
-    for(unsigned i=0;i<36;i++)if(m->base[sun_stub+i])runtime_fail("1.4.3 shadow resolution padding not empty");
+    uint64_t sun_stub=stub+(PL_T_SUN-PL_T_SHADOW);   /* after the depth of field stubs: +496..+532 (the font raster's stubs follow at +544) */
+    if(sun_stub+PL_LEN_SUN>data)runtime_fail("1.4.3 shadow resolution layout");
+    for(unsigned i=0;i<PL_LEN_SUN;i++)if(m->base[sun_stub+i])runtime_fail("1.4.3 shadow resolution padding not empty");
     uint32_t sun_word,sun_next;memcpy(&sun_word,m->base+sun.off,4);memcpy(&sun_next,m->base+sun.off+4,4);
     if(sun_word!=sun.original||sun_next!=0x121d7173)runtime_fail("1.4.3 shadow resolution: the sun's shadow size does not match");   /* and w19,w11,#~7 */
-    uint32_t sun_words[9]={
+    uint32_t sun_words[PL_LEN_SUN/4]={
         0x1c000000|(((uint32_t)((data+SHADOW_DATA_SLOT-sun_stub)>>2)&0x7ffff)<<5)|18,   /* ldr s18, K */
         0x1e220173,0x1e320a73,0x1e38026b,    /* scvtf s19,w11; fmul s19,s19,s18; fcvtzs w11,s19 */
         0x5284000e,0x6b0e017f,0x1a8eb16b,    /* mov w14,#8192; cmp w11,w14; csel w11,w11,w14,lt */
         sun.original,branch(sun_stub+32,sun.off+4)};
+    _Static_assert(sizeof sun_words==PL_LEN_SUN,"1.4.3 shadow sun stub: size differs from patch_layout_v143.h");
     memcpy(m->base+sun_stub,sun_words,sizeof sun_words);
     uint32_t sun_jump=branch(sun.off,sun_stub);memcpy(m->base+sun.off,&sun_jump,4);
     fprintf(stderr,"[totk] 1.4.3 shadow resolution x%g (cascades %gx%g), stub +%#llx\n",k,800*k,800*k,(unsigned long long)stub);
@@ -545,7 +549,7 @@ static void patch_shadow_res(Module *m){
    and main+0x6a0cd8) and the final blur at main+0x1ec6180 (the event command only). With DOF off both entries return
    without storing, so no DOF is requested; an event command still marks itself done (main+0x224c5b0), so cutscenes go on.
    The flag sits on the data page (+0x19c); x9 is free at both entries. */
-#define DOF_DATA_SLOT 0x19cu
+#define DOF_DATA_SLOT PL_D_DOF
 #if !TARGET_OS_IPHONE
 static _Atomic uint32_t *dof_flag;
 static int dof_off;
@@ -557,8 +561,8 @@ static void patch_dof(Module *m){
     if(!live_tuned())return;
     static const Patch sites[]={{0x1ec606c,0xb9400808,0},{0x1ec6180,0xa9ba7bfd,0}};   /* ldr w8,[x0,#8] / stp x29,x30,[sp,#-0x60]! */
     static const Patch next[]={{0x1ec6070,0x7100007f,0},{0x1ec6184,0xf9000bfb,0}};
-    uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+128+12*5*4+24+24+32;   /* after the shadow stubs */
-    if(stub+48>data||data+DOF_DATA_SLOT+4>m->size)runtime_fail("1.4.3 depth of field layout");
+    uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+PL_T_DOF;   /* after the shadow stubs */
+    if(stub+PL_LEN_DOF>data||data+DOF_DATA_SLOT+4>m->size)runtime_fail("1.4.3 depth of field layout");
     for(unsigned i=0;i<48;i++)if(m->base[stub+i])runtime_fail("1.4.3 depth of field padding not empty");
     for(unsigned i=0;i<2;i++){uint32_t w,n;memcpy(&w,m->base+sites[i].off,4);memcpy(&n,m->base+next[i].off,4);
         if(w!=sites[i].original||n!=next[i].original)runtime_fail("1.4.3 depth of field: the DOF requester does not match");}
@@ -594,8 +598,8 @@ static void patch_telescope(Module *m){
     const char *e=getenv("TOTK_TELESCOPE_REALTIME");
     if(e&&!strcmp(e,"0")){fprintf(stderr,"[totk] 1.4.3 telescope vertical aim: shipped step (TOTK_TELESCOPE_REALTIME=0)\n");return;}
     static const Patch sites[]={{0x23c0af8,0x1e23bc83,0},{0x23c0afc,0x1e23180e,0}};   /* fcsel s3,s4,s3,lt / fdiv s14,s0,s3 */
-    uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+1072;
-    if(stub+16>((data-64)&~15ULL)-32){fprintf(stderr,"[totk] 1.4.3 telescope vertical aim: skipped, no room in the patch area\n");return;}
+    uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+PL_T_TELESCOPE;
+    if(stub+PL_LEN_TELESCOPE>data-PL_TOP_VR_FREE){fprintf(stderr,"[totk] 1.4.3 telescope vertical aim: skipped, no room in the patch area\n");return;}
     for(unsigned i=0;i<16;i++)if(m->base[stub+i]){fprintf(stderr,"[totk] 1.4.3 telescope vertical aim: skipped, stub padding not empty\n");return;}
     for(unsigned i=0;i<2;i++){uint32_t w;memcpy(&w,m->base+sites[i].off,4);
         if(w!=sites[i].original){fprintf(stderr,"[totk] 1.4.3 telescope vertical aim: skipped, the camera code does not match (main+%#llx)\n",(unsigned long long)sites[i].off);return;}}
@@ -646,6 +650,7 @@ static const Patch capture_sites[]={
     {0x105c380,0x39035268,0},  /* strb w8, [x19, #0xd4]: the re-capture flag */
 };
 enum{CAPTURE_STUB_I=10,CAPTURE_STUB_B=20,CAPTURE_STUB_C=37,CAPTURE_K=47,CAPTURE_WORDS=48};
+_Static_assert(4*CAPTURE_WORDS==PL_LEN_CAPTURE,"1.4.3 UI capture stubs: size differs from patch_layout_v143.h");
 static const uint32_t capture_stub[CAPTURE_WORDS]={   /* dev-data/totk/keep/local-patches/0035-capstub.s, clang-assembled */
     0x2d4a0660,0x1e210800,0x1c000581,0x1e212000,0x5400008a,   /* A: pane area >= quarter screen -> as shipped */
     0x1c000540,0x1e200908,0x1e200929,0x1e202108,0xd65f03c0,   /*    s8, s9 x k; fcmp s8, #0.0; ret */
@@ -673,8 +678,8 @@ static void patch_capture_res(Module *m){
     for(unsigned i=0;i<sizeof capture_sites/sizeof *capture_sites;i++){uint32_t w;memcpy(&w,m->base+capture_sites[i].off,4);
         if(w!=capture_sites[i].original){fprintf(stderr,"[totk] 1.4.3 UI capture textures: main+%#llx holds %08x, expected %08x; as shipped\n",
             (unsigned long long)capture_sites[i].off,w,capture_sites[i].original);return;}}
-    const uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+1088;
-    if(stub<m->patch_off||stub+sizeof capture_stub>((data-64)&~15ULL)-32){fprintf(stderr,"[totk] 1.4.3 UI capture textures: no room in the patch area; as shipped\n");return;}
+    const uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+PL_T_CAPTURE;
+    if(stub<m->patch_off||stub+sizeof capture_stub>data-PL_TOP_VR_FREE){fprintf(stderr,"[totk] 1.4.3 UI capture textures: no room in the patch area; as shipped\n");return;}
     for(unsigned i=0;i<sizeof capture_stub;i++)if(m->base[stub+i]){fprintf(stderr,"[totk] 1.4.3 UI capture textures: the patch area at +%#llx is in use; as shipped\n",(unsigned long long)stub);return;}
     uint32_t words[CAPTURE_WORDS];memcpy(words,capture_stub,sizeof words);memcpy(&words[CAPTURE_K],&k,4);
     memcpy(m->base+stub,words,sizeof words);
@@ -1578,7 +1583,7 @@ static void vr_headlook_install(Module *m){
        capture stubs: +0..+1280 from (file_size + 15) & ~15 on 1.4.3), so the two only meet when the tail is full, and both check.
        Before: a fixed +256, which main's LOD stubs (+128..+368, the effects page) took over. Main's text padding (+944 / +968
        before 2026-10-29) is taken since main's high-FPS fade fix (+928..+1008, #466). */
-    const uint64_t site=0x6289a4,call=0xbea74,callee=0xb33e8,data=(m->file_size+0x3fff)&~0x3fffULL,v1=(data-64)&~15ULL,v2=v1+32;
+    const uint64_t site=0x6289a4,call=0xbea74,callee=0xb33e8,data=(m->file_size+0x3fff)&~0x3fffULL,v1=data-PL_TOP_VR,v2=v1+32;
     uint32_t got_site,got_call,got_entry;memcpy(&got_site,m->base+site,4);memcpy(&got_call,m->base+call,4);memcpy(&got_entry,m->base+callee,4);
     uint32_t want_call=0x94000000u|((uint32_t)((int64_t)(callee-call)>>2)&0x3ffffff);
     if(got_site!=0xf9401268u||got_call!=want_call||got_entry!=0xa9bd7bfdu){fprintf(stderr,"[vr] head look: the camera code is not 1.4.3's (%08x %08x %08x); off\n",got_site,got_call,got_entry);return;}
@@ -1592,7 +1597,7 @@ static void vr_headlook_install(Module *m){
         for(unsigned i=0;i<sizeof owners/sizeof *owners;i++){uint32_t word;memcpy(&word,m->base+owners[i].off,4);if(word!=owners[i].word)runtime_fail("TotK native camera holder relationship does not match 1.4.3");}
     }
     if(v1<m->patch_off||v2+24>data){fprintf(stderr,"[vr] head look: no room in main's patch area tail; off\n");return;}
-    for(unsigned i=0;i<56;i++)if(m->base[v1+i]){fprintf(stderr,"[vr] head look: patch area tail at +%#llx in use; off\n",(unsigned long long)v1);return;}
+    for(unsigned i=0;i<PL_LEN_VR;i++)if(m->base[v1+i]){fprintf(stderr,"[vr] head look: patch area tail at +%#llx in use; off\n",(unsigned long long)v1);return;}
     uint32_t c1[4]={0x58000050u /* ldr x16, #8 */,0xd61f0200u /* br x16 */,0,0};uint64_t hook=(uint64_t)(uintptr_t)vr_cam_owner_hook;memcpy(&c1[2],&hook,8);
     uint32_t c2[6]={0x58000050u /* ldr x16, #8 */,0xd61f0200u /* br x16 */,0,0,got_entry,aspect_b(v2+20,callee+4)};
     uint64_t v0h=(uint64_t)(uintptr_t)vr_view0_hook;memcpy(&c2[2],&v0h,8);
@@ -1780,7 +1785,7 @@ static uint64_t std_shape(uint64_t s){
 }
 uint64_t runtime_output_size_current(void){
     uint8_t *page=atomic_load(&output_page);
-    return page?atomic_load((_Atomic uint64_t *)(void *)(page+32)):pack_size(1920,1080);
+    return page?atomic_load((_Atomic uint64_t *)(void *)(page+PL_D_OUTPUT_SIZE)):pack_size(1920,1080);
 }
 /* The swapchain and the heaps in VR: the largest headset-shaped size this app carries a heap overlay for (6K, else 4K;
    user 2026-10-31: "原生 6k 为什么 要重启？ 不要重启！"), so every resolution, 6K included, is picked while playing. The
@@ -1969,7 +1974,7 @@ static void picture_mode_restore(uint8_t *page){
     else if(!strcmp(mode,"720p")){w=1280;h=720;}
     else if(!strcmp(mode,"720p-metalfx")){extern void dm_gfx_set_flag(const char *,int);w=1280;h=720;dm_gfx_set_flag("mfx_output",1);dm_gfx_set_flag("mfx_upscale",1);}
     else if(strcmp(mode,"off")){fprintf(stderr,"[totk] picture mode: %s holds \"%s\", not off, metalfx, native-2k, native-2k-metalfx, native-4k, native-4k-metalfx, native-5k, native-6k, native-screen, 720p or 720p-metalfx; starting off\n",path,mode);return;}
-    atomic_store((_Atomic uint64_t *)(void *)(page+32),pack_size(w,h));
+    atomic_store((_Atomic uint64_t *)(void *)(page+PL_D_OUTPUT_SIZE),pack_size(w,h));
     fprintf(stderr,"[totk] picture mode: starts in %s (kept from the last run, %s)\n",mode,path);
 }
 static void patch_output_res(Module *m){
@@ -2014,21 +2019,21 @@ static void patch_output_res(Module *m){
         unsigned sw=output_screen_w,sh=output_screen_h;
         if(sw||screen_mode_canvas(&sw,&sh))fps_overlay_set_screen_size((int)sw,(int)sh);
     }
-    atomic_store((_Atomic uint64_t *)(void *)(page+32),output_full_at_start?pack_size(output_screen_w?output_screen_w:w,output_screen_w?output_screen_h:h):pack_size(1920,1080));
-    atomic_store((_Atomic uint64_t *)(void *)(page+40),0);
+    atomic_store((_Atomic uint64_t *)(void *)(page+PL_D_OUTPUT_SIZE),output_full_at_start?pack_size(output_screen_w?output_screen_w:w,output_screen_w?output_screen_h:h):pack_size(1920,1080));
+    atomic_store((_Atomic uint64_t *)(void *)(page+PL_D_OUTPUT_CONFIG),0);
     if(vr_active()&&!getenv("TOTK_EXPORT_IOS")){
         extern void vr_resolution(int *,int *);int eye_w=0,eye_h=0;vr_resolution(&eye_w,&eye_h);
-        atomic_store((_Atomic uint64_t *)(void *)(page+32),pack_size((unsigned)eye_w,(unsigned)eye_h));
+        atomic_store((_Atomic uint64_t *)(void *)(page+PL_D_OUTPUT_SIZE),pack_size((unsigned)eye_w,(unsigned)eye_h));
         fprintf(stderr,"[vr] TotK starts with exact %dx%d eye targets; fixed stream 2048x2208\n",eye_w,eye_h);
     }else picture_mode_restore(page);
     if(vr_canvas_a()>0){   /* zeldaVR: the headset's shape at the height picked */
-        uint64_t was=atomic_load((_Atomic uint64_t *)(void *)(page+32)),now=vr_shape(was);
-        atomic_store((_Atomic uint64_t *)(void *)(page+32),now);
+        uint64_t was=atomic_load((_Atomic uint64_t *)(void *)(page+PL_D_OUTPUT_SIZE)),now=vr_shape(was);
+        atomic_store((_Atomic uint64_t *)(void *)(page+PL_D_OUTPUT_SIZE),now);
         fprintf(stderr,"[totk] VR canvas: %ux%u instead of %ux%u (the headset's shape, %.2f : 1; TOTK_VR_CANVAS=0 keeps 16:9)\n",
                 (unsigned)now,(unsigned)(now>>32),(unsigned)was,(unsigned)(was>>32),vr_canvas_a());
     }
     atomic_store(&output_page,page);   /* Publish initialized state to the HUD on the main thread. */
-    uint64_t start=atomic_load((_Atomic uint64_t *)(void *)(page+32));
+    uint64_t start=atomic_load((_Atomic uint64_t *)(void *)(page+PL_D_OUTPUT_SIZE));
     fprintf(stderr,"[totk] 1.4.3 output: %ux%u swapchain; starts at %ux%u, the settings panel picks the resolution up to the swapchain; display-config veneer +%#llx\n",w,h,(unsigned)start,(unsigned)(start>>32),(unsigned long long)stub);
 }
 /* Render resolution (TOTK_RENDER_RES=<w>x<h>, e.g. 960x540) - the 1.4.3 port of game_patches.c's patch.
@@ -2059,7 +2064,7 @@ static void render_res_publish(uint64_t canvas){
     float k=canvas_w/1920.0f,v[2]={render_w/k,render_h/k};
     /* the game's scaling makes it the canvas: its height over its width (16:9, or the VR canvas's shape) */
     if(render_canvas){float r=canvas_w&&canvas_h?(float)canvas_h/canvas_w:1080.0f/1920;v[0]=1920;v[1]=1920*r;render_w=canvas_w;render_h=(unsigned)(1920*r*k+0.5f);}
-    memcpy(render_page+16,v,sizeof v);
+    memcpy(render_page+PL_D_RENDER,v,sizeof v);
     fprintf(stderr,"[totk] 1.4.3 render resolution: %ux%u on a %u-wide canvas (game size %.0fx%.0f, scaled by %.4f)\n",render_w,render_h,canvas_w,v[0],v[1],k);
 }
 /* On by default on both (user 2026-10-23: "两边默认都打开"; before, only with TOTK_RENDER_RES, as PR #19 brought it):
@@ -2159,9 +2164,7 @@ static void patch_fixed_res(Module *m){
    two instructions set them again (both checked). x19 is the controller, its budget at +0xc. The 5-word stub sits in the
    patch-area tail 64 bytes below the VR branches and is written after the other tail stubs, so its zero check sees them.
    Off in VR (the Zonai device menu flickered at tier steps there) and in the iOS export. */
-#define DRS_DATA_SLOT 0x1c0u   /* the font raster keeps k at +0x1a0 and its table at +0x1000 (font_raster_v143.h) */
-_Static_assert(DRS_DATA_SLOT+4<=(unsigned)FR_K_SLOT||DRS_DATA_SLOT>=(unsigned)FR_K_SLOT+4,"the DRS slot overlaps the font raster's k");
-_Static_assert(DRS_DATA_SLOT+4<=(unsigned)FR_T_SLOT||DRS_DATA_SLOT>=(unsigned)(FR_T_SLOT+4*FR_T_COUNT),"the DRS slot overlaps the font raster's table");
+#define DRS_DATA_SLOT PL_D_DRS
 #if !TARGET_OS_IPHONE
 static _Atomic uint32_t *drs_input;static double drs_target_ms=16.7;
 void dm_drs_gpu_note(double gpu_ms);
@@ -2185,13 +2188,13 @@ static void patch_drs_sensor(Module *m){
                 (unsigned long long)site,w[0],w[1],w[2],original,next1,next2);
         return;
     }
-    const uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,v1=(data-64)&~15ULL,stub=v1-64;   /* v1: the VR branches; [v1-32, v1) stays free */
+    const uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=data-PL_TOP_DRS;   /* the VR branches and the 32 bytes under them stay free */
     int room=stub>=m->patch_off&&data+DRS_DATA_SLOT+4<=m->size;
-    for(unsigned i=0;room&&i<20;i++)if(m->base[stub+i])room=0;
+    for(unsigned i=0;room&&i<PL_LEN_DRS;i++)if(m->base[stub+i])room=0;
     uint32_t slot=0;if(room)memcpy(&slot,m->base+data+DRS_DATA_SLOT,4);
     if(!room){fprintf(stderr,"[totk] 1.4.3 dynamic resolution GPU time: no room in the patch area; the game's own input stays\n");return;}
     if(slot){fprintf(stderr,"[totk] 1.4.3 dynamic resolution GPU time: data page +%#x is in use; the game's own input stays\n",DRS_DATA_SLOT);return;}
-    const uint32_t words[5]={adrp(10,(uintptr_t)m->base+stub,(uintptr_t)m->base+data),
+    const uint32_t words[PL_LEN_DRS/4]={adrp(10,(uintptr_t)m->base+stub,(uintptr_t)m->base+data),
         0xbd400142u|((DRS_DATA_SLOT/4)<<10),   /* ldr s2, [x10, #+0x1c0]: GPU ms / target */
         0xbd400e60u,                           /* ldr s0, [x19, #0xc]: the budget */
         0x1e200842u,                           /* fmul s2, s2, s0 */
@@ -2205,11 +2208,11 @@ static void patch_drs_sensor(Module *m){
 }
 /* The game's canvas: any size up to the swapchain's. The scene size goes first (the game rebuilds when told). */
 static void output_size_set(uint64_t want){
-    _Atomic uint64_t *size=(_Atomic uint64_t *)(void *)(output_page+32);
+    _Atomic uint64_t *size=(_Atomic uint64_t *)(void *)(output_page+PL_D_OUTPUT_SIZE);
     want=vr_shape(want);   /* zeldaVR: the headset's shape */
     if(atomic_load(size)==want)return;
     atomic_store(size,want);render_res_publish(want);
-    uint64_t config=atomic_load((_Atomic uint64_t *)(void *)(output_page+40));
+    uint64_t config=atomic_load((_Atomic uint64_t *)(void *)(output_page+PL_D_OUTPUT_CONFIG));
     if(config){__atomic_fetch_or((uint32_t *)(uintptr_t)(config+8),1u<<21,__ATOMIC_SEQ_CST);runtime_oe_push_message(30);}
     fprintf(stderr,"[totk] 1.4.3 output requested %ux%u (display config %s)\n",(unsigned)want,(unsigned)(want>>32),config?"ready":"not published yet");
 }
@@ -2249,7 +2252,7 @@ int runtime_output_mode(void){
     if(vr_active()&&!getenv("TOTK_EXPORT_IOS"))return OUTPUT_MODE_NATIVE;
     extern int mfxup_output_enabled(void);
     if(!output_page)return OUTPUT_MODE_OFF;
-    uint64_t now=std_shape(atomic_load((_Atomic uint64_t *)(void *)(output_page+32)));   /* zeldaVR: by its 16:9 size */
+    uint64_t now=std_shape(atomic_load((_Atomic uint64_t *)(void *)(output_page+PL_D_OUTPUT_SIZE)));   /* zeldaVR: by its 16:9 size */
     if(now==pack_size(1280,720))return mfxup_output_enabled()?OUTPUT_MODE_720P_METALFX:OUTPUT_MODE_720P;
     if(now==pack_size(5760,3240))return OUTPUT_MODE_NATIVE_6K;
     if(now==pack_size(3840,2160)&&runtime_metalfx_5k_output())return OUTPUT_MODE_4K_TO_5K_METALFX;
@@ -2277,6 +2280,6 @@ int runtime_output_mode_set(int mode){
     picture_4k_to_5k_set(mode==OUTPUT_MODE_4K_TO_5K_METALFX);
     fprintf(stderr,"[totk] picture: %s\n",mode==OUTPUT_MODE_NATIVE_6K?"native 6K":mode==OUTPUT_MODE_NATIVE_4K_METALFX?"native 4K, MetalFX to the headset":mode==OUTPUT_MODE_4K_TO_5K_METALFX?"4K, MetalFX to 5K":mode==OUTPUT_MODE_NATIVE_5K?"native 5K":mode==OUTPUT_MODE_NATIVE_4K?"native 4K":mode==OUTPUT_MODE_NATIVE_SCREEN?"screen size":mode==OUTPUT_MODE_720P?"720p":mode==OUTPUT_MODE_720P_METALFX?"720p, MetalFX to the window":mode==OUTPUT_MODE_NATIVE_METALFX?"native 2K, MetalFX to the window":
             mode==OUTPUT_MODE_NATIVE?"native":mode==OUTPUT_MODE_METALFX?"MetalFX 2K":"off (1080p)");
-    picture_mode_save(atomic_load((_Atomic uint64_t *)(void *)(output_page+32)));
+    picture_mode_save(atomic_load((_Atomic uint64_t *)(void *)(output_page+PL_D_OUTPUT_SIZE)));
     return 1;
 }
