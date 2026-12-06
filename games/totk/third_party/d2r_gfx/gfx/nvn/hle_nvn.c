@@ -3859,7 +3859,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     } else atomic_store(&g_nvn_ns, 0);
     g_acq_wait_ns = g_pq_wait_ns = 0;
     PSTEP(PS_STATS);
-    if (dm_drs_gpu_note) { double g = mtl_gpu_ms_newest(NULL); if (g > 0) dm_drs_gpu_note(g); }   // the newest finished frame: the 8-frame-late read below lags too much to steer on
+    if (dm_drs_gpu_note) { double g = mtl_gpu_busy_ms_newest(NULL); if (g > 0) dm_drs_gpu_note(g); }   // the newest finished frame: the 8-frame-late read below lags too much to steer on
     if (f >= 8) { double g = mtl_gpu_ms(f - 8); if (g >= 0) { tpush(3, g); trow(f - 8, "@gpu_ms", g); g_hr[g_hn++ % HRN] = g; }   // GPU 时间滞后 8 帧取（已完成） | GPU time is taken 8 frames late (already completed)
         { lf_rec *r = &g_lf[(f - 8) % LFN];   // 长帧日志（缺省开，DM_LONGFRAME=0 关）：整帧 > 20 ms 或 GPU > 16.7 ms、且明显高于近况，才打一行 | long-frame log (on by default, DM_LONGFRAME=0 turns it off): a line is printed only when the whole frame > 20 ms or GPU > 16.7 ms, and it is clearly above recent conditions
           static int on = -1; if (on < 0) { const char *e = getenv("DM_LONGFRAME"); on = !(e && !strcmp(e, "0")); }

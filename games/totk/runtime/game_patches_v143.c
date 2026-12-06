@@ -2152,7 +2152,7 @@ static void patch_fixed_res(Module *m){
    (ldr s2, [x10, #0xc]), a begin/end pair of NVN timestamp reports. The port stamps those when a whole submit completes,
    so the input reads about 0.03 ms; and the cost model is tuned for the Switch GPU (about 103 of the 187 budget is fixed
    cost at 1944 lines), so even a true Mac GPU time would never make it step. The load branches to a stub that loads
-   budget * r instead: r = the newest finished frame's Metal GPU time / TOTK_DRS_TARGET_MS (hle_nvn.c calls
+   budget * r instead: r = the newest finished frame's Metal GPU busy time / TOTK_DRS_TARGET_MS (hle_nvn.c calls
    dm_drs_gpu_note; the value sits on the data page at +0x1a0 and is 0 until the first frame, which keeps 100 %). The
    predicted cost at the current size is then about budget * r + 3, so the controller steps down once the GPU time passes
    about 0.98 of the target; its tiers, holds and hysteresis stay as shipped. x10 and s0 are free at the site: the next
