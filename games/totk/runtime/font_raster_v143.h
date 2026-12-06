@@ -22,8 +22,8 @@
    returns font+0x18; any other font (and a size outside 1..511) takes the plain scvtf of the shipped code.
    Stubs use x10-x17 and s1-s7 only. The caller's flags are not live at sites 1 and 2.
    Data page (the page after main, patch_realtime): k as a float at +0x1a0, T at +0x1000 (512 floats). Stubs sit in the
-   rewriter's patch area tail at file_size + 544, after the shadow resolution patch's sun stub (+496..+532), and end before
-   the telescope stub at +1072 (game_patches_v143.c); the VR branches sit at (data - 64) & ~15.
+   rewriter's patch area tail at ((file_size + 15) & ~15) + 544, after the shadow resolution patch's sun stub (+496..+532),
+   and end before the telescope stub at +1072 (game_patches_v143.c); the VR branches sit at (data - 64) & ~15.
 
    The builder (font_raster_build) only encodes words from offsets, so tests can run it without the game
    (dev-data/totk/keep/local-patches/0026-totk-sharp-text-emu.py). */

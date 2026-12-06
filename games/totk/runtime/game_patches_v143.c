@@ -1574,8 +1574,8 @@ static void vr_headlook_install(Module *m){
     const char *hl=getenv("TOTK_VR_HEADLOOK");
     if(hl&&!strcmp(hl,"0"))return;
     /* The two branches sit in the rewriter's patch area tail (main+file_size up to the data page, executable, never written
-       by the rewriter), at its top end: main's own stubs fill it from the bottom up (benchmark camera, LOD, render distance:
-       +0..+392 on 2026-10-30, about 6.4 KB free on 1.4.3), so the two only meet when the tail is full, and both check.
+       by the rewriter), at its top end: main's own stubs fill it from the bottom up (from the benchmark camera to the UI
+       capture stubs: +0..+1280 from (file_size + 15) & ~15 on 1.4.3), so the two only meet when the tail is full, and both check.
        Before: a fixed +256, which main's LOD stubs (+128..+368, the effects page) took over. Main's text padding (+944 / +968
        before 2026-10-29) is taken since main's high-FPS fade fix (+928..+1008, #466). */
     const uint64_t site=0x6289a4,call=0xbea74,callee=0xb33e8,data=(m->file_size+0x3fff)&~0x3fffULL,v1=(data-64)&~15ULL,v2=v1+32;
