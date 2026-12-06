@@ -1611,6 +1611,7 @@ static void vr_headlook_install(Module *m){
 static void patch_output_res(Module *m);
 static void patch_render_res(Module *m);
 static void patch_fixed_res(Module *m);
+static void patch_drs_sensor(Module *m);
 /* Sharp text (local patch 0026, font_raster_v143.h): the fonts are rasterized k = start canvas height / 1080 times finer.
    TOTK_FONT_RES=0 keeps the shipped raster; the glyph cache stays 2048x4096 as shipped (8192 rows take 8 MiB more from the "UI" heap, which
    emptied UIModule's UIHeap and crashed the save load). The start canvas is the one patch_output_res published (the fonts are built once, at UI
@@ -1676,6 +1677,7 @@ void runtime_game_patches(Module *m) {
     patch_telescope(m);
     patch_font_raster(m);   /* local mod 0026: after the VR branches and the DOF stubs have their room */
     patch_capture_res(m);   /* local patch 0035: sharp name cards (stubs after the telescope stub) */
+    patch_drs_sensor(m);   /* TOTK_FIXED_RES=0: after every other patch-area tail stub, so its room check sees them */
     const char *enabled = getenv("TOTK_FPS60");
     if (enabled && !strcmp(enabled, "0")) {
         fprintf(stderr, "[totk] 1.4.3 shipping frame controller (TOTK_FPS60=0)\n");
@@ -2144,6 +2146,58 @@ static void patch_fixed_res(Module *m){
     }
     memcpy(m->base+site,&replacement,4);
     fprintf(stderr,"[totk] 1.4.3 fixed resolution (TOTK_FIXED_RES): the dynamic resolution controller's scale is held at 100 %% (1 instruction at main+%#llx)\n",(unsigned long long)site);
+#endif
+}
+/* TOTK_FIXED_RES=0: the controller above steers on the Mac's GPU time. It reads its GPU-time input at main+0x584408
+   (ldr s2, [x10, #0xc]), a begin/end pair of NVN timestamp reports. The port stamps those when a whole submit completes,
+   so the input reads about 0.03 ms; and the cost model is tuned for the Switch GPU (about 103 of the 187 budget is fixed
+   cost at 1944 lines), so even a true Mac GPU time would never make it step. The load branches to a stub that loads
+   budget * r instead: r = the newest finished frame's Metal GPU time / TOTK_DRS_TARGET_MS (hle_nvn.c calls
+   dm_drs_gpu_note; the value sits on the data page at +0x1a0 and is 0 until the first frame, which keeps 100 %). The
+   predicted cost at the current size is then about budget * r + 3, so the controller steps down once the GPU time passes
+   about 0.98 of the target; its tiers, holds and hysteresis stay as shipped. x10 and s0 are free at the site: the next
+   two instructions set them again (both checked). x19 is the controller, its budget at +0xc. The 5-word stub sits in the
+   patch-area tail 64 bytes below the VR branches and is written after the other tail stubs, so its zero check sees them.
+   Off in VR (the Zonai device menu flickered at tier steps there) and in the iOS export. */
+#define DRS_DATA_SLOT 0x1a0u
+#if !TARGET_OS_IPHONE
+static _Atomic uint32_t *drs_input;static double drs_target_ms=16.7;
+void dm_drs_gpu_note(double gpu_ms);
+void dm_drs_gpu_note(double gpu_ms){if(drs_input)factor_store(drs_input,gpu_ms/drs_target_ms);}
+#endif
+static void patch_drs_sensor(Module *m){
+    const char *e=getenv("TOTK_FIXED_RES");
+    if(!e||strcmp(e,"0"))return;
+#if TARGET_OS_IPHONE
+    (void)m;
+#else
+    if(!live_tuned()||vr_active())return;
+    const char *t=getenv("TOTK_DRS_TARGET_MS");
+    if(t&&*t){char *end;double v=strtod(t,&end);
+        if(*end||!(v>=5&&v<=100))fprintf(stderr,"[totk] TOTK_DRS_TARGET_MS=%s ignored (5 to 100 ms): target 16.7 ms\n",t);else drs_target_ms=v;}
+    const uint64_t site=0x584408;
+    const uint32_t original=0xbd400d42,next1=0x52a88f4a,next2=0x1e270140;   /* ldr s2, [x10, #0xc]; mov w10, #0x447a0000; fmov s0, w10 */
+    uint32_t w[3];memcpy(w,m->base+site,sizeof w);
+    if(w[0]!=original||w[1]!=next1||w[2]!=next2){
+        fprintf(stderr,"[totk] 1.4.3 dynamic resolution GPU time: main+%#llx holds %08x %08x %08x, expected %08x %08x %08x; the game's own input stays\n",
+                (unsigned long long)site,w[0],w[1],w[2],original,next1,next2);
+        return;
+    }
+    const uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,v1=(data-64)&~15ULL,stub=v1-64;   /* v1: the VR branches; [v1-32, v1) stays free */
+    int room=stub>=m->patch_off&&stub+20<=v1-32&&data+DRS_DATA_SLOT+4<=m->size;
+    for(unsigned i=0;room&&i<20;i++)if(m->base[stub+i])room=0;
+    uint32_t slot=0;if(room)memcpy(&slot,m->base+data+DRS_DATA_SLOT,4);
+    if(!room||slot){fprintf(stderr,"[totk] 1.4.3 dynamic resolution GPU time: no room in the patch area; the game's own input stays\n");return;}
+    const uint32_t words[5]={adrp(10,(uintptr_t)m->base+stub,(uintptr_t)m->base+data),
+        0xbd400142u|((DRS_DATA_SLOT/4)<<10),   /* ldr s2, [x10, #+0x1a0]: GPU ms / target */
+        0xbd400e60u,                           /* ldr s0, [x19, #0xc]: the budget */
+        0x1e200842u,                           /* fmul s2, s2, s0 */
+        branch(stub+16,site+4)};
+    memcpy(m->base+stub,words,sizeof words);
+    drs_input=(_Atomic uint32_t *)(void *)(m->base+data+DRS_DATA_SLOT);
+    const uint32_t b=branch(site,stub);memcpy(m->base+site,&b,4);
+    fprintf(stderr,"[totk] 1.4.3 dynamic resolution steers on the GPU time, target %.1f ms (main+%#llx -> stub main+%#llx)\n",
+            drs_target_ms,(unsigned long long)site,(unsigned long long)stub);
 #endif
 }
 /* The game's canvas: any size up to the swapchain's. The scene size goes first (the game rebuilds when told). */
