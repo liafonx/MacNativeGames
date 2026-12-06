@@ -2160,6 +2160,8 @@ static void patch_fixed_res(Module *m){
    patch-area tail 64 bytes below the VR branches and is written after the other tail stubs, so its zero check sees them.
    Off in VR (the Zonai device menu flickered at tier steps there) and in the iOS export. */
 #define DRS_DATA_SLOT 0x1c0u   /* the font raster keeps k at +0x1a0 and its table at +0x1000 (font_raster_v143.h) */
+_Static_assert(DRS_DATA_SLOT+4<=(unsigned)FR_K_SLOT||DRS_DATA_SLOT>=(unsigned)FR_K_SLOT+4,"the DRS slot overlaps the font raster's k");
+_Static_assert(DRS_DATA_SLOT+4<=(unsigned)FR_T_SLOT||DRS_DATA_SLOT>=(unsigned)(FR_T_SLOT+4*FR_T_COUNT),"the DRS slot overlaps the font raster's table");
 #if !TARGET_OS_IPHONE
 static _Atomic uint32_t *drs_input;static double drs_target_ms=16.7;
 void dm_drs_gpu_note(double gpu_ms);
