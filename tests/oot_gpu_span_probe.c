@@ -122,8 +122,8 @@ static void watchdog_elapsed_never_wraps(void) {
     expect_eq((double)gpu_stall_ns(21000000000ull, 0, 10000000000ull), 11000000000.0, "a real hang keeps counting past the limit");
 }
 
-/* The dynamic-resolution sensor (TOTK_FIXED_RES=0) reads the busy time of the newest finished frame: the smaller of the
-   summed spans and the frame's span. U = 1/512 s is exact in binary, so the times add up exactly. */
+/* The dynamic-resolution sensor (TOTK_FIXED_RES=0) reads an estimate of the newest finished frame's busy time: the
+   smaller of the summed spans and the frame's span. U = 1/512 s is exact in binary, so the times add up exactly. */
 #define U (1.0 / 512)
 static void busy_overlap_counted_once(void) {
     buffer(20, 500.0, 500.0 + 4 * U); buffer(20, 500.0 + U, 500.0 + 6 * U);   /* sum 9 U, span 6 U */
@@ -139,6 +139,7 @@ static void busy_gap_not_counted(void) {
 }
 static void busy_skips_a_running_frame(void) {
     gpu_tag_begin(22); buffer(22, 520.0, 520.0 + U);   /* one buffer of frame 22 still runs */
+    buffer(23, 530.0, 530.0 + U);                      /* the frame being recorded has a finished buffer too */
     atomic_store(&g_cur_frame, 23);
     uint64_t f = 0;
     expect_eq(mtl_gpu_busy_ms_newest(&f), 4 * U * 1e3, "a running frame is skipped");
