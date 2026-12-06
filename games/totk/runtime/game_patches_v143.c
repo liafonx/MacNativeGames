@@ -2184,7 +2184,7 @@ static void patch_drs_sensor(Module *m){
         return;
     }
     const uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,v1=(data-64)&~15ULL,stub=v1-64;   /* v1: the VR branches; [v1-32, v1) stays free */
-    int room=stub>=m->patch_off&&stub+20<=v1-32&&data+DRS_DATA_SLOT+4<=m->size;
+    int room=stub>=m->patch_off&&data+DRS_DATA_SLOT+4<=m->size;
     for(unsigned i=0;room&&i<20;i++)if(m->base[stub+i])room=0;
     uint32_t slot=0;if(room)memcpy(&slot,m->base+data+DRS_DATA_SLOT,4);
     if(!room||slot){fprintf(stderr,"[totk] 1.4.3 dynamic resolution GPU time: no room in the patch area; the game's own input stays\n");return;}
