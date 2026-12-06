@@ -34,8 +34,15 @@ void settings_test_output_init(void) {
     output_w = 2560; output_h = 1440;
     atomic_store(&page[4], pack_size(1920, 1080));
     atomic_store(&output_page, (uint8_t *)page);
+#ifdef TOTK_GAME_V143
+    screen_k = 0;   /* no screen size above 1080p, whatever this Mac's display is: settings_test_output_screen_k sets one */
+#endif
 #endif
 }
+#ifdef TOTK_GAME_V143
+/* The display's screen size for 1.4.3: 16k x 9k (216: a 3456x2234 panel); 0 none. */
+void settings_test_output_screen_k(int k) { screen_k = k; }
+#endif
 void settings_test_output_size(unsigned w, unsigned h) {
 #ifdef GAME_BOTW160
     output_page(w, h);

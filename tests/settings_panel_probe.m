@@ -1195,6 +1195,19 @@ static void mfx_target_probe(void) {
         assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_5K && fakeMfxTarget == 0 && greyed(@"MetalFX") && !switched(@"MetalFX") && greyed(@"Upscale to"));
         slide(@"Resolution", @"2K (2560×1440)");
         assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_METALFX && switched(@"MetalFX") && fakeMfxTarget == 0);
+        /* The screen size (a 3456x2234 display) on a 4K app: its own stop, no MetalFX and nothing to upscale to; the
+           switch comes back at 2K. */
+        void settings_test_output_screen_k(int k);
+        settings_test_output_screen_k(216); settings_test_output_cap(3840, 2160); settings_rebuild(); tick();
+        assert([row(@"Resolution").choices isEqualToArray:(@[@"720p", @"1080p", @"2K (2560×1440)", @"Screen size (3456×1944)", @"4K (3840×2160)"])]);
+        slide(@"Resolution", @"Screen size (3456×1944)");
+        assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_SCREEN && runtime_output_size_current() == SIZE(3456, 1944));
+        assert(fakeMfxTarget == 0 && greyed(@"MetalFX") && !switched(@"MetalFX") && greyed(@"Upscale to")); stopped(@"Upscale to", @"—");
+        window_is(1944);
+        int saved = -1; assert(settings_read_int("graphics-output.txt", &saved) && saved == OUTPUT_MODE_NATIVE_SCREEN);
+        slide(@"Resolution", @"2K (2560×1440)");
+        assert(runtime_output_mode() == OUTPUT_MODE_NATIVE_METALFX && switched(@"MetalFX"));
+        settings_test_output_screen_k(0);
         settings_test_output_cap(2560, 1440); settings_rebuild(); tick();
 #endif
         slide(@"Resolution", @"1080p"); metalfx(NO); assert(runtime_output_mode() == OUTPUT_MODE_OFF && fakeMfxTarget == 0);

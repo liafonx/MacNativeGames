@@ -26,6 +26,7 @@ enum { HUD_BARE_SCALE = 3 };
 int fps_overlay_hud_mode(void);
 int fps_overlay_hints_enabled(void);   /* the FPS readout shows (all or minimal) */
 int fps_overlay_full_hud(void);        /* everything shows (all) */
+void fps_overlay_set_screen_size(int w, int h);   /* the output size fps_overlay_text names "screen" (TOTK_FPS_SCREEN_LABEL) */
 void fps_overlay_set_hud_mode(int mode);   /* HUD_MODE_*; other values are ignored */
 /* Pixel scale (1..FPS_OVERLAY_MAX_SCALE) for a game picture view_h pixels tall: one text line is about 3% of its height. */
 int fps_overlay_scale(double view_h);

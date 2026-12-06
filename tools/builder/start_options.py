@@ -59,7 +59,7 @@ PANEL = {'picture': ('graphics-output.txt', {'metalfx': '1', 'native-2k': '2'}),
 # (aspect_math.h ASPECT_GAME).
 DEFAULTS = {'picture': '0', 'interpolation': 'off', 'smoothing': '0', 'ground': None, 'aspect': '1.7777778'}
 PANEL_CHOICE = 'panel:'   # + the panel's word: a value the panel set that no window choice is
-PICTURE_WORDS = {'metalfx': 'metalfx', 'native-2k': 'native-2k', 'native-4k': 'native-2k', 'off': 'auto'}
+PICTURE_WORDS = {'metalfx': 'metalfx', 'native-2k': 'native-2k', 'native-4k': 'native-2k', 'native-screen': 'native-2k', 'off': 'auto'}
 
 
 @dataclass(frozen=True)
