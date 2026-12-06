@@ -1,5 +1,5 @@
 """Ocarina of Time's per-frame GPU accounting, run (not read): the production bodies of gpu_tag_begin / gpu_tag_done /
-mtl_gpu_ms / mtl_gpu_span / gpu_stall_ns and of sysload_busy_add are spliced into tests/oot_gpu_span_probe.c and driven
+mtl_gpu_ms / mtl_gpu_span / mtl_gpu_busy_ms_newest / gpu_stall_ns and of sysload_busy_add are spliced into tests/oot_gpu_span_probe.c and driven
 with synthetic command-buffer completions, including the captured pair with no start time (GPUStartTime 0.000000000,
 GPUEndTime 588279.960720750). The negative controls put each guard back the way it was and require the same probe to fail."""
 from pathlib import Path
@@ -13,6 +13,7 @@ NVN = ROOT / "games/oot/third_party/d2r_gfx/gfx/nvn"
 GUARD = "    int usable = d > 0 && g0 > 0;\n"
 NOTE = "    if (usable) sysload_note_gpu(g0, g1);"
 STALL_GUARD = "    return (ref && now > ref) ? now - ref : 0;\n"
+BUSY_RULE = "        if (mtl_gpu_span(cur - j, &t0, &t1) && t1 > t0 && (t1 - t0) / 1e6 < g) g = (t1 - t0) / 1e6;\n"
 
 
 def _block(source, start, end="\n}\n"):
@@ -29,6 +30,7 @@ def probe_source(mtl, sysload):
         "/* TAG_BEGIN */": _block(mtl, "static void gpu_tag_begin(uint64_t f) {"),
         "/* TAG_DONE */": _block(mtl, "static void gpu_tag_done(uint64_t f, double g0, double g1) {"),
         "/* READERS */": _block(mtl, "double mtl_gpu_ms(uint64_t f) {", "    return *t1 >= *t0 && *t1;\n}\n"),
+        "/* BUSY */": _block(mtl, "double mtl_gpu_busy_ms_newest(uint64_t *frame) {"),
     }
     fixture = (ROOT / "tests/oot_gpu_span_probe.c").read_text()
     for marker, value in parts.items():
@@ -57,7 +59,7 @@ class GpuSpan(unittest.TestCase):
             run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
             if expected_failure is None:
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-                self.assertIn("7 cases passed", run.stdout)
+                self.assertIn("10 cases passed", run.stdout)
             else:
                 self.assertNotEqual(run.returncode, 0, "the old rule unexpectedly passed")
                 self.assertIn(expected_failure, run.stderr, run.stdout + run.stderr)
@@ -79,6 +81,16 @@ class GpuSpan(unittest.TestCase):
         self.assertEqual(self.mtl.count(STALL_GUARD), 1)
         self.run_probe(self.mtl.replace(STALL_GUARD, "    return ref ? now - ref : 0;\n"),
                        "a reference newer than the reading is no elapsed time")
+
+    def test_dynamic_resolution_on_the_summed_spans_counts_overlap_twice(self):
+        self.assertEqual(self.mtl.count(BUSY_RULE), 1)
+        self.run_probe(self.mtl.replace(BUSY_RULE, BUSY_RULE.replace("< g) g", "> 1e9) g")),
+                       "the overlap is counted once")
+
+    def test_dynamic_resolution_on_the_frame_span_counts_idle_gaps(self):
+        self.assertEqual(self.mtl.count(BUSY_RULE), 1)
+        self.run_probe(self.mtl.replace(BUSY_RULE, BUSY_RULE.replace(" && (t1 - t0) / 1e6 < g", "")),
+                       "the gap between buffers is not counted")
 
     def test_the_watchdog_decides_from_the_guard(self):
         start = self.mtl.index("static void *gpu_watchdog_main(void *arg) {")
