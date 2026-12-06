@@ -1987,23 +1987,60 @@ static uint32_t g_oot_bar_pending_bits = ~0u, g_oot_bar_begin_bits; static uint6
    fragment-only native barrier read a target before the previous pass had written it (an extra barrier after every pass,
    OOT_PASS_PIXELS, also hid it). Default: purple in each of 6 runs of 60-150 s (1-3 episodes); off: none in 2 x 150 s;
    TOTK_DRAW_BARRIERS=0: none in 2 x 150 s. Cost: 51.9 -> 50.5 fps mean, slow frames better (fps p10 43.8 -> 45.1). */
-static int oot_bar_frag_skip_on(void) {
+static int oot_bar_frag_skip_env(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("OOT_BAR_FRAG_SKIP"); v = e && !strcmp(e, "1");
         MLOG("OOT_BAR_FRAG_SKIP=%d：Breath of the Wild 默认 0（整幅画面变紫，2026-11-20）：只含 ORDER_FRAGMENTS 的原生屏障之后的渲染通道%s", v, v ? "不设开始屏障" : "也用全量开始屏障"); }
     return v;
 }
 #else
-static int oot_bar_frag_skip_on(void) {
+static int oot_bar_frag_skip_env(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("OOT_BAR_FRAG_SKIP"); v = !(e && !strcmp(e, "0"));
         if (!v) MLOG("OOT_BAR_FRAG_SKIP=0：只含 ORDER_FRAGMENTS 的原生屏障之后的渲染通道也用全量开始屏障"); }
     return v;
 }
 #endif
+static _Atomic int g_oot_bar_frag_skip_flag = -1;   /* `flag frag_skip 0|1` (measurement): replaces OOT_BAR_FRAG_SKIP from the next pass begin */
+static int oot_bar_frag_skip_on(void) { int f = atomic_load_explicit(&g_oot_bar_frag_skip_flag, memory_order_relaxed); return f >= 0 ? f : oot_bar_frag_skip_env(); }
 static struct { uint32_t bits; uint64_t count; } g_oot_bar_hist[32];
 static unsigned g_oot_bar_hist_n; static uint64_t g_oot_bar_hist_overflow;
 static uint64_t g_oot_bar_prim_splits;   /* game passes ended at a native primitive-order barrier (oot_bar_native) */
+/* TOTK 1.4.3: reads before the raster of a texture an earlier game pass rendered. A game pass that begins with no consumer
+   barrier (above) runs its vertex, object and mesh stages unordered against the fragment work of the game passes before
+   it: their end barriers order them only before later fragment, dispatch and blit stages, and a game pass's full start
+   barrier orders earlier work only before its own stages. NVN's ORDER_FRAGMENTS asks for no more, but a vertex shader
+   that samples a texture the game rendered a few passes before needs that render finished: after a tower launch, the
+   sky-capture pass's vertex shader (5dfd6bd40c1ad159) sampled the sky LUT before the LUT pass of the same chain had written
+   it, read +Inf, and the capture cube spread it into a white picture (TOTK 1.4.3, 2026-12-06: 3 of 3 runs white with the
+   skip; none with OOT_BAR_FRAG_SKIP=0, which costs 2.3 ms a frame on Great Sky Island).
+   So the colour and depth targets of each game pass join a set when it ends (vread_close), and a draw whose vertex, task
+   or mesh shader samples (NVN_RB_TEX, through the draw's texture handles) a range in that set gets a pass that begins
+   with the full consumer barrier: it ends an open pass that began without one (vread_before_draw). An encoder with full
+   barriers at both ends (copies, compute, host render passes) orders all earlier work before all later work and empties
+   the set. Not covered: images, buffer textures, bindless pools and storage buffers read before the raster, and draws the
+   deferred-pass paths replay (TOTK_PASS_CHAIN, DM_NVN_TBDR; both off by default). A read of the open pass's own target
+   is the attachment-store logic's (att_unstored_read). TOTK_VERTEX_READ_ORDER=0 turns the check off (measurement);
+   TOTK_VERTEX_READ_LOG=<shader key prefix> logs each read it orders. */
+#define OOT_BAR_VREAD_BIT 0x80000000u   /* pending bit (never an NVN bit): the next game pass begins with the full barrier */
+typedef struct { uint64_t lo, hi, pass, serial; } vread_range;
+enum { VREAD_OPEN = 9, VREAD_MAX = 128 };
+static vread_range g_vread_open[VREAD_OPEN], g_vread_set[VREAD_MAX];
+static unsigned g_vread_nopen, g_vread_nset;
+static int g_vread_set_full;   /* more targets than VREAD_MAX: every pre-raster texture read is ordered until the set empties */
+static int g_vread_ordered;    /* the open game pass began with the full consumer barrier: the set is ordered before its draws */
+static uint64_t g_vread_checks, g_vread_hits, g_vread_splits, g_vread_clears;
+static int vread_on(void) {
+#ifdef TOTK_GAME_V143
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("TOTK_VERTEX_READ_ORDER"); v = !(e && !strcmp(e, "0"));
+        if (!v) MLOG("TOTK_VERTEX_READ_ORDER=0：顶点阶段采样前面通道画的贴图时不加开始屏障（测量用，有数据竞争）"); }
+    return v;
+#else
+    return 0;
+#endif
+}
+static void vread_clear(void) { if (g_vread_nset || g_vread_set_full) g_vread_clears++; g_vread_nset = 0; g_vread_set_full = 0; }
 static int oot_bar_allowed(void) {
 #if (defined(GAME_OOT) || defined(TOTK_GAME_V143) || defined(GAME_BOTW)) && !TARGET_OS_IPHONE
     return 1;
@@ -2031,6 +2068,8 @@ static void oot_bar_sync(void) {
              g_oot_bar_mode, (unsigned long long)g_oot_bar_serial, (unsigned long long)g_oot_bar_full,
              (unsigned long long)g_oot_bar_skip, (unsigned long long)g_oot_bar_frag_skip, (unsigned long long)g_oot_bar_splits, (unsigned long long)g_oot_bar_prim_splits, (unsigned long long)g_oot_bar_hist_overflow);
         for (unsigned i=0;i<g_oot_bar_hist_n;i++) MLOG("[oot-barriers] native bits=%#x count=%llu",g_oot_bar_hist[i].bits,(unsigned long long)g_oot_bar_hist[i].count);
+        if (vread_on()) MLOG("[oot-barriers] vertex-reads checked=%llu ordered=%llu split=%llu set-cleared=%llu set=%u%s", (unsigned long long)g_vread_checks,
+                              (unsigned long long)g_vread_hits, (unsigned long long)g_vread_splits, (unsigned long long)g_vread_clears, g_vread_nset, g_vread_set_full ? " (full)" : "");
     }
 }
 static int bar_end_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("TOTK_BARRIER_END"); v = !(e && !strcmp(e, "0")); if (!v) fprintf(stderr, "[dm] [nvn-mtl] 【实验】TOTK_BARRIER_END=0：编码器结束处不设生产者屏障\n"); } return v; }
@@ -2305,12 +2344,29 @@ static inline void es_begin(id e);   // render state cache, defined with the sta
 static inline void blit_close(void) { if (g_blit) { m4_end(g_blit); g_blit = nil; } }
 #include "nvn_render_stream.h"
 #include "nvn_mesh_profile.inc"
+/* A render encoder begins with start-barrier mode m (pre-raster reads, above): a game pass notes whether its draws
+   are ordered after the set; any other render pass, with full barriers at both ends, orders all before it and empties it. */
+static inline void vread_begin(int m) {
+    if (g_oot_bar_beginning && g_oot_bar_pass) { g_vread_nopen = 0; g_vread_ordered = m == 1; }
+    else if (m == 1 && bar_end_mode() == 1) vread_clear();
+}
+static void vread_close(void) {   /* the open game pass ends: its targets join the set */
+    for (unsigned i = 0; i < g_vread_nopen; i++) {
+        vread_range r = g_vread_open[i]; r.pass = g_stat_pass; unsigned k = 0;
+        while (k < g_vread_nset && (g_vread_set[k].lo != r.lo || g_vread_set[k].hi != r.hi)) k++;
+        if (k < g_vread_nset) g_vread_set[k] = r;
+        else if (k < VREAD_MAX) g_vread_set[g_vread_nset++] = r;
+        else g_vread_set_full = 1;
+    }
+    g_vread_nopen = 0; g_vread_ordered = 0;
+}
+static void vread_open_rt(MTL4RenderPassDescriptor *pd);   /* the open game pass's targets (after the render state R) */
 static inline id<MTL4RenderCommandEncoder> enc_r_begin(MTL4RenderPassDescriptor *d) { blit_close();
     if (!g_oot_bar_beginning) atomic_store_explicit(&g_oot_bar_last, 0, memory_order_relaxed);
-    if (rs_stream_pass()) { id e = rs_pass_begin(d, g_vt, g_ft, g_cb, bar_start_mode(), (uint64_t)bar_vis()); es_begin(e); return e; }   // TOTK: encode stage (nvn_render_stream.h)
+    if (rs_stream_pass()) { int m = bar_start_mode(); vread_begin(m); id e = rs_pass_begin(d, g_vt, g_ft, g_cb, m, (uint64_t)bar_vis()); es_begin(e); return e; }   // TOTK: encode stage (nvn_render_stream.h)
     rs_sync();   // a pass encoded by A itself (stream off, or a diagnostic frame): B must have finished the previous pass on this command buffer
     pt_mark(g_cb, 'R', d); id<MTL4RenderCommandEncoder> e = [g_cb renderCommandEncoderWithDescriptor:d]; es_begin(e);
-    { int m = bar_start_mode();
+    { int m = bar_start_mode(); vread_begin(m);
       if (m == 2) { [e barrierAfterQueueStages:MTLStageBlit | MTLStageDispatch beforeStages:MTLStageVertex | MTLStageFragment visibilityOptions:bar_vis()];
                     [e barrierAfterQueueStages:MTLStageVertex | MTLStageFragment beforeStages:MTLStageFragment visibilityOptions:bar_vis()]; }
       else if (m) [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:bar_vis()]; }
@@ -2323,6 +2379,7 @@ static inline void enc_r_end(id e) {
             beforeQueueStages:MTLStageFragment | MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
         [e endEncoding]; }
         atomic_store_explicit(&g_oot_bar_last, 1, memory_order_relaxed);
+        vread_close();
     } else {
         atomic_store_explicit(&g_oot_bar_last, 0, memory_order_relaxed);
         if (rs_using(e)) rs_pass_end(e, bar_end_mode(), (uint64_t)MTL4VisibilityOptionDevice); else m4_end_render(e);
@@ -2334,6 +2391,7 @@ static id<MTL4RenderCommandEncoder> oot_bar_render_begin(MTL4RenderPassDescripto
     g_oot_bar_beginning = 1;
     if (!g_oot_bar_pass) g_oot_bar_full++;
     id<MTL4RenderCommandEncoder> en = enc_r_begin(pd);
+    if (g_oot_bar_pass) vread_open_rt(pd);
     g_oot_bar_encoder = g_oot_bar_pass ? en : nil;
     g_oot_bar_beginning = 0; g_oot_bar_writes = g_oot_bar_order = 0;
     return en;
@@ -2390,7 +2448,7 @@ static inline void enc_r_draw_indirect(id<MTL4RenderCommandEncoder> e, MTLPrimit
 static inline void enc_r_draw_indexed_indirect(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, MTLIndexType t, uint64_t gpu, NSUInteger len, uint64_t ind) { if (rs_using(e)) rs_put((nvn_encode_packet){.op=RS_INDEXED_INDIRECT,.u={p,t,gpu,len,ind}},1); else [e drawIndexedPrimitives:p indexType:t indexBuffer:gpu indexBufferLength:len indirectBuffer:ind]; }
 static inline void enc_r_draw_indexed(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger n, MTLIndexType t, uint64_t gpu, NSUInteger len, NSUInteger i, NSInteger bv, NSUInteger bi) { if (rs_using(e)) rs_put((nvn_encode_packet){.op=RS_INDEXED,.u={p,n,t,gpu,len,i,(uint64_t)bv,bi}},1); else [e drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:gpu indexBufferLength:len instanceCount:i baseVertex:bv baseInstance:bi]; }
 static inline void enc_r_store(id<MTL4RenderCommandEncoder> e, int depth, MTLStoreAction action, NSUInteger index) { if (rs_using(e)) rs_put((nvn_encode_packet){.op=RS_STORE,.u={(uint64_t)depth,action,index}},0); else if (depth == 1) [e setDepthStoreAction:action]; else if (depth == 2) [e setStencilStoreAction:action]; else [e setColorStoreAction:action atIndex:index]; }
-static inline id<MTL4ComputeCommandEncoder> enc_c_begin(MTLComputePassDescriptor *d) { atomic_store_explicit(&g_oot_bar_last, 0, memory_order_relaxed); (void)d; blit_close(); rs_sync(); pt_mark(g_cb, 'C', nil); id<MTL4ComputeCommandEncoder> e = [g_cb computeCommandEncoder]; if (bar_start_on()) [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:bar_vis()]; [e setArgumentTable:g_ct]; return e; }
+static inline id<MTL4ComputeCommandEncoder> enc_c_begin(MTLComputePassDescriptor *d) { atomic_store_explicit(&g_oot_bar_last, 0, memory_order_relaxed); (void)d; blit_close(); rs_sync(); pt_mark(g_cb, 'C', nil); id<MTL4ComputeCommandEncoder> e = [g_cb computeCommandEncoder]; if (bar_start_on()) [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:bar_vis()]; if (bar_start_on() && bar_end_on()) vread_clear(); [e setArgumentTable:g_ct]; return e; }
 static inline id<MTLComputeCommandEncoder> enc_c_begin_concurrent(id<MTLCommandBuffer> cb) { return [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; }
 static inline void enc_c_end(id e) { m4_end(e); }
 static inline void enc_c_pso(id e, id<MTLComputePipelineState> p) { if (gpu_trace_on()) gpu_trace_pipeline(p.label); [e setComputePipelineState:p]; }
@@ -2416,7 +2474,7 @@ static int blit_bar_on(void) { static int v = -1; if (v < 0) { const char *e = g
 #include "nvn_dispatch_order.h"   // compute dispatches ordered by the game's barriers (disp_enc); every host operation here has unknown reach
 static id<MTL4ComputeCommandEncoder> blit_kind(int buffer_alias) { blit_note(); if (!g_blit) { g_blit_opens++; g_blit_splits += g_enc != nil; } rp_end();
     if (buffer_alias && !g_copy_probe_no_alias) g_blit_alias = 1; // rp_end may itself open and close a copy encoder
-    if (!g_blit) { rs_sync(); ser_gate(); pt_mark(g_cb, 'B', nil); g_blit = enc_b_begin(g_cb); [g_blit barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:blit_vis()]; }
+    if (!g_blit) { rs_sync(); ser_gate(); pt_mark(g_cb, 'B', nil); g_blit = enc_b_begin(g_cb); [g_blit barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:blit_vis()]; if (bar_end_on()) vread_clear(); }
     else if (blit_bar_on()) [g_blit barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch beforeEncoderStages:MTLStageBlit | MTLStageDispatch visibilityOptions:blit_vis()];
     dsp_note_host_op();
     return g_blit; }
@@ -4478,6 +4536,11 @@ void dm_gfx_set_flag(const char *name, int v) {
         if (!oot_bar_allowed() || (v != 0 && v != 1)) { MLOG("[flag] draw_barriers requires OOT or TOTK 1.4.3 on the Mac and 0|1"); return; }
         atomic_store_explicit(&g_oot_bar_request, v, memory_order_relaxed);
         MLOG("[flag] draw_barriers = %d (next submission; candidate)", v); return;
+    }
+    if (!strcmp(name, "frag_skip")) {
+        if (!oot_bar_allowed() || (v != 0 && v != 1)) { MLOG("[flag] frag_skip requires OOT or TOTK 1.4.3 on the Mac and 0|1"); return; }
+        atomic_store_explicit(&g_oot_bar_frag_skip_flag, v, memory_order_relaxed);
+        MLOG("[flag] frag_skip = %d (from the next pass begin; measurement)", v); return;
     }
     if (!strcmp(name, "draw_barriers_stats")) { atomic_store_explicit(&g_oot_bar_dump, 1, memory_order_relaxed); return; }
     if (!strcmp(name, "pass_gpu")) {
@@ -7607,6 +7670,16 @@ static void vis_acquire(void) {
         g_vis=[g_dev newBufferWithLength:VIS_SLOTS*8 options:MTLResourceStorageModeShared];res_add(g_vis);g_vis_overflow++;
     }
     if(!g_vis)MDIE("cannot allocate visibility result storage");g_vis_acquires++;
+}
+static void vread_open_add(const tex_t *t) {
+    if (t && t->mem && t->L.size && g_vread_nopen < VREAD_OPEN)
+        g_vread_open[g_vread_nopen++] = (vread_range){(uint64_t)(uintptr_t)t->mem, (uint64_t)(uintptr_t)t->mem + t->L.size, 0, t->serial};
+}
+static void vread_open_rt(MTL4RenderPassDescriptor *pd) {   /* the colour and depth targets the open game pass writes */
+    if (!vread_on() || !R.has_rt) return;
+    MTLRenderPassColorAttachmentDescriptorArray *cas = pd.colorAttachments;
+    for (int i = 0; i < R.rt.n && i < 8; i++) if (cas[i].texture) vread_open_add(R.rt.color[i]);
+    if (pd.depthAttachment.texture || pd.stencilAttachment.texture) vread_open_add(R.rt.depth);
 }
 static id<MTL4RenderCommandEncoder> rp_begin_ex(int clear_only) {
     if (g_enc) return g_enc;
@@ -20089,6 +20162,45 @@ static void oot_bar_before_draw(NvProg *pr) {
 static void oot_bar_note_draw(NvProg *pr) {
     if (g_oot_bar_mode) g_oot_bar_writes |= oot_bar_shader_writes(pr);
 }
+/* The first texture binding of a pre-raster stage (vertex 0, task 3, mesh 4) whose memory overlaps a range in the set of
+   ended game passes' targets (the pre-raster read set, above), resolved as the draw binds it: handle -> registered texture. */
+static const vread_range *vread_stage_hit(NvShader *sh, int st, int *reg_out, uint64_t *ser_out) {
+    if (!sh) return NULL;
+    for (int i = 0; i < sh->rf.nb && i < NVN_REFL_MAXB; i++) {
+        const nvn_rbind *b = &sh->rf.b[i];
+        if (b->kind != NVN_RB_TEX || b->reg >= 128) continue;
+        int tid = (int)(S.tex[st][b->reg] & 0xfffff); uint64_t lo = 0, n = 0, ser = 0;
+        registry_lock(); if (tid > 0 && tid < g_ntreg && g_treg[tid].ok) { lo = (uint64_t)(uintptr_t)g_treg[tid].t.mem; n = g_treg[tid].t.L.size; ser = g_treg[tid].t.serial; } registry_unlock();
+        if (!lo) continue;
+        static const vread_range full = {0, ~0ull, 0, 0};
+        const vread_range *hit = g_vread_set_full ? &full : NULL;
+        for (unsigned k = 0; !hit && k < g_vread_nset; k++) if (lo < g_vread_set[k].hi && g_vread_set[k].lo < lo + (n ? n : 1)) hit = &g_vread_set[k];
+        if (hit) { *reg_out = b->reg; *ser_out = ser; return hit; }
+    }
+    return NULL;
+}
+/* Before a draw takes its pass (draw_inner, at the final encoder choice): a pre-raster texture read of a target that a game
+   pass rendered since the last full ordering point needs its pass to begin with the full consumer barrier. With a pass
+   open that began without one, end it (its targets join the set); the next pass begins with the barrier. 1 = ordered. */
+static int vread_before_draw(NvProg *pr) {
+    if ((!g_vread_nset && !g_vread_set_full) || !g_oot_bar_mode || !vread_on()) return 0;
+    if (g_enc && (!g_oot_bar_pass || g_vread_ordered)) return 0;   // the open pass is ordered after the set already
+    g_vread_checks++;
+    NvShader *sh = g_mtk.on ? g_mtk.ts : pr ? pr->sh[0] : nil; int st = g_mtk.on ? 3 : 0, reg = -1; uint64_t ser = 0;
+    const vread_range *hit = vread_stage_hit(sh, st, &reg, &ser);
+    if (!hit && g_mtk.on) { sh = g_mtk.ms; st = 4; hit = vread_stage_hit(sh, st, &reg, &ser); }
+    if (!hit || g_oot_bar_probe_negative == 5) return 0;
+    g_vread_hits++;
+    g_oot_bar_pending = 1; g_oot_bar_pending_bits |= OOT_BAR_VREAD_BIT;
+    static int logon = -1; static const char *pre; static unsigned logged;
+    if (logon < 0) { pre = getenv("TOTK_VERTEX_READ_LOG"); logon = pre != NULL; }
+    if (logon && logged < 400 && sh && !strncmp(sh->key, pre, strlen(pre))) { logged++;
+        MLOG("[vread] F%llu %s vs %.16s st%d reg%d ser=%llu reads [%#llx,%#llx) of pass %llu ser=%llu (%s)", (unsigned long long)atomic_load(&g_cur_frame),
+             g_enc ? "split" : "next pass", sh->key, st, reg, (unsigned long long)ser, (unsigned long long)hit->lo, (unsigned long long)hit->hi,
+             (unsigned long long)hit->pass, (unsigned long long)hit->serial, g_enc ? (rs_using(g_enc) ? "stream" : "direct") : g_vread_set_full ? "set full" : "-"); }
+    if (g_enc) { rp_end(); g_vread_splits++; }
+    return 1;
+}
 static void draw_inner(const p_draw *dw, const p_draw_idx *di) {
     if (!g_mtk.on) mtk_pass_plain_draw();   // OOT_MESH_PASS_SPLIT=2: an ordinary draw after mesh draws starts a pass
     NSUInteger native_output_width=0,native_output_height=0;
@@ -20343,6 +20455,7 @@ frz_plain:;
        that ends the pass returns without touching en again; as a strong local it was a retain + release on every draw.
        defer_replay draws whole replayed draws, which may end the pass: en_keep holds the encoder over it as before. */
     // OOT: the mesh batches for the pass about to open are made in rp_begin_ex (every opening path), not only here.
+    if (vread_before_draw(pr)) { g_fd_dw = dw; g_fd_di = di; }   // TOTK: a pre-raster read of an earlier game pass's target: this draw's pass begins with the full barrier
     __unsafe_unretained id<MTLRenderCommandEncoder> en = g_enc ? g_enc : rp_begin_ex(mode);
     NS_VALID_UNTIL_END_OF_SCOPE id en_keep = nil;
     g_fd_dw = NULL; g_fd_di = NULL;

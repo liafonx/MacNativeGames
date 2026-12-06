@@ -37,7 +37,7 @@ void runtime_gpu_path_probe(const char *which) {
         !strcmp(which, "probe-gpu-ub-rename") ? "renamed inline uniform updates: old/new/newest reads in one submission, copy ordering, final memory, argument buffers dirtied; updates equal to the newest covering one dropped, not across a newer update or a flush; read windows: MSL read-extent scan, no copy for an update past the window, a window-sized copy for one inside it, a whole copy for a computed index" :
         !strcmp(which, "probe-gpu-srgb-view") ? "linear/sRGB render and texture-clear views preserve alpha and mip/layer selection" :
         !strcmp(which, "probe-gpu-depth-output") ? "fragment color preserved without a depth attachment; original fragment depth retained with one" :
-        !strcmp(which, "probe-gpu-draw-barriers") ? "game draw ordering (TOTK 1.4.3): independent passes begin without a barrier; recorded NVN dependencies and shader writes keep their order; compute, copy and helper boundaries preserve GPU pixels and buffer contents" :
+        !strcmp(which, "probe-gpu-draw-barriers") ? "game draw ordering (TOTK 1.4.3): independent passes begin without a barrier; recorded NVN dependencies, shader writes and vertex-stage reads of an earlier pass's target keep their order; compute, copy and helper boundaries preserve GPU pixels and buffer contents" :
         !strcmp(which, "probe-gpu-midclear") ? "masked, scissored color clears inside a render pass with two color targets and depth" :
         !strcmp(which, "probe-gpu-tile") ? "tile-light quad draw replayed through the Metal 4 path" :
         !strcmp(which, "probe-gpu-winding") ? "front-face winding and culling through the Metal 4 render path" :

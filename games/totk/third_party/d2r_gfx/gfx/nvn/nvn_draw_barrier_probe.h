@@ -12,9 +12,9 @@ static void oot_bar_probe_record(uint32_t bits) {
     struct { op_hdr h; uint32_t bits,pad; op_hdr end; } c={{OP_BARRIER,16},bits,0,{OP_END,8}};
     mtl_exec((const uint8_t *)&c);
 }
-static void oot_bar_probe_draw(NvProg *pr,id<MTLRenderPipelineState> ps,id<MTLBuffer> state,
-                               id<MTLTexture> tx,int load,int side,int helper) {
-    oot_bar_before_draw(pr);
+static void oot_bar_probe_draw_ex(NvProg *pr,id<MTLRenderPipelineState> ps,id<MTLBuffer> vbuf,id<MTLBuffer> fbuf,
+                                  id<MTLTexture> tx,int load,int side,int helper) {
+    oot_bar_before_draw(pr);vread_before_draw(pr);
     if(!g_enc) {
         MTL4RenderPassDescriptor *rp=oot_bar_probe_pass(tx,load);
         g_enc=helper ? enc_r_begin(rp) : oot_bar_render_begin(rp);
@@ -23,9 +23,13 @@ static void oot_bar_probe_draw(NvProg *pr,id<MTLRenderPipelineState> ps,id<MTLBu
     enc_r_viewport(g_enc,(MTLViewport){0,0,(double)tx.width,(double)tx.height,0,1});
     NSUInteger x=side==2 ? tx.width/2 : 0, w=side ? tx.width/2 : tx.width;
     enc_r_scissor(g_enc,(MTLScissorRect){x,0,w,tx.height});
-    enc_r_args(g_enc,MTLRenderStageVertex,state.gpuAddress,0);
-    enc_r_args(g_enc,MTLRenderStageFragment,state.gpuAddress,0);
+    enc_r_args(g_enc,MTLRenderStageVertex,vbuf.gpuAddress,0);
+    enc_r_args(g_enc,MTLRenderStageFragment,fbuf.gpuAddress,0);
     enc_r_draw(g_enc,MTLPrimitiveTypeTriangle,0,3);oot_bar_note_draw(pr);
+}
+static void oot_bar_probe_draw(NvProg *pr,id<MTLRenderPipelineState> ps,id<MTLBuffer> state,
+                               id<MTLTexture> tx,int load,int side,int helper) {
+    oot_bar_probe_draw_ex(pr,ps,state,state,tx,load,side,helper);
 }
 int mtl_probe_draw_barriers(void) {
     mtl_init();
@@ -38,6 +42,8 @@ int mtl_probe_draw_barriers(void) {
         "vertex V vb(uint id [[vertex_id]]){return {pos(id),0};}\n"
         "vertex V vr(uint id [[vertex_id]],device const uint*s [[buffer(0)]]){return {pos(id),float(s[0])/255.0f};}\n"
         "vertex V vw(uint id [[vertex_id]],device uint*s [[buffer(0)]]){if(id==0)s[0]=192;return {pos(id),0};}\n"
+        "struct TA {texture2d<float> t;};\n"
+        "vertex V vt(uint id [[vertex_id]],device const TA*a [[buffer(0)]]){return {pos(id),a->t.read(uint2(0,0)).r};}\n"
         "fragment float4 fr(V v [[stage_in]],device const uint*s [[buffer(0)]]){return float4(float(s[0])/255.0f,0,0,1);}\n"
         "fragment float4 fv(V v [[stage_in]]){return float4(v.value,0,0,1);}\n"
         "fragment float4 fw(V v [[stage_in]],device uint*s [[buffer(0)]]){if(uint(v.p.x)==0&&uint(v.p.y)==0)s[0]=128;return float4(0,0,0,1);}\n"
@@ -45,9 +51,9 @@ int mtl_probe_draw_barriers(void) {
         "kernel void k(device uint*s [[buffer(0)]]){s[0]=64;}\n";
     NSError *err=nil;id<MTLLibrary> lib=totk_msl_library(src,&err);
     if(!lib) MDIE("draw-barrier probe compile: %s",err.localizedDescription.UTF8String);
-    const char *vn[]={"vb","vb","vr","vw"},*fn[]={"fr","fw","fv","fc"};
-    id<MTLRenderPipelineState> ps[4];NvProg *pr[4];
-    for(int i=0;i<4;i++) {
+    const char *vn[]={"vb","vb","vr","vw","vt","vb"},*fn[]={"fr","fw","fv","fc","fv","fr"};
+    id<MTLRenderPipelineState> ps[6];NvProg *pr[6];
+    for(int i=0;i<6;i++) {
         MTLRenderPipelineDescriptor *pd=[MTLRenderPipelineDescriptor new];
         pd.vertexFunction=[lib newFunctionWithName:@(vn[i])];pd.fragmentFunction=[lib newFunctionWithName:@(fn[i])];
         pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
@@ -57,6 +63,7 @@ int mtl_probe_draw_barriers(void) {
         for(int st=0;st<2;st++) {
             NvShader *sh=[NvShader new];sh->rf.nb=1;sh->rf.b[0].kind=NVN_RB_SBUFP;
             sh->rf.b[0].rw=(i==1&&st==1)||(i==3&&st==0);pr[i]->sh[st]=sh;
+            if(i>=4&&st==0) {sh->rf.b[0].kind=NVN_RB_TEX;sh->rf.b[0].reg=i==4?1:2;}   // 4: samples X (handle reg 1), 5: an unrelated texture (reg 2)
         }
     }
     id<MTLComputePipelineState> cs=[g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k"] error:&err];
@@ -66,7 +73,17 @@ int mtl_probe_draw_barriers(void) {
     id<MTLTexture> tx=[g_dev newTextureWithDescriptor:td];res_add(tx);
     id<MTLBuffer> state=probe_buf(256),copy=probe_buf(256),out=probe_buf(1024);
     *(uint32_t *)copy.contents=96;int checked=0;
-    for(int round=0;round<16;round++)for(int c=0;c<9;c++) {
+    /* case 9: X, a registered texture that a game pass renders and a later pass's vertex shader samples; Z, an unrelated
+       registered texture; Y, the reading passes' target. The registry ranges stand for the textures' pool memory. */
+    td.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;
+    id<MTLTexture> tx_x=[g_dev newTextureWithDescriptor:td],ty=[g_dev newTextureWithDescriptor:td],tz=[g_dev newTextureWithDescriptor:td];
+    res_add(tx_x);res_add(ty);res_add(tz);
+    static uint8_t xmem[1024],zmem[1024];
+    tex_t xt={0},zt={0};xt.serial=0xffffeb40;xt.mem=xmem;xt.L.size=sizeof xmem;zt.serial=0xffffeb41;zt.mem=zmem;zt.L.size=sizeof zmem;
+    serial_put(xt.serial,tx_x);serial_put(zt.serial,tz);mtl_reg_tex(81,&xt,NULL);mtl_reg_tex(82,&zt,NULL);
+    id<MTLBuffer> xid=probe_buf(256),xval=probe_buf(256);*(MTLResourceID *)xid.contents=tx_x.gpuResourceID;
+    int ncase=vread_on() ? 10 : 9;   // case 9: the pre-raster read check exists in TOTK 1.4.3 builds only
+    for(int round=0;round<16;round++)for(int c=0;c<ncase;c++) {
         *(uint32_t *)state.contents=32;mtl_sub_begin();
         oot_bar_probe_draw(pr[0],ps[0],state,tx,0,0,0);rp_end();
         uint64_t full=g_oot_bar_full,skip=g_oot_bar_skip;
@@ -129,6 +146,25 @@ int mtl_probe_draw_barriers(void) {
             full=g_oot_bar_full;
             oot_bar_probe_draw(pr[2],ps[2],state,tx,0,0,0);
             if(g_oot_bar_full!=full+1) MDIE("draw-barrier probe: primitive-order dependency inside a pass lost");
+        } else if(c==9) {
+            /* a game pass renders X -> native ORDER_FRAGMENTS|INVALIDATE_TEXTURE -> a pass whose first draw samples an
+               unrelated texture before the raster (it keeps the skip) -> a draw whose vertex shader samples X: that pass
+               ends there, the next one begins with the full consumer barrier, and the vertex shader reads what was rendered */
+            *(uint32_t *)xval.contents=100+8*round;
+            R.has_rt=1;R.rt.n=1;R.rt.color[0]=&xt;R.rt.depth=NULL;
+            oot_bar_probe_draw_ex(pr[0],ps[0],state,xval,tx_x,0,0,0);
+            R.has_rt=0;R.rt.n=0;R.rt.color[0]=NULL;
+            oot_bar_probe_record(NVN_BARRIER_ORDER_FRAGMENTS_BIT|NVN_BARRIER_INVALIDATE_TEXTURE_BIT);rp_end();
+            S.tex[0][1]=81;S.tex[0][2]=82;
+            uint64_t fs=g_oot_bar_frag_skip,hits=g_vread_hits,splits=g_vread_splits;
+            oot_bar_probe_draw_ex(pr[5],ps[5],state,state,ty,0,1,0);
+            if(g_oot_bar_frag_skip!=fs+1||g_vread_hits!=hits) MDIE("draw-barrier probe: an unrelated vertex texture read did not keep the skip");
+            full=g_oot_bar_full;
+            oot_bar_probe_draw_ex(pr[4],ps[4],xid,state,ty,1,2,0);
+            if(g_vread_hits!=hits+1||g_vread_splits!=splits+1||g_oot_bar_full!=full+1) MDIE("draw-barrier probe: a vertex read of an earlier pass's target did not take the full barrier");
+            oot_bar_probe_draw_ex(pr[4],ps[4],xid,state,ty,1,2,0);
+            if(g_vread_hits!=hits+1) MDIE("draw-barrier probe: a pass that began with the full barrier was checked again");
+            S.tex[0][1]=S.tex[0][2]=0;
         } else {
             /* no writes -> native ORDER_FRAGMENTS|INVALIDATE_TEXTURE -> a new pass: no consumer barrier either */
             oot_bar_probe_draw(pr[0],ps[0],state,tx,0,0,0);
@@ -142,19 +178,20 @@ int mtl_probe_draw_barriers(void) {
             if(g_oot_bar_frag_skip!=fs+1||g_oot_bar_full!=full) MDIE("draw-barrier probe: fragment-order barrier without writes kept the consumer barrier");
 #endif
         }
-        rp_end();enc_b_copy_texture_buffer(blit(),tx,0,0,MTLOriginMake(0,0,0),MTLSizeMake(16,16,1),out,0,64,1024);
+        rp_end();enc_b_copy_texture_buffer(blit(),c==9?ty:tx,0,0,MTLOriginMake(0,0,0),MTLSizeMake(16,16,1),out,0,64,1024);
         mtl_sub_commit();mtl_finish();
         uint32_t want=c==1?128:c==2?192:c==3?64:c==4?96:c==6||c==8?128:32;
         if(*(uint32_t *)state.contents!=want) MDIE("draw-barrier probe: case %d state=%u expected=%u",c,*(uint32_t *)state.contents,want);
         checked++;
         for(unsigned i=0;i<256;i++) {
             const uint8_t *p=(const uint8_t *)out.contents+4*i;
-            uint32_t red=c==2 ? (i%16<8?32:255) : want;
+            uint32_t red=c==2 ? (i%16<8?32:255) : c==9 ? (i%16<8?32:100+8*round) : want;
             if(abs((int)p[0]-(int)red)>1||p[1]||p[2]||p[3]!=255)
                 MDIE("draw-barrier probe: round %d case %d pixel %u=%u,%u,%u,%u expected red=%u",round,c,i,p[0],p[1],p[2],p[3],red);
             checked++;
         }
     }
-    for(id o in @[tx,state,copy,out])defer_obj_release(o);
+    mtl_reg_tex(81,NULL,NULL);mtl_reg_tex(82,NULL,NULL);serial_del(xt.serial);serial_del(zt.serial);
+    for(id o in @[tx,state,copy,out,tx_x,ty,tz,xid,xval])defer_obj_release(o);
     g_oot_bar_probe_negative=0;atomic_store(&g_oot_bar_request,0);return checked;
 }
