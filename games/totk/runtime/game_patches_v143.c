@@ -523,7 +523,7 @@ static void patch_shadow_res(Module *m){
     shadow_factor=(_Atomic uint32_t *)(void *)(m->base+data+SHADOW_DATA_SLOT);factor_store(shadow_factor,k);
     for(unsigned i=0;i<2;i++){uint32_t j=branch(sites[i].off,stub+i*16);memcpy(m->base+sites[i].off,&j,4);}
     static const Patch sun={0x683604,0x11001d6b,0};   /* add w11,w11,#7: the sun's size, before the and that aligns it */
-    uint64_t sun_stub=stub+32+48;   /* after the depth of field stubs */
+    uint64_t sun_stub=stub+32+48;   /* after the depth of field stubs: +496..+532 (the font raster's stubs follow at +544) */
     if(sun_stub+36>data)runtime_fail("1.4.3 shadow resolution layout");
     for(unsigned i=0;i<36;i++)if(m->base[sun_stub+i])runtime_fail("1.4.3 shadow resolution padding not empty");
     uint32_t sun_word,sun_next;memcpy(&sun_word,m->base+sun.off,4);memcpy(&sun_next,m->base+sun.off+4,4);
@@ -584,8 +584,8 @@ static void patch_dof(Module *m){
    the vertical step ends in `fdiv s14, s0, s3` at main+0x23c0afc. A stub multiplies s0 by the ratio first, [x20+8]
    (x20 holds the calc argument from 0x23c08d8 to the epilogue; the same field the Ultrahand vertical aim multiplies in at
    0x23d3130), then does the original fdiv. s4 is free there (last read at 0x23c0af8; the bl at 0x23c0b14 clobbers it).
-   The stub sits in the patch-area tail at +1072, after DOF (+448..+496) and the 144 words that local patch 0026 reserves
-   (+496..+1072) and before the VR branches at the end of the tail. TOTK_TELESCOPE_REALTIME=0 keeps the shipped step. */
+   The stub sits in the patch-area tail at +1072, after DOF (+448..+496), the shadow resolution patch's sun stub (+496..+532)
+   and the 132 words that local patch 0026 reserves (+544..+1072), and before the VR branches at the end of the tail. TOTK_TELESCOPE_REALTIME=0 keeps the shipped step. */
 static void patch_telescope(Module *m){
 #if TARGET_OS_IPHONE
     (void)m;
@@ -1674,7 +1674,7 @@ void runtime_game_patches(Module *m) {
     patch_shadow_res(m);
     patch_dof(m);
     patch_telescope(m);
-    patch_font_raster(m);   /* local mod 0026: after the VR branches and the DOF stubs have their room */
+    patch_font_raster(m);   /* local mod 0026: after the VR branches and the sun stub (patch_shadow_res) have their room */
     patch_capture_res(m);   /* local patch 0035: sharp name cards (stubs after the telescope stub) */
     const char *enabled = getenv("TOTK_FPS60");
     if (enabled && !strcmp(enabled, "0")) {
