@@ -2153,13 +2153,13 @@ static void patch_fixed_res(Module *m){
    so the input reads about 0.03 ms; and the cost model is tuned for the Switch GPU (about 103 of the 187 budget is fixed
    cost at 1944 lines), so even a true Mac GPU time would never make it step. The load branches to a stub that loads
    budget * r instead: r = the newest finished frame's Metal GPU busy time / TOTK_DRS_TARGET_MS (hle_nvn.c calls
-   dm_drs_gpu_note; the value sits on the data page at +0x1a0 and is 0 until the first frame, which keeps 100 %). The
+   dm_drs_gpu_note; the value sits on the data page at +0x1c0 and is 0 until the first frame, which keeps 100 %). The
    predicted cost at the current size is then about budget * r + 3, so the controller steps down once the GPU time passes
    about 0.98 of the target; its tiers, holds and hysteresis stay as shipped. x10 and s0 are free at the site: the next
    two instructions set them again (both checked). x19 is the controller, its budget at +0xc. The 5-word stub sits in the
    patch-area tail 64 bytes below the VR branches and is written after the other tail stubs, so its zero check sees them.
    Off in VR (the Zonai device menu flickered at tier steps there) and in the iOS export. */
-#define DRS_DATA_SLOT 0x1a0u
+#define DRS_DATA_SLOT 0x1c0u   /* the font raster keeps k at +0x1a0 and its table at +0x1000 (font_raster_v143.h) */
 #if !TARGET_OS_IPHONE
 static _Atomic uint32_t *drs_input;static double drs_target_ms=16.7;
 void dm_drs_gpu_note(double gpu_ms);
@@ -2187,9 +2187,10 @@ static void patch_drs_sensor(Module *m){
     int room=stub>=m->patch_off&&data+DRS_DATA_SLOT+4<=m->size;
     for(unsigned i=0;room&&i<20;i++)if(m->base[stub+i])room=0;
     uint32_t slot=0;if(room)memcpy(&slot,m->base+data+DRS_DATA_SLOT,4);
-    if(!room||slot){fprintf(stderr,"[totk] 1.4.3 dynamic resolution GPU time: no room in the patch area; the game's own input stays\n");return;}
+    if(!room){fprintf(stderr,"[totk] 1.4.3 dynamic resolution GPU time: no room in the patch area; the game's own input stays\n");return;}
+    if(slot){fprintf(stderr,"[totk] 1.4.3 dynamic resolution GPU time: data page +%#x is in use; the game's own input stays\n",DRS_DATA_SLOT);return;}
     const uint32_t words[5]={adrp(10,(uintptr_t)m->base+stub,(uintptr_t)m->base+data),
-        0xbd400142u|((DRS_DATA_SLOT/4)<<10),   /* ldr s2, [x10, #+0x1a0]: GPU ms / target */
+        0xbd400142u|((DRS_DATA_SLOT/4)<<10),   /* ldr s2, [x10, #+0x1c0]: GPU ms / target */
         0xbd400e60u,                           /* ldr s0, [x19, #0xc]: the budget */
         0x1e200842u,                           /* fmul s2, s2, s0 */
         branch(stub+16,site+4)};
