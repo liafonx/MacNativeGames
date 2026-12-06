@@ -61,9 +61,9 @@ class MetalBracketDepth(unittest.TestCase):
                 tree = self.root/version
                 seed = tree/f'build/shader-seed/{version}'
                 self.sources(seed)
-                libs = tree/'build/shader-libs'
+                libs = build_app.shader_lib_folder(tree, version)
                 libs.mkdir()
-                (libs/'compiler.txt').write_text('fake 1 -fmetal-math-mode=safe')
+                (libs/'compiler.txt').write_text(build_app.shader_lib_identity('fake 1', version))
                 (libs/'existing.metallib').write_bytes(b'keep')
                 self.calls.clear()
                 with patch.object(build_app, 'metal_compiler', return_value=('metal', 'fake 1', None)), \
@@ -79,7 +79,7 @@ class MetalBracketDepth(unittest.TestCase):
                     self.calls.clear()
                     build_app.step_shader_libs(tree, tree/'logs', version=version)
                     self.assertEqual(self.calls, {})
-                self.assertEqual((libs/'compiler.txt').read_text(), 'fake 1 -fmetal-math-mode=safe')
+                self.assertEqual((libs/'compiler.txt').read_text(), build_app.shader_lib_identity('fake 1', version))
                 self.assertEqual((libs/'existing.metallib').read_bytes(), b'keep')
                 for source in seed.glob('*.metal'):
                     digest = hashlib.sha256(source.read_bytes()).hexdigest()

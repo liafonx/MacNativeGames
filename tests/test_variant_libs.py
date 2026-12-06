@@ -39,7 +39,7 @@ class VariantLibs(unittest.TestCase):
 
     def test_variants_are_compiled_with_the_startup_shaders_and_listed(self):
         self.build()
-        libs = self.tree/'build/shader-libs'
+        libs = build_app.shader_lib_folder(self.tree, 'v143')
         self.assertTrue((libs/f'{self.good}.metallib').is_file())
         self.assertEqual((libs/f'{self.good}.metallib').read_text(), '// patched variant')
         self.assertTrue((libs/(hashlib.sha256(b'// startup shader').hexdigest()+'.metallib')).is_file())
@@ -58,16 +58,16 @@ class VariantLibs(unittest.TestCase):
                                  'while [ "$1" != "-o" ]; do shift; done\ncp "$3" "$2"\n')   # the source is the last argument
         self.build()
         refused = hashlib.sha256(b'// refuse me').hexdigest()
-        self.assertEqual(json.loads((self.tree/'build/shader-libs'/build_app.REFUSED_LIBS).read_text()), [refused])
-        self.assertEqual(build_app.refused_shader_libs(self.tree, 'fake 1'), {refused})
-        self.assertEqual(build_app.refused_shader_libs(self.tree, 'another compiler'), frozenset())   # it may take them
-        self.assertEqual(build_app.refused_shader_libs(self.root/'none', 'fake 1'), frozenset())
+        self.assertEqual(json.loads((build_app.shader_lib_folder(self.tree, 'v143')/build_app.REFUSED_LIBS).read_text()), [refused])
+        self.assertEqual(build_app.refused_shader_libs(self.tree, 'fake 1', 'v143'), {refused})
+        self.assertEqual(build_app.refused_shader_libs(self.tree, 'another compiler', 'v143'), frozenset())   # it may take them
+        self.assertEqual(build_app.refused_shader_libs(self.root/'none', 'fake 1', 'v143'), frozenset())
 
     def test_no_recorded_variants(self):
         for p in self.variants.iterdir():
             p.unlink()
         self.build()
-        self.assertEqual(json.loads((self.tree/'build/shader-libs/variants-v143.json').read_text()), [])
+        self.assertEqual(json.loads((build_app.shader_lib_folder(self.tree, 'v143')/'variants-v143.json').read_text()), [])
 
 
 class NoMetalCompiler(unittest.TestCase):
@@ -87,7 +87,7 @@ class NoMetalCompiler(unittest.TestCase):
                 build_app.step_shader_libs(self.tree, self.logs, version='v143', required=True)
         self.assertIn('MetalToolchain', str(raised.exception))
         self.assertIn('DEVELOPER_DIR=', str(raised.exception))
-        self.assertFalse((self.tree/'build/shader-libs').exists())
+        self.assertFalse((build_app.shader_lib_folder(self.tree, 'v143')).exists())
 
     def test_a_build_without_it_still_goes_on_and_says_so(self):
         said = []

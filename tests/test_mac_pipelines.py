@@ -143,7 +143,14 @@ class MacPipelinesStamp(unittest.TestCase):
         self.assertEqual(recheck, '1')
         self.assertEqual(self.stamp(), (one, '0'))
         (self.build / 'shader-libs' / ('b' * 64 + '.metallib')).write_bytes(b'lib')
-        self.assertNotEqual(self.stamp()[0], one)
+        two = self.stamp()[0]
+        self.assertNotEqual(two, one)
+        # the same names compiled again (another compiler or math rule): their stamp is an input too
+        (self.build / 'shader-libs/compiler.txt').write_text('fake 1 -fmetal-math-mode=safe')
+        safe = self.stamp()[0]
+        self.assertNotEqual(safe, two)
+        (self.build / 'shader-libs/compiler.txt').write_text('fake 1 -fmetal-math-mode=safe math-rule=r')
+        self.assertEqual(self.stamp()[1], '1')
 
 
 if __name__ == '__main__':

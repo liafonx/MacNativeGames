@@ -8513,16 +8513,52 @@ static NSString *msl_fix_depth_gather(NSString *src) {
     return src;
 }
 #include "nvn_umul_diagnostic.h"
-static id<MTLLibrary> totk_msl_library(NSString *source, NSError **err) {
+/* Tears of the Kingdom 1.4.3 on the Mac: the translated fragment shaders that nvn_frag_math.h allows compile with relaxed
+   math (keeps infs and NaNs, so the NaN guards still work); build_app.py compiles the app's libraries by the same rule.
+   Host-made shaders (clears, probes) and every other game stay on totk_precise_opts. */
+#include "nvn_frag_math.h"
+#if defined(TOTK_GAME_V143) && !TARGET_OS_IPHONE
+#define TOTK_FRAG_MATH 1
+#else
+#define TOTK_FRAG_MATH 0
+#endif
+#if TOTK_FRAG_MATH
+static _Atomic uint64_t g_frag_math_n[4];   // game shaders compiled here, by frag_math_verdict (the library origin line)
+static MTLCompileOptions *totk_relaxed_opts(void) {
+    static MTLCompileOptions *o; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        MTLCompileOptions *x = [MTLCompileOptions new];
+        x.preserveInvariance = YES;
+        if (@available(macOS 15.0, *)) x.mathMode = MTLMathModeRelaxed; else x.fastMathEnabled = NO;
+        o = x;
+    });
+    return o;
+}
+#endif
+static id<MTLLibrary> msl_library_with(NSString *source, MTLCompileOptions *opts, NSError **err) {
     NSError *e = nil;
     NSString *src = oot_umul_diagnostic_source(msl_fix_depth_gather(source));
     for (int attempt = 1;; attempt++) {
-        id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:totk_precise_opts() error:&e];
+        id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:opts error:&e];
         BOOL interrupted = !lib && [e.localizedDescription containsString:@"XPC_ERROR_CONNECTION_INTERRUPTED"];
         if (lib || !interrupted || attempt == 4) { if (err) *err = e; return lib; }
         MLOG("【红】着色器编译服务连接中断（第 %d 次），%d ms 后重试", attempt, attempt * 100);
         usleep((useconds_t)attempt * 100000);
     }
+}
+static id<MTLLibrary> totk_msl_library(NSString *source, NSError **err) { return msl_library_with(source, totk_precise_opts(), err); }
+/* A translated game shader (startup shaders, patched variants, HDR twins): relaxed math where the rule allows it. */
+static id<MTLLibrary> totk_game_msl_library(NSString *source, NSError **err) {
+    MTLCompileOptions *opts = totk_precise_opts();
+#if TOTK_FRAG_MATH
+    static int fast; static dispatch_once_t once;   // measurement: TOTK_FAST_MATH keeps fast math for all
+    dispatch_once(&once, ^{ fast = getenv("TOTK_FAST_MATH") && atoi(getenv("TOTK_FAST_MATH")); });
+    const char *s = source.UTF8String;
+    int v = s ? frag_math_verdict(s, strlen(s)) : FRAG_MATH_NOT_FRAGMENT;
+    atomic_fetch_add_explicit(&g_frag_math_n[v], 1, memory_order_relaxed);
+    if (v == FRAG_MATH_RELAXED && !fast) opts = totk_relaxed_opts();
+#endif
+    return msl_library_with(source, opts, err);
 }
 /* Patched variants of a translated shader (border colours, missing varyings, layer index, no depth output, MetalFX
    roles), compiled from their rewritten source when a draw first needs them: 80-225 ms each with a cold Metal cache, and
@@ -8577,7 +8613,7 @@ static id<MTLLibrary> variant_library_build(NSString *src, NSError **err) {
     if (!pre && !shader_device_libs() && raw) pre = shader_lib_prebuilt(raw);   // compiled into the app from an earlier run's record
 #endif
     if (pre) { atomic_fetch_add_explicit(&g_stat_variant_pre, 1, memory_order_relaxed); return pre; }
-    uint64_t t0 = bp_now(); id<MTLLibrary> lib = totk_msl_library(src, err);
+    uint64_t t0 = bp_now(); id<MTLLibrary> lib = totk_game_msl_library(src, err);
     if (g_variant_bg) atomic_fetch_add_explicit(&g_stat_variant_bg, 1, memory_order_relaxed);
     else {
         atomic_fetch_add_explicit(&g_stat_variant_n, 1, memory_order_relaxed);
@@ -8789,6 +8825,31 @@ static id<MTLLibrary> shader_lib_prebuilt(NSData *src) {
     return lib;
 }
 #endif
+#if TOTK_FRAG_MATH
+/* The math rule the app's prebuilt libraries were compiled with: math-rule=... in their stamp (shader-libs/compiler.txt,
+   build_app.py shader_lib_identity), or "none" (an app made before the rule: all safe math). */
+static const char *lib_stamp_rule(void) {
+    static char rule[64] = "none"; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *dir = shader_libs_dir();
+        NSString *t = dir ? [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"compiler.txt"] encoding:NSUTF8StringEncoding error:nil] : nil;
+        for (NSString *w in [t componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet])
+            if ([w hasPrefix:@"math-rule="]) snprintf(rule, sizeof rule, "%s", [w substringFromIndex:10].UTF8String);
+    });
+    return rule;
+}
+/* Libraries by origin and math: prebuilt by the stamp's rule, compiled here by the scan. MIXED: the app's libraries
+   follow another rule than this runtime compiles with (an app whose libraries were not compiled again). */
+static void frag_math_log(const char *when) {
+    uint64_t pre = atomic_load(&g_rt_prebuilt) + atomic_load(&g_stat_variant_pre); const char *have = lib_stamp_rule();
+    MLOG("[frag-math] %s: rule %s; prebuilt libraries %llu, stamp rule %s%s; compiled here: relaxed %llu, safe %llu (depth %llu, ulp step %llu, not fragment %llu)",
+         when, TOTK_FRAG_MATH_RULE, (unsigned long long)pre, have, pre && strcmp(have, TOTK_FRAG_MATH_RULE) ? " (MIXED)" : "",
+         (unsigned long long)atomic_load(&g_frag_math_n[FRAG_MATH_RELAXED]),
+         (unsigned long long)(atomic_load(&g_frag_math_n[FRAG_MATH_DEPTH]) + atomic_load(&g_frag_math_n[FRAG_MATH_ULP_STEP]) + atomic_load(&g_frag_math_n[FRAG_MATH_NOT_FRAGMENT])),
+         (unsigned long long)atomic_load(&g_frag_math_n[FRAG_MATH_DEPTH]), (unsigned long long)atomic_load(&g_frag_math_n[FRAG_MATH_ULP_STEP]),
+         (unsigned long long)atomic_load(&g_frag_math_n[FRAG_MATH_NOT_FRAGMENT]));
+}
+#endif
 /* Offline compute archives need the Metal function and threadgroup dimensions,
    not the game's argument-binding interpreter. Keep this mode exclusive to the
    archive CLI: compiling an archive never establishes runtime binding support. */
@@ -8837,7 +8898,7 @@ static NvShader *shader_load_mode(NSString *pc, int stage, int archive_compute) 
                     if (raw && (lib = shader_lib_prebuilt(raw))) atomic_fetch_add(&g_rt_prebuilt, 1);
 #endif
                     NSString *src = raw && !lib ? [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding] : nil;
-                    if (src) { lib = totk_msl_library(src, &e); atomic_fetch_add(&g_rt_compiled, 1); } }
+                    if (src) { lib = totk_game_msl_library(src, &e); atomic_fetch_add(&g_rt_compiled, 1); } }
     } else lib = lib_from_file(lp, &e);
     if (rt) { uint64_t pre = atomic_load(&g_rt_prebuilt), com = atomic_load(&g_rt_compiled);
               if ((pre + com) % 200 == 1) MLOG("着色器库：预编译加载 %llu 个，现编 %llu 个", (unsigned long long)pre, (unsigned long long)com); }
@@ -8920,7 +8981,7 @@ static NvShader *shader_load_mode(NSString *pc, int stage, int archive_compute) 
         int kind = hdr_twin_kind(pc);   // TOTK 1.4.3: compose 0ac9a549 and post ac58fc18; BotW 1.9.0: compose f7ee6fe1
         if (kind) {
             NSString *modified = hdr_twin_source(kind, full);
-            NSError *err = nil; id<MTLLibrary> hl = modified ? totk_msl_library(modified, &err) : nil;
+            NSError *err = nil; id<MTLLibrary> hl = modified ? totk_game_msl_library(modified, &err) : nil;
             id<MTLFunction> hf = lib_fn(hl, j[@"entry"]);
             if (hf) { o->hdr_fn = hf; fn_note_src(hf, modified); o->hdr_compose = kind;
                 MLOG("[hdr] %s: HDR twin ready (%s)", o->key, kind == 1 ? "RenoDX-style scene + bloom tone map" : "HDR EASU ceiling removed"); }
@@ -11330,7 +11391,7 @@ static id<MTLFunction> nan_trace_fn(NvShader *fs) {
         [o appendFormat:@"%@\n", l];
     }
     if (in_entry != 3) MDIE("TOTK_NAN_TRACE: could not instrument %s (state %d)", fs->key, in_entry);
-    NSError *err = nil; id<MTLLibrary> lib = totk_msl_library(o, &err);
+    NSError *err = nil; id<MTLLibrary> lib = totk_game_msl_library(o, &err);   // the math of the shader it traces
     id<MTLFunction> fn = lib_fn(lib, fs->fn.name);
     if (!fn) MDIE("TOTK_NAN_TRACE: %s does not compile: %s", fs->key, err.localizedDescription.UTF8String);
     MLOG("TOTK_NAN_TRACE: %s rebuilt with %d checked temporaries, outputs %s", fs->key, instrumented, [outs componentsJoinedByString:@","].UTF8String);
@@ -12723,6 +12784,9 @@ static void warm_worker(NSArray<NSString *> *paths, NSArray<NSString *> *files,
              (unsigned long long)atomic_load(&g_warm_pipeline_count),atomic_load(&g_warm_pipeline_ns)/1e6, warm_threads(),
              atomic_load(&g_par_add_ns)/1e6, (unsigned long long)atomic_load(&g_par_files), atomic_load(&g_par_flush_ns)/1e6);
         MLOG("预热库来源：预编译 %llu 次，源码编译 %llu 次", (unsigned long long)atomic_load(&g_rt_prebuilt), (unsigned long long)atomic_load(&g_rt_compiled));
+#if TOTK_FRAG_MATH
+        frag_math_log("warm-up end");
+#endif
         par_miss_summary("预热结束");
     }
     par_flush_thread(); g_variant_bg = 0; par_write_in_place = 0;   // a queue thread: other work may run on it next
