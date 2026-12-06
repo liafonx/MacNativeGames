@@ -11,7 +11,7 @@
 
 enum {   /* tail, from T: start of each stub */
     PL_T_BENCH = 0, PL_T_LOD = 128, PL_T_FAR = 368, PL_T_FOV = 392, PL_T_SHADOW = 416, PL_T_DOF = 448,
-    PL_T_SUN = 496, PL_T_FONT = FR_STUB_OFF, PL_T_TELESCOPE = 1072, PL_T_CAPTURE = 1088,
+    PL_T_SUN = 496, PL_T_TELESCOPE = 1072, PL_T_CAPTURE = 1088,
     /* tail, below D: the VR branches, the 32 bytes kept free under them, the dynamic-resolution stub */
     PL_TOP_VR = 64, PL_TOP_VR_FREE = 96, PL_TOP_DRS = 128,
     /* data page, from D */
@@ -32,7 +32,7 @@ static const pl_range patch_layout_v143[] = {
     {"benchmark camera stub", PL_TAIL, PL_T_BENCH, PL_LEN_BENCH}, {"LOD stubs", PL_TAIL, PL_T_LOD, PL_LEN_LOD},
     {"render distance stub", PL_TAIL, PL_T_FAR, PL_LEN_FAR}, {"field of view stub", PL_TAIL, PL_T_FOV, PL_LEN_FOV},
     {"shadow resolution stubs", PL_TAIL, PL_T_SHADOW, PL_LEN_SHADOW}, {"depth of field stubs", PL_TAIL, PL_T_DOF, PL_LEN_DOF},
-    {"shadow sun stub", PL_TAIL, PL_T_SUN, PL_LEN_SUN}, {"font raster stubs", PL_TAIL, PL_T_FONT, PL_LEN_FONT},
+    {"shadow sun stub", PL_TAIL, PL_T_SUN, PL_LEN_SUN}, {"font raster stubs", PL_TAIL, FR_STUB_OFF, PL_LEN_FONT},
     {"telescope stub", PL_TAIL, PL_T_TELESCOPE, PL_LEN_TELESCOPE}, {"UI capture stubs", PL_TAIL, PL_T_CAPTURE, PL_LEN_CAPTURE},
     {"VR branches", PL_TOP, PL_TOP_VR, PL_LEN_VR}, {"VR free reserve", PL_TOP, PL_TOP_VR_FREE, PL_LEN_VR_FREE},
     {"dynamic resolution stub", PL_TOP, PL_TOP_DRS, PL_LEN_DRS},

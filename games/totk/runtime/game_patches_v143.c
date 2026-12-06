@@ -429,7 +429,7 @@ static void patch_far_distance(Module *m){
     double k=env_factor("TOTK_FAR_SCALE",0.001);if(k)far_k=k;else k=far_k;
     uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+PL_T_FAR;   /* after the LOD stubs */
     if(stub+PL_LEN_FAR>data||data+FAR_DATA_SLOT+PL_LEN_FAR_DATA>m->size)runtime_fail("1.4.3 render distance layout");
-    for(unsigned i=0;i<24;i++)if(m->base[stub+i])runtime_fail("1.4.3 render distance padding not empty");
+    for(unsigned i=0;i<PL_LEN_FAR;i++)if(m->base[stub+i])runtime_fail("1.4.3 render distance padding not empty");
     static const Patch guards[]={{0x628c30,0xbd413a60,0},{0x628c38,0xbd009e80,0},{0x628c6c,0x91051268,0}};
     for(unsigned i=0;i<3;i++){uint32_t w;memcpy(&w,m->base+guards[i].off,4);if(w!=guards[i].original)runtime_fail("1.4.3 render distance: the camera code does not match");}
     uint32_t words[6]={
@@ -439,6 +439,7 @@ static void patch_far_distance(Module *m){
         0xbd400102|((FAR_DATA_SLOT/4)<<10),                      /* ldr s2, [x8, #+0x184] */
         0x1e220800,                                              /* fmul s0, s0, s2 */
         branch(stub+20,0x628c34)};
+    _Static_assert(sizeof words==PL_LEN_FAR,"1.4.3 render distance stub: size differs from patch_layout_v143.h");
     memcpy(m->base+stub,words,sizeof words);
     far_factor=(_Atomic uint32_t *)(void *)(m->base+data+FAR_DATA_SLOT);far_game=(const float *)(const void *)(m->base+data+FAR_DATA_SLOT+4);
     factor_store(far_factor,k);
@@ -468,7 +469,7 @@ static void patch_fov(Module *m){
     if(k>2)runtime_fail("TOTK_FOV_SCALE takes 0.5 to 2");
     uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+PL_T_FOV;   /* after the far stub */
     if(stub+PL_LEN_FOV>data||data+FOV_DATA_SLOT+PL_LEN_FOV_DATA>m->size)runtime_fail("1.4.3 field of view layout");
-    for(unsigned i=0;i<24;i++)if(m->base[stub+i])runtime_fail("1.4.3 field of view padding not empty");
+    for(unsigned i=0;i<PL_LEN_FOV;i++)if(m->base[stub+i])runtime_fail("1.4.3 field of view padding not empty");
     uint32_t w;memcpy(&w,m->base+0x628c3c,4);
     if(w!=0xbd413e60){fov_taken=1;fprintf(stderr,"[totk] 1.4.3 field of view: the FOV load is taken (Vert+, TOTK_ASPECT_VERT=1); the game's FOV\n");return;}
     static const Patch guards[]={{0x628c40,0x1e210808,0},{0x628c44,0xbd00a280,0},{0x628c6c,0x91051268,0}};
@@ -480,6 +481,7 @@ static void patch_fov(Module *m){
         0xbd400102|((FOV_DATA_SLOT/4)<<10),                      /* ldr s2, [x8, #+0x190] */
         0x1e220800,                                              /* fmul s0, s0, s2 */
         branch(stub+20,0x628c40)};
+    _Static_assert(sizeof words==PL_LEN_FOV,"1.4.3 field of view stub: size differs from patch_layout_v143.h");
     memcpy(m->base+stub,words,sizeof words);
     fov_factor=(_Atomic uint32_t *)(void *)(m->base+data+FOV_DATA_SLOT);factor_store(fov_factor,k);
     uint32_t j=branch(0x628c3c,stub);memcpy(m->base+0x628c3c,&j,4);
@@ -521,6 +523,7 @@ static void patch_shadow_res(Module *m){
     for(unsigned i=0;i<2;i++){
         uint64_t at=stub+i*16,lit=data+SHADOW_DATA_SLOT-(at+4);
         uint32_t words[4]={sites[i].original,0x1c000000|(((uint32_t)(lit>>2)&0x7ffff)<<5)|3,sites[i].replacement,branch(at+12,sites[i].off+4)};
+        _Static_assert(2*sizeof words==PL_LEN_SHADOW,"1.4.3 shadow resolution stubs: size differs from patch_layout_v143.h");
         memcpy(m->base+at,words,sizeof words);
     }
     shadow_factor=(_Atomic uint32_t *)(void *)(m->base+data+SHADOW_DATA_SLOT);factor_store(shadow_factor,k);
@@ -563,7 +566,7 @@ static void patch_dof(Module *m){
     static const Patch next[]={{0x1ec6070,0x7100007f,0},{0x1ec6184,0xf9000bfb,0}};
     uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+PL_T_DOF;   /* after the shadow stubs */
     if(stub+PL_LEN_DOF>data||data+DOF_DATA_SLOT+4>m->size)runtime_fail("1.4.3 depth of field layout");
-    for(unsigned i=0;i<48;i++)if(m->base[stub+i])runtime_fail("1.4.3 depth of field padding not empty");
+    for(unsigned i=0;i<PL_LEN_DOF;i++)if(m->base[stub+i])runtime_fail("1.4.3 depth of field padding not empty");
     for(unsigned i=0;i<2;i++){uint32_t w,n;memcpy(&w,m->base+sites[i].off,4);memcpy(&n,m->base+next[i].off,4);
         if(w!=sites[i].original||n!=next[i].original)runtime_fail("1.4.3 depth of field: the DOF requester does not match");}
     for(unsigned i=0;i<2;i++){
@@ -575,6 +578,7 @@ static void patch_dof(Module *m){
             sites[i].original,                      /* the first instruction */
             branch(at+16,sites[i].off+4),
             0xd65f03c0};                            /* ret: no request stored */
+        _Static_assert(2*sizeof words==PL_LEN_DOF,"1.4.3 depth of field stubs: size differs from patch_layout_v143.h");
         memcpy(m->base+at,words,sizeof words);
     }
     dof_flag=(_Atomic uint32_t *)(void *)(m->base+data+DOF_DATA_SLOT);atomic_store(dof_flag,(uint32_t)dof_off);
@@ -608,6 +612,7 @@ static void patch_telescope(Module *m){
         0x1e240800,                       /* fmul s0, s0, s4 */
         sites[1].original,                /* fdiv s14, s0, s3 */
         branch(stub+12,0x23c0b00)};
+    _Static_assert(sizeof words==PL_LEN_TELESCOPE,"1.4.3 telescope stub: size differs from patch_layout_v143.h");
     memcpy(m->base+stub,words,sizeof words);
     uint32_t j=branch(0x23c0afc,stub);memcpy(m->base+0x23c0afc,&j,4);
     fprintf(stderr,"[totk] 1.4.3 telescope vertical aim takes the frame ratio (main+0x23c0afc), stub +%#llx\n",(unsigned long long)stub);

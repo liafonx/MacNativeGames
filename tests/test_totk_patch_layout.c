@@ -15,7 +15,7 @@ int main(void) {
     int fails = 0;
     uint32_t words[1024];   /* the font raster's stubs must fit their entry: the builder returns the words it wrote */
     FontRasterOffsets at;
-    unsigned font_words = font_raster_build(words, 0x100000000ull, 0x44f28e0, 0x44f4000, &at);
+    unsigned font_words = font_raster_build(words, 0x100000000ull, 0x44f26c0 + FR_STUB_OFF, 0x44f4000, &at);
     if (font_words > FR_WORDS) {
         fprintf(stderr, "FAIL font raster stubs: %u words, the entry holds %u\n", font_words, (unsigned)FR_WORDS);
         fails++;
@@ -26,8 +26,8 @@ int main(void) {
         uint32_t as, ae;
         span(a, &as, &ae);
         uint32_t limit = a->space == PL_DATA ? DATA_PAGE_LEN : PL_TAIL_LEN;
-        if (!a->len || ae > limit) {
-            fprintf(stderr, "FAIL %s: [%#x, %#x) is empty or outside its space (%#x)\n", a->name, as, ae, limit);
+        if (!a->len || a->at > limit || a->len > limit - a->at || (a->space == PL_TOP && a->at < a->len) || (a->space != PL_DATA && (as | a->len) % 4)) {
+            fprintf(stderr, "FAIL %s: [%#x, %#x) is empty, outside its space (%#x) or not word-aligned\n", a->name, as, ae, limit);
             fails++;
         }
         for (unsigned j = i + 1; j < n; j++) {
