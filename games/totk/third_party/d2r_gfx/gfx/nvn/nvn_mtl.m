@@ -3704,6 +3704,25 @@ int mtl_gpu_span(uint64_t f, uint64_t *t0, uint64_t *t1) {
     *t0 = atomic_load(&g_gpu[k].t0); *t1 = atomic_load(&g_gpu[k].t1);
     return *t1 >= *t0 && *t1;
 }
+/* An estimate of the GPU busy time of the newest finished frame, for the game's dynamic-resolution controller (game_patches_v143.c,
+   TOTK_FIXED_RES=0). Every commit tags g_cur_frame, so all command buffers of a frame below it are committed; with none
+   pending and a usable time (> 0, not a frame whose timestamps were all dropped) its time is complete. Busy time is the
+   smaller of the sum of the command-buffer spans and the frame's first-start-to-last-end span: buffers overlap on the
+   GPU, so the sum counts the overlap twice (16.8 ms at an 11.9 ms frame in a light scene), and the span counts the idle
+   time between buffers of a CPU-bound frame; a frame with both gets an upper bound. Looks back up to 8 frames; -1 when
+   none is finished. */
+double mtl_gpu_busy_ms_newest(uint64_t *frame) {
+    uint64_t cur = atomic_load(&g_cur_frame);
+    for (uint64_t j = 1; j <= 8 && j <= cur; j++) {
+        double g = mtl_gpu_ms(cur - j);
+        if (g <= 0) continue;
+        uint64_t t0, t1;
+        if (mtl_gpu_span(cur - j, &t0, &t1) && t1 > t0 && (t1 - t0) / 1e6 < g) g = (t1 - t0) / 1e6;
+        if (frame) *frame = cur - j;
+        return g;
+    }
+    return -1;
+}
 /* A GPU that stops answering (a shader that never ends, a hang) ends the game: the second command buffer that fails with a
    timeout / hang error aborts the process, which lets the kernel tear the GPU context down. Left running, the game resubmits
    the same work every frame, WindowServer starves and the Mac kernel-panics through its watchdog (2026-11-07: a translated

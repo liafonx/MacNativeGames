@@ -19,6 +19,8 @@ static void sysload_note_gpu(double start_s, double end_s);
 /* TAG_BEGIN */
 /* TAG_DONE */
 /* READERS */
+static _Atomic uint64_t g_cur_frame;   /* nvn_mtl.m: the frame being recorded (mtl_set_frame) */
+/* BUSY */
 
 /* ---- the harness ---- */
 static sysload_busy g_busy;
@@ -120,6 +122,32 @@ static void watchdog_elapsed_never_wraps(void) {
     expect_eq((double)gpu_stall_ns(21000000000ull, 0, 10000000000ull), 11000000000.0, "a real hang keeps counting past the limit");
 }
 
+/* The dynamic-resolution sensor (TOTK_FIXED_RES=0) reads an estimate of the newest finished frame's busy time: the
+   smaller of the summed spans and the frame's span. U = 1/512 s is exact in binary, so the times add up exactly. */
+#define U (1.0 / 512)
+static void busy_overlap_counted_once(void) {
+    buffer(20, 500.0, 500.0 + 4 * U); buffer(20, 500.0 + U, 500.0 + 6 * U);   /* sum 9 U, span 6 U */
+    atomic_store(&g_cur_frame, 21);
+    uint64_t f = 0;
+    expect_eq(mtl_gpu_busy_ms_newest(&f), 6 * U * 1e3, "the overlap is counted once");
+    expect(f == 20, "the newest finished frame is read");
+}
+static void busy_gap_not_counted(void) {
+    buffer(21, 510.0, 510.0 + 2 * U); buffer(21, 510.0 + 5 * U, 510.0 + 7 * U);   /* sum 4 U, span 7 U */
+    atomic_store(&g_cur_frame, 22);
+    expect_eq(mtl_gpu_busy_ms_newest(NULL), 4 * U * 1e3, "the gap between buffers is not counted");
+}
+static void busy_skips_a_running_frame(void) {
+    gpu_tag_begin(22); buffer(22, 520.0, 520.0 + U);   /* one buffer of frame 22 still runs */
+    buffer(23, 530.0, 530.0 + U);                      /* the frame being recorded has a finished buffer too */
+    atomic_store(&g_cur_frame, 23);
+    uint64_t f = 0;
+    expect_eq(mtl_gpu_busy_ms_newest(&f), 4 * U * 1e3, "a running frame is skipped");
+    expect(f == 21, "the frame before it is read");
+    atomic_store(&g_cur_frame, 0);
+    expect_eq(mtl_gpu_busy_ms_newest(NULL), -1.0, "no finished frame gives -1");
+}
+
 int main(void) {
     valid_interval_counted();
     zero_start_dropped();
@@ -128,7 +156,10 @@ int main(void) {
     load_line_after_a_gap();
     slot_already_reused();
     watchdog_elapsed_never_wraps();
+    busy_overlap_counted_once();
+    busy_gap_not_counted();
+    busy_skips_a_running_frame();
     if (failures) { fprintf(stderr, "%d checks failed\n", failures); return 1; }
-    printf("GPU span accounting: 7 cases passed\n");
+    printf("GPU span accounting: 10 cases passed\n");
     return 0;
 }
