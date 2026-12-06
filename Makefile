@@ -20,6 +20,7 @@ C_TESTS = \
 	romfs_paths \
 	totk_fog \
 	totk_patch_layout \
+	totk_ui_heap \
 	feedback_settings \
 	controller_map \
 	keyboard_map \
