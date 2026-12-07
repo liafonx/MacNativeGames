@@ -21,6 +21,7 @@
 #include "suit_equip_v143.h"   /* local mod: suit auto-equip */
 #include "patch_layout_v143.h"   /* where each patch below puts its stubs and values; tests/test_totk_patch_layout.c */
 #include "font_raster_v143.h"   /* local mod 0026: sharp text (fonts rasterized at the start canvas) */
+#include "ui_heap_v143.h"   /* UIHeap room for the sharper UI; tests/test_totk_ui_heap.c */
 #include "../third_party/d2r_gfx/gfx/nvn/mfx_target.h"   /* mfx_target_pack: the fixed MetalFX output size */
 _Static_assert(PAD_V143_ASPECT_LEN == 4 * ASPECT_STUB && PAD_V143_VERT_LEN == 2 * ASPECT_VSTUB, "1.4.3 padding: aspect stub sizes");
 #if !TARGET_OS_IPHONE
@@ -1622,6 +1623,7 @@ static void patch_output_res(Module *m);
 static void patch_render_res(Module *m);
 static void patch_fixed_res(Module *m);
 static void patch_drs_sensor(Module *m);
+static void patch_ui_heap(Module *m);
 /* Sharp text (local patch 0026, font_raster_v143.h): the fonts are rasterized k = start canvas height / 1080 times finer.
    TOTK_FONT_RES=0 keeps the shipped raster; the glyph cache stays 2048x4096 as shipped (8192 rows take 8 MiB more from the "UI" heap, which
    emptied UIModule's UIHeap and crashed the save load). The start canvas is the one patch_output_res published (the fonts are built once, at UI
@@ -1687,6 +1689,7 @@ void runtime_game_patches(Module *m) {
     patch_telescope(m);
     patch_font_raster(m);   /* local mod 0026: after the VR branches and the sun stub (patch_shadow_res) have their room */
     patch_capture_res(m);   /* local patch 0035: sharp name cards (stubs after the telescope stub) */
+    patch_ui_heap(m);   /* UIHeap room for the two above (stub after the capture stubs) */
     patch_drs_sensor(m);   /* TOTK_FIXED_RES=0: after every other patch-area tail stub, so its room check sees them */
     const char *enabled = getenv("TOTK_FPS60");
     if (enabled && !strcmp(enabled, "0")) {
@@ -1911,6 +1914,26 @@ uint64_t runtime_output_res_extra_bytes(void){
     if(grow<=0)return 0;
     if(scene)grow*=1.6;
     uint64_t kib=(uint64_t)ceil(113664.0*(1+grow)/1024.0)*1024-113664;return kib<<10;
+}
+/* What UIHeap and the "UI" module heap grow by (ui_heap_v143.h): 0 unless the font raster or the UI captures scale with the
+   start canvas. The first call fixes the value, so the patch and the application pool (services.c) use the same one. */
+uint64_t runtime_ui_heap_extra_bytes(void){
+    static int done;static uint64_t v;
+    if(!done){done=1;
+#if !TARGET_OS_IPHONE
+        const char *f=getenv("TOTK_FONT_RES"),*c=getenv("TOTK_CAPTURE_RES");
+        const int off=f&&!strcmp(f,"0")&&c&&!strcmp(c,"0");
+        if(!off&&!getenv("TOTK_EXPORT_IOS")&&!vr_active())v=ui_heap_extra_bytes_for((double)(unsigned)(runtime_output_size_current()>>32)/1080.0);
+#endif
+    }
+    return v;
+}
+static void patch_ui_heap(Module *m){
+    const uint64_t extra=runtime_ui_heap_extra_bytes();
+    if(!extra)return;
+    if(ui_heap_install(m,extra))
+        fprintf(stderr,"[totk] 1.4.3 UI heap +%llu MiB for the sharper UI: UIHeap %llu KiB (main+%#llx), the \"UI\" module heap the same more (main+%#llx -> stub +%#x after the code)\n",
+                (unsigned long long)(extra>>20),(unsigned long long)((0x1b7f000ull+extra)>>10),(unsigned long long)UH_SIZE_HI,(unsigned long long)UH_CALL,(unsigned)PL_T_UI_HEAP);
 }
 /* The settings panel's picture mode is kept between runs in the file TOTK_PICTURE_MODE names (the launcher: <data>/picture-mode.txt;
    unset: nothing is kept, as before). A start with automatic output sizes restores the saved preset, falling back to

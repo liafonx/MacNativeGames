@@ -115,8 +115,10 @@ int runtime_botw_hd_heaps(void);   /* TOTK_BOTW_HD_HEAPS=1 (game_patches_botw.c)
 #else
 #define APP_POOL_DEFAULT (dram_8gb()?0x1b3400000ULL:0xcd500000ULL)
 #endif
-static uint64_t app_pool(void){static uint64_t v;if(!v){const char *e=getenv("TOTK_APP_POOL");uint64_t extra=(runtime_output_res_extra_bytes()+0x1fffff)&~0x1fffffULL;
- v=e?strtoull(e,NULL,0):APP_POOL_DEFAULT+extra;if(!e&&extra)fprintf(stderr,"[totk] application pool %#llx: +%llu MiB for the bigger texture heaps (TOTK_OUTPUT_RES, TOTK_RENDER_RES)\n",(unsigned long long)v,(unsigned long long)(extra>>20));}return v;}
+__attribute__((weak)) uint64_t runtime_ui_heap_extra_bytes(void){return 0;}   /* TOTK 1.4.3: game_patches_v143.c */
+static uint64_t app_pool(void){static uint64_t v;if(!v){const char *e=getenv("TOTK_APP_POOL");uint64_t extra=(runtime_output_res_extra_bytes()+0x1fffff)&~0x1fffffULL,ui=runtime_ui_heap_extra_bytes();
+ v=e?strtoull(e,NULL,0):APP_POOL_DEFAULT+extra+ui;if(!e&&extra)fprintf(stderr,"[totk] application pool %#llx: +%llu MiB for the bigger texture heaps (TOTK_OUTPUT_RES, TOTK_RENDER_RES)\n",(unsigned long long)v,(unsigned long long)(extra>>20));
+ if(!e&&ui)fprintf(stderr,"[totk] application pool %#llx: +%llu MiB for the UI heap (ui_heap_v143.h)\n",(unsigned long long)v,(unsigned long long)(ui>>20));}return v;}
 /* TOTK: application memory pool reported to the game (default: retail 3.2 GiB, or 6.8 GiB as in an emulator's 8 GB DRAM mode with TOTK_DRAM_8GB; TOTK_OUTPUT_RES adds what its HeapDef overlay gives the texture heaps) */
 #define ALIAS_START ((uintptr_t)alias_space)
 #define STACK_START ((uintptr_t)low_space+STACK_OFF)

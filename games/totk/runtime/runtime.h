@@ -106,6 +106,7 @@ void runtime_boot_count(const char *stage,uint64_t done,uint64_t total);   /* a 
    adds to the texture heap and to Graphics, and so to the application pool (runtime/services.c). */
 int runtime_output_res(unsigned *w,unsigned *h);
 uint64_t runtime_output_res_extra_bytes(void);
+uint64_t runtime_ui_heap_extra_bytes(void);   /* TOTK 1.4.3: what UIHeap grows by (ui_heap_v143.h); the pool grows the same; 0 elsewhere */
 int runtime_render_res(unsigned *w, unsigned *h);   /* TOTK_RENDER_RES above 1600x900 that the heaps count (1.4.3 on the Mac; 0 elsewhere) */
 /* The settings panel's resolution (key 1, frontend.m): 1080p, MetalFX scaling 1080p up to the window, or the game's own
    canvas at its native size (2K; runtime_output_native gives it), the same with MetalFX scaling it up to the window
