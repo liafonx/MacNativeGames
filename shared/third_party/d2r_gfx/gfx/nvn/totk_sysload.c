@@ -128,9 +128,10 @@ static int gpu_util(void) { return -1; }
 /* The busiest thread of this process over the last interval: CPU time (user + system) per thread from thread_info, kept by
    thread id between samples; % of one core. Threads seen for the first time are skipped (no earlier time). */
 enum { MAX_THREADS = 512 };
-typedef struct { uint64_t id, us; } thread_time;
+typedef struct { uint64_t id, us, sys; } thread_time;
 static thread_time g_tt[MAX_THREADS]; static int g_ntt;
-static int busiest_thread(double wall_us, char name[32]) {
+static int busiest_thread(double wall_us, char name[32], int *sys_pct) {   /* sys_pct: kernel share of the busiest thread's time */
+    if (sys_pct) *sys_pct = -1;
     thread_act_array_t th = NULL; mach_msg_type_number_t nth = 0;
     if (task_threads(mach_task_self(), &th, &nth) != KERN_SUCCESS || !th) return -1;
     static thread_time cur[MAX_THREADS]; int ncur = 0; double best = -1; name[0] = 0;
@@ -141,10 +142,13 @@ static int busiest_thread(double wall_us, char name[32]) {
             thread_info(th[i], THREAD_BASIC_INFO, (thread_info_t)&bi, &c2) == KERN_SUCCESS && ncur < MAX_THREADS) {
             uint64_t us = (uint64_t)bi.user_time.seconds * 1000000 + (uint64_t)bi.user_time.microseconds +
                           (uint64_t)bi.system_time.seconds * 1000000 + (uint64_t)bi.system_time.microseconds;
-            cur[ncur++] = (thread_time){idi.thread_id, us};
+            uint64_t sys = (uint64_t)bi.system_time.seconds * 1000000 + (uint64_t)bi.system_time.microseconds;
+            cur[ncur++] = (thread_time){idi.thread_id, us, sys};
             for (int k = 0; k < g_ntt; k++) if (g_tt[k].id == idi.thread_id) {
                 double pct = us >= g_tt[k].us && wall_us > 0 ? (us - g_tt[k].us) / wall_us * 100 : 0;
-                if (pct > best) { best = pct; pthread_t pt = pthread_from_mach_thread_np(th[i]); name[0] = 0; if (pt) pthread_getname_np(pt, name, 32); if (!name[0]) snprintf(name, 32, "thread %llu", (unsigned long long)idi.thread_id); }
+                if (pct > best) { best = pct;
+                    if (sys_pct) { uint64_t du = us > g_tt[k].us ? us - g_tt[k].us : 0, ds = sys > g_tt[k].sys ? sys - g_tt[k].sys : 0; *sys_pct = du ? (int)((ds * 100 + du / 2) / du) : -1; }
+                    pthread_t pt = pthread_from_mach_thread_np(th[i]); name[0] = 0; if (pt) pthread_getname_np(pt, name, 32); if (!name[0]) snprintf(name, 32, "thread %llu", (unsigned long long)idi.thread_id); }
                 break;
             }
         }
@@ -175,14 +179,14 @@ static void *sampler(void *arg) {
     pthread_setname_np("totk-sysload");
     uint64_t b0[SYSLOAD_MAX_CORES], t0[SYSLOAD_MAX_CORES], b1[SYSLOAD_MAX_CORES], t1[SYSLOAD_MAX_CORES];
     int ncpu = cpu_ticks(b0, t0); char kind[SYSLOAD_MAX_CORES]; classify(ncpu, kind);
-    char tname[32]; (void)busiest_thread(0, tname);   // the first thread times
+    char tname[32]; (void)busiest_thread(0, tname, NULL);   // the first thread times
     double w0 = now_s(), g0; pthread_mutex_lock(&g_mu); g0 = g_busy.busy; pthread_mutex_unlock(&g_mu);
     for (unsigned k = 1;; k++) {
         usleep(500000);
         int nc = cpu_ticks(b1, t1);
         sysload_info s = {0}; s.gpu_sys = gpu_util();
         double w1 = now_s(), g1; pthread_mutex_lock(&g_mu); g1 = g_busy.busy; pthread_mutex_unlock(&g_mu);
-        s.thread_max = busiest_thread((w1 - w0) * 1e6, s.thread_name);
+        s.thread_max = busiest_thread((w1 - w0) * 1e6, s.thread_name, &s.thread_sys);
         double gp = w1 > w0 ? (g1 - g0) / (w1 - w0) * 100 : -1;
         s.gpu_game = gp < 0 ? -1 : gp > 100 ? 100 : (int)(gp + 0.5);
         for (int i = 0; i < nc && i < ncpu; i++) {

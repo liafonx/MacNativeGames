@@ -525,6 +525,7 @@ int runtime_app_launch(int argc, char **argv, char ***boot) {
         { NSString *path = [data stringByAppendingPathComponent:@"settings.txt"];
           int badline = settings_txt_apply([NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil]);
           if (badline) { show_error([NSString stringWithFormat:@"%@, line %d: expected TOTK_NAME=value", path, badline]); return 1; } }
+        setenv("TOTK_DROP_TSV", [logs stringByAppendingPathComponent:@"totk-drops.tsv"].UTF8String, 0);   /* runtime/drop_recorder.c; a set path wins */
 #endif
         NSString *profile = env_or("TOTK_PROFILE_DIR", [data stringByAppendingPathComponent:@"profile"]);
         NSString *slot = env_or("TOTK_GAME_SLOT_DIR", [data stringByAppendingPathComponent:@"game-slot"]);

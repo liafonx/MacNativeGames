@@ -9,8 +9,9 @@ enum { SYSLOAD_MAX_CORES = 32 };
    utilisation as macOS reports it (the whole GPU: other apps and our keep-alive spin kernels included, so near 100 % while
    the game runs). gpu_game: the share of time the GPU spent on our command buffers (the game's rendering, MetalFX; not the
    keep-alive). */
-/* thread_max: the busiest thread of this process, % of one core (-1 = not known yet); thread_name: its name (for the log). */
-typedef struct { int np, ne, p[SYSLOAD_MAX_CORES], e[SYSLOAD_MAX_CORES], gpu_sys, gpu_game, thread_max; char thread_name[32]; } sysload_info;
+/* thread_max: the busiest thread of this process, % of one core (-1 = not known yet); thread_name: its name (for the log);
+   thread_sys: the kernel's share of that thread's time, % (-1 = not known). */
+typedef struct { int np, ne, p[SYSLOAD_MAX_CORES], e[SYSLOAD_MAX_CORES], gpu_sys, gpu_game, thread_max, thread_sys; char thread_name[32]; } sysload_info;
 
 int sysload_enabled(void);                       // TOTK_LOAD_OVERLAY=0 hides the line (Mac default on, iOS off)
 void sysload_start(void);                        // starts the sampler thread once (every 0.5 s)
