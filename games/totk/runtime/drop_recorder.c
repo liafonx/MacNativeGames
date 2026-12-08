@@ -5,7 +5,8 @@
    process and system counters, judges each finished second with drop_detect.h and, per drop, writes a [掉帧] log line at
    its start and end and rows to the file TOTK_DROP_TSV names (the launcher sets <logs>/totk-drops.tsv; unset = no file).
    The file also gets a session row and a memory row every 300 s. TOTK_DROP_DEBUG=1 logs every second;
-   TOTK_DROP_DRAWS_MIN sets the draws per frame of an eligible second (default 500).
+   TOTK_DROP_DRAWS_MIN sets the draws per frame of an eligible second (default 1000: the world draws 4,200-4,400 on
+   the heavy test save, the inventory about 525, loading screens under 300).
    games/totk/scripts/drops_report.py reads the file; its test fixture tests/drops_report_fixture.tsv shows every row kind. */
 #include <TargetConditionals.h>
 #if defined(TOTK_GAME_V143) && TARGET_OS_OSX
@@ -106,7 +107,7 @@ static frame_ent g_tf[FR_N];
 static gpu_ent g_tg[GR_N];
 static dd_state g_dd;
 static int64_t g_next_final;
-static double g_target = 60, g_draws_min = 500, g_tgame0 = NAN, g_tb = 1;
+static double g_target = 60, g_draws_min = 1000, g_tgame0 = NAN, g_tb = 1;
 static int g_debug, g_assume_focus, g_ncpu = 1;
 static FILE *g_tsv;
 static uint64_t g_late;
