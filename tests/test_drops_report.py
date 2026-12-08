@@ -118,6 +118,19 @@ class Causes(unittest.TestCase):
     def test_gpu_bound_with_other_load_contributor(self):
         self.has(self.check(1, 13, 'GPU-bound'), 'other load 2.6 cores (Time Machine:1.40)')
 
+    def test_mac_memory_pressure(self):
+        # 2026-12-08 test run: macOS swapped and compressed while the game streamed textures; the kernel's CPU is unnamed
+        d, s = BY_ID[(0, 3)]
+        row = dict(d.row, pressure_max=2.0, swap0_mb=3045.0, swap1_mb=3778.0, sys_comp_s=129.9, other_cores=2.89,
+                   top='CodexBar:0.56,spotlightknowledged.updater:0.09')
+        cause, label, notes = dr.classify(row, s)
+        self.assertEqual(cause, 'memory pressure')
+        self.assertIn('on the Mac (swap +733 MB, compression 130 MB/s)', label)
+        self.assertIn('also: background load', notes)
+        cause, label, _ = dr.classify(dict(row, pressure_max=1.0), s)
+        self.assertEqual(cause, 'background load')
+        self.assertIn('2.89 cores, 2.2 unnamed', label)
+
     def test_cpu_bound_needs_gpu_coverage(self):
         d, s = BY_ID[(1, 7)]
         thin = dict(d.row, thr_pct=92.0, gpu_ms=10.0, ft_p50=24.0, gpu_n=3.0, frames=700.0)

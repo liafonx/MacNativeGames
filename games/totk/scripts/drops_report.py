@@ -22,6 +22,8 @@ THRESHOLDS = {
     "lowpower_core_ratio": 0.9,   # Low Power Mode counts as thermal when game_cores <= this x game_cores_b
     "comp_rise_mb": 100,          # memory pressure: the game's compressed memory grew by at least this
     "pressure_level": 2,          # memory pressure: system pressure level (2 warning, 4 critical) ...
+    "sys_swap_mb": 256,           # memory pressure on the Mac: at that pressure level, swap grew by this much ...
+    "sys_comp_mb_s": 50,          # ... or the Mac compressed this many MB/s
     "pagein_ratio": 3,            # ... or page-ins/s >= this x max(baseline, 1) ...
     "gdecomp_ratio": 3,           # ... or decompression MB/s >= this x max(baseline, 1)
     "bg_cores_min": 2.0,          # background load: other processes use at least this many cores ...
@@ -213,13 +215,17 @@ def rule_thermal(d, s):
 
 def rule_memory(d, s):
     rise = diff(d, "comp1_mb", "comp0_mb")
-    if not ge(rise, T["comp_rise_mb"]):
-        return None
-    pi, gd = d.get("pageins_s"), d.get("gdecomp_s")
-    pib, gdb = d.get("pageins_s_b"), d.get("gdecomp_s_b")
-    if (ge(d.get("pressure_max"), T["pressure_level"]) or ge(pi, scale(T["pagein_ratio"], None if pib is None else max(pib, 1)))
-            or ge(gd, scale(T["gdecomp_ratio"], None if gdb is None else max(gdb, 1)))):
-        return f"memory pressure on the game (compressed +{rise:.0f} MB)"
+    if ge(rise, T["comp_rise_mb"]):
+        pi, gd = d.get("pageins_s"), d.get("gdecomp_s")
+        pib, gdb = d.get("pageins_s_b"), d.get("gdecomp_s_b")
+        if (ge(d.get("pressure_max"), T["pressure_level"]) or ge(pi, scale(T["pagein_ratio"], None if pib is None else max(pib, 1)))
+                or ge(gd, scale(T["gdecomp_ratio"], None if gdb is None else max(gdb, 1)))):
+            return f"memory pressure on the game (compressed +{rise:.0f} MB)"
+    # The kernel's compressor and swap work has no readable process CPU: it shows as unnamed other load.
+    swap, comp = diff(d, "swap1_mb", "swap0_mb"), d.get("sys_comp_s")
+    if ge(d.get("pressure_max"), T["pressure_level"]) and (ge(swap, T["sys_swap_mb"]) or ge(comp, T["sys_comp_mb_s"])):
+        parts = [f"swap +{swap:.0f} MB" if swap is not None else "", f"compression {comp:.0f} MB/s" if comp is not None else ""]
+        return "memory pressure on the Mac (" + ", ".join(p for p in parts if p) + ")"
 
 
 def rule_background(d, s):
@@ -228,7 +234,9 @@ def rule_background(d, s):
         return None
     k = T["bg_drop_ratio"]
     if le(d.get("game_cores"), scale(k, d.get("game_cores_b"))) or le(d.get("thr_pct"), scale(k, d.get("thr_pct_b"))):
-        return f"background load: {top_text(d)} ({oc:g} cores, {ob:g} before)"
+        named = sum(float(c) for _, _, c in (x.rpartition(":") for x in (d.get("top") or "").split(",")) if c.replace(".", "", 1).isdigit())
+        unnamed = f", {oc - named:.1f} unnamed" if oc - named >= 0.5 else ""
+        return f"background load: {top_text(d)} ({oc:g} cores{unnamed}, {ob:g} before)"
 
 
 def rule_shader(d, s):
