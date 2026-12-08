@@ -9513,9 +9513,12 @@ static int pkg_rep_cmp(const void *a, const void *b) {
     if (x->hi != y->hi) return x->hi < y->hi ? -1 : 1;
     return memcmp(&x->k, &y->k, sizeof x->k);
 }
+static _Atomic uint64_t g_copy_total_b, g_copy_idle_b;   /* the last copy report's totals, for the drop recorder's memory rows */
+void mtl_copy_totals(uint64_t *copies, uint64_t *idle) { *copies = atomic_load(&g_copy_total_b); *idle = atomic_load(&g_copy_idle_b); }
 static void pkg_identity_report(pkg_rep *v, size_t n) {
     uint64_t idle_n = 0, idle_b = 0, range_n = 0, range_b = 0, same_n = 0, same_b = 0;
     for (size_t i = 0; i < n; i++) if (g_sub_serial - v[i].used >= PKG_IDLE_REPORT) { idle_n++; idle_b += v[i].bytes; }
+    atomic_store(&g_copy_idle_b, idle_b);
     qsort(v, n, sizeof *v, pkg_rep_cmp);
     struct { uintptr_t lo, hi; uint64_t pf, w, h; size_t copies, descs; } top[3] = {{0}};
     for (size_t i = 0; i < n;) {
@@ -9553,6 +9556,7 @@ static void pkg_orphan_report(void) {
     uint64_t total = 0, orphan_n = 0, orphan_b = 0;
     pthread_mutex_lock(&g_mu);
     for (size_t i = 0; i < n; i++) { total += v[i].bytes; if (!pidx_find_mut(&g_pools, v[i].lo, v[i].hi - v[i].lo)) { orphan_n++; orphan_b += v[i].bytes; } }
+    atomic_store(&g_copy_total_b, total);
     pthread_mutex_unlock(&g_mu);
     MLOG("素材贴图副本 至提交 %llu：在册 %zu 个 / %llu MB，其中所在内存池已删 %llu 个 / %llu MB", (unsigned long long)g_sub_serial, n, (unsigned long long)(total >> 20),
          (unsigned long long)orphan_n, (unsigned long long)(orphan_b >> 20));

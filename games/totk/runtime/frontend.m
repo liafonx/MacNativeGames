@@ -193,10 +193,15 @@ static _Atomic int titleFree;   /* runtime_warm_title: the warm-up no longer hol
 static TOTKPlaytime *playtime;
 static NSTimer *playtimeTimer;
 static BOOL playtimeSleeping;
+static _Atomic int frontActive = -1;   /* the game window is in front and playing (front_playtime_tick); -1 = not known */
+int dm_window_active(void) { return atomic_load(&frontActive); }   /* drop_recorder.c */
+int dm_thermal_now(void) { return (int)NSProcessInfo.processInfo.thermalState; }   /* hle_nvn.c 温控, drop_recorder.c */
+int dm_lowpower_now(void) { return NSProcessInfo.processInfo.lowPowerModeEnabled ? 1 : 0; }
 static void front_playtime_tick(BOOL stopping) {
- if(!playtime)return;
  BOOL running=!stopping&&!playtimeSleeping&&NSApp.isActive&&window.isKeyWindow
   &&!window.miniaturized&&atomic_load(&presentedFrames)&&!atomic_load(&warmPending);
+ atomic_store(&frontActive,running?1:0);
+ if(!playtime)return;
  [playtime tick:runtime_now_ns()/1e9 active:running];
  if(stopping)[playtime save];
 }

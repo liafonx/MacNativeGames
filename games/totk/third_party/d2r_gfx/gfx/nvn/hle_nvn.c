@@ -3287,6 +3287,11 @@ __attribute__((weak)) int dm_thermal_now(void) { return -1; }   // 缺省（Mac�
 #define LFN 16
 typedef struct { uint64_t f; double fr, nv, t_s, make_ms, up_mb, up_ms; unsigned pso, lib, up, rup, draws, passes, views, variants, variants_pre, variants_bg, plain_draws; double variant_ms; int ls; } lf_rec;   // ls：这一帧出图时读取画面是否盖着 | ls: whether the loading screen was covering the picture when this frame was presented
 static lf_rec g_lf[LFN];
+#include "drop_hooks.h"   // runtime/drop_recorder.c (TOTK 1.4.3, Mac); weak no-ops elsewhere
+__attribute__((weak)) void dm_drop_frame(const dm_drop_frame_rec *r) { (void)r; }
+__attribute__((weak)) void dm_drop_gpu(uint64_t frame, double gpu_ms) { (void)frame; (void)gpu_ms; }
+extern int dm_drop_active(void) __attribute__((weak));   // drop_recorder.c: 1 = recording; absent = no record is built
+extern int mtl_gpu_span(uint64_t f, uint64_t *t0, uint64_t *t1);
 #include "fps_overlay.h"   // hitch_info: every long frame on the corner panel (the graphics unit tests link without it: weak)
 extern void hitch_overlay_note(const hitch_info *h, uint64_t now_ns) __attribute__((weak));
 extern void dm_drs_gpu_note(double gpu_ms) __attribute__((weak));   // game_patches_v143.c: the GPU time the game's dynamic resolution steers on (TOTK_FIXED_RES=0)
@@ -3850,6 +3855,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
             static uint64_t pviews; uint64_t views = mtl_view_stats();
             r->draws = (unsigned)(dr - prev_draw); r->passes = (unsigned)(ps - prev_pass); r->views = (unsigned)(views - pviews); pviews = views;
             static uint64_t pvn, pvns, pvp, pvb, pvl; uint64_t vn, vns, vp, vb, vl; mtl_variant_stats(&vn, &vns, &vp, &vb, &vl); r->variants = (unsigned)(vn - pvn); r->variant_ms = (vns - pvns) / 1e6; r->variants_pre = (unsigned)(vp - pvp); r->variants_bg = (unsigned)(vb - pvb); r->plain_draws = (unsigned)(vl - pvl); pvn = vn; pvns = vns; pvp = vp; pvb = vb; pvl = vl;
+            if (dm_drop_active && dm_drop_active() == 1) { double work = -1; if (g_game_sys) { int64_t wt = *(volatile int64_t *)(uintptr_t)(g_game_sys + 0x118); double ms = wt / 19200.0; if (ms >= 0 && ms < 10000) work = ms; }   // as game_work_tick
+              dm_drop_frame(&(dm_drop_frame_rec){.frame = f, .t_s = r->t_s, .frame_ms = r->fr, .sub_ms = r->nv, .up_mb = r->up_mb, .up_ms = r->up_ms, .make_ms = r->make_ms, .work_ms = work,
+                  .draws = r->draws, .up_n = r->up, .reup_n = r->rup, .pso_n = r->pso + r->lib, .game_iv = o->interval, .ticks = (int)present_ticks(o), .hold = game_hold_fps()}); }
         }
         plib = lib_; ppso = pso_;
         trow(f, "@t_s", (now_ns() - g_t0_ns) / 1e9);
@@ -3860,7 +3868,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     g_acq_wait_ns = g_pq_wait_ns = 0;
     PSTEP(PS_STATS);
     if (dm_drs_gpu_note) { double g = mtl_gpu_busy_ms_newest(NULL); if (g > 0) dm_drs_gpu_note(g); }   // the newest finished frame: the 8-frame-late read below lags too much to steer on
-    if (f >= 8) { double g = mtl_gpu_ms(f - 8); if (g >= 0) { tpush(3, g); trow(f - 8, "@gpu_ms", g); g_hr[g_hn++ % HRN] = g; }   // GPU 时间滞后 8 帧取（已完成） | GPU time is taken 8 frames late (already completed)
+    if (f >= 8) { double g = mtl_gpu_ms(f - 8); if (g >= 0) { tpush(3, g);
+            if (dm_drop_active && dm_drop_active() == 1) { double gb = g; uint64_t a0, a1; if (mtl_gpu_span(f - 8, &a0, &a1) && a1 > a0 && (a1 - a0) / 1e6 < gb) gb = (a1 - a0) / 1e6; if (gb > 0) dm_drop_gpu(f - 8, gb); }   // busy time: buffers overlap (mtl_gpu_busy_ms_newest)
+            trow(f - 8, "@gpu_ms", g); g_hr[g_hn++ % HRN] = g; }   // GPU 时间滞后 8 帧取（已完成） | GPU time is taken 8 frames late (already completed)
         { lf_rec *r = &g_lf[(f - 8) % LFN];   // 长帧日志（缺省开，DM_LONGFRAME=0 关）：整帧 > 20 ms 或 GPU > 16.7 ms、且明显高于近况，才打一行 | long-frame log (on by default, DM_LONGFRAME=0 turns it off): a line is printed only when the whole frame > 20 ms or GPU > 16.7 ms, and it is clearly above recent conditions
           static int on = -1; if (on < 0) { const char *e = getenv("DM_LONGFRAME"); on = !(e && !strcmp(e, "0")); }
           // 「长」是相对近况说的：稳定跑在 30 帧（菜单 / 无窗口宿主）或持续过载时每帧都 > 20 ms，那不是长帧，不刷屏——要比近 16 帧的滑动均值高出四成才算

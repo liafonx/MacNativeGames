@@ -778,6 +778,13 @@ uint32_t (*dm_thread_tick_fn)(void);   // 取当前游戏拍；diag.c 初始化�
 void crash_thread_init(void);
 void guest_thread_init(void);   // thread.c：每线程 TSD 槽（门、x18、TLS、TLR）唯一设置点 | thread.c: the single place that sets the per-thread TSD slots (gate, x18, TLS, TLR)
 __attribute__((weak)) void runtime_hle_stack_set(uintptr_t top) { (void)top; }   // standalone thread probe: no host-stack switch
+#if defined(TOTK_GAME_V143)
+static uint64_t g_main_code_base, g_main_code_size;
+static void main_code_run(void) {   /* main's first code run, once, for thread names */
+    uint64_t mb = (uint64_t)(uintptr_t)runtime_module_base("main"), base = 0, size = 0; unsigned st = 0, pm = 0, at = 0;
+    if (mb && runtime_module_query(mb, &base, &size, &st, &pm, &at)) { g_main_code_base = base; g_main_code_size = size; }
+}
+#endif
 static void *thread_main(void *p) {
     thr_t *t = p;
     pthread_setspecific(g_keythr, t);
@@ -785,6 +792,15 @@ static void *thread_main(void *p) {
     qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0;
     pthread_get_qos_class_np(pthread_self(), &qc, &rp); t->qos = (uint32_t)qc;
     t->mport = pthread_mach_thread_np(pthread_self());
+#if defined(TOTK_GAME_V143)
+    {   /* the name the load line and the drop recorder show: guest handle and entry */
+        static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, main_code_run);
+        char nm[64];
+        if (g_main_code_size && t->entry >= g_main_code_base && t->entry - g_main_code_base < g_main_code_size) snprintf(nm, sizeof nm, "g h%#x main+%#llx", (unsigned)t->handle, (unsigned long long)(t->entry - g_main_code_base));
+        else snprintf(nm, sizeof nm, "g h%#x %#llx", (unsigned)t->handle, (unsigned long long)t->entry);
+        pthread_setname_np(nm);
+    }
+#endif
 
     guest_thread_init();
     pthread_mutex_lock(&G); while (!t->started) pthread_cond_wait(&t->cv, &G); core_take(t); pthread_mutex_unlock(&G);
