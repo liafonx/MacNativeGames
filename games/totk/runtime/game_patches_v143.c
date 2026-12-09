@@ -22,6 +22,8 @@
 #include "patch_layout_v143.h"   /* where each patch below puts its stubs and values; tests/test_totk_patch_layout.c */
 #include "font_raster_v143.h"   /* local mod 0026: sharp text (fonts rasterized at the start canvas) */
 #include "ui_heap_v143.h"   /* UIHeap room for the sharper UI; tests/test_totk_ui_heap.c */
+#include "drs_levels_v143.h"   /* finer dynamic-resolution levels; tests/test_drs_levels.c */
+_Static_assert(PL_LEN_DRS_LEVELS == 4 * DL_STUB_WORDS, "1.4.3 dynamic resolution levels: stub size");
 #include "../third_party/d2r_gfx/gfx/nvn/mfx_target.h"   /* mfx_target_pack: the fixed MetalFX output size */
 _Static_assert(PAD_V143_ASPECT_LEN == 4 * ASPECT_STUB && PAD_V143_VERT_LEN == 2 * ASPECT_VSTUB, "1.4.3 padding: aspect stub sizes");
 #if !TARGET_OS_IPHONE
@@ -2188,7 +2190,8 @@ static void patch_fixed_res(Module *m){
    budget * r instead: r = the newest finished frame's Metal GPU busy time / TOTK_DRS_TARGET_MS (hle_nvn.c calls
    dm_drs_gpu_note; the value sits on the data page at +0x1c0 and is 0 until the first frame, which keeps 100 %). The
    predicted cost at the current size is then about budget * r + 3, so the controller steps down once the GPU time passes
-   about 0.98 of the target; its tiers, holds and hysteresis stay as shipped. x10 and s0 are free at the site: the next
+   about 0.98 of the target; its holds and hysteresis stay as shipped, and drs_levels_install puts finer levels in place
+   of the game's (drs_levels_v143.h, TOTK_DRS_STEPS). x10 and s0 are free at the site: the next
    two instructions set them again (both checked). x19 is the controller, its budget at +0xc. The 5-word stub sits in the
    patch-area tail 64 bytes below the VR branches and is written after the other tail stubs, so its zero check sees them.
    Off in VR (the Zonai device menu flickered at tier steps there) and in the iOS export. */
@@ -2197,6 +2200,61 @@ static void patch_fixed_res(Module *m){
 static _Atomic uint32_t *drs_input;static double drs_target_ms=16.7;
 void dm_drs_gpu_note(double gpu_ms);
 void dm_drs_gpu_note(double gpu_ms){if(drs_input)factor_store(drs_input,gpu_ms/drs_target_ms);}
+/* The levels in place of the game's (drs_levels_v143.h): TOTK_DRS_STEPS unset -> 95 to 70 %, 0 -> the game's own, one
+   step -> that level alone. Every site is checked before anything is written. */
+static uint8_t drs_steps[DL_MAX_STEPS];static unsigned drs_step_count;
+static const Patch drs_level_sites[]={
+    {0x585e80,0x94000291,0},   /* bl main+0x5868c4: the level-list builder, from the renderer's mode setup */
+    {0xb755a8,0x17e844c7,0},   /* b main+0x5868c4: the builder, tail call of the controller's constructor path */
+    {0x5868c4,0xd101c3ff,0},{0x5868c8,0xa9017bfd,0},   /* the builder: sub sp, sp, #0x70; stp x29, x30, [sp, #0x10] */
+    {0xb754d4,0x52800117,0},{0xb75524,0xb9017a97,0},   /* the constructor: mov w23, #8; str w23, [x20, #0x178] (8 nodes) */
+    {0x584748,0xf940ae68,0},{0x584760,0xb940114b,0},{0x584784,0xb9400557,0},   /* the picker's walk: head, id +0x10, scale +0x4 */
+};
+static void drs_levels_describe(char *out,size_t size,DlNode *const list[],unsigned n){
+    size_t used=0;out[0]=0;
+    for(unsigned i=0;i<n&&used<size;i++){
+        int k=snprintf(out+used,size-used,"%s%.1f%s",i?" ":"",list[i]->scale*100.0,list[i]->fsr?"+FSR":"");
+        if(k<0)break;used+=(size_t)k;
+    }
+}
+static void drs_levels_built(uint8_t *ctl,uint32_t site){
+    const char *from=site?"controller start":"mode setup",*why="";
+    DlNode *list[DL_POOL];unsigned n;char game[128],now[128];
+    if(!dl_walk(ctl,list,&n,&why)){fprintf(stderr,"[totk] 1.4.3 dynamic resolution levels (%s): the game's list stays (%s)\n",from,why);return;}
+    drs_levels_describe(game,sizeof game,list,n);
+    if(!dl_is_shipped(list,n)){fprintf(stderr,"[totk] 1.4.3 dynamic resolution levels (%s): the game's list %s stays (not Console_900)\n",from,game);return;}
+    dl_rebuild(ctl,list,drs_steps,drs_step_count);
+    if(!dl_walk(ctl,list,&n,&why)){fprintf(stderr,"[totk] 1.4.3 dynamic resolution levels (%s): rebuilt list fails its check (%s)\n",from,why);return;}
+    drs_levels_describe(now,sizeof now,list,n);
+    fprintf(stderr,"[totk] 1.4.3 dynamic resolution levels (%s): %s -> %s %%, FSR charge %u\n",from,game,now,ctl[DL_CTL_FSR_CHARGE]);
+}
+static void drs_levels_install(Module *m){
+    const char *e=getenv("TOTK_DRS_STEPS");
+    const int mode=dl_steps_parse(e,drs_steps,&drs_step_count);
+    if(mode==DL_OFF){fprintf(stderr,"[totk] 1.4.3 dynamic resolution levels: the game's own (TOTK_DRS_STEPS=0)\n");return;}
+    if(mode==DL_BAD)fprintf(stderr,"[totk] TOTK_DRS_STEPS=%s ignored (0, 95, 90, 85, 80, 75 or 70): levels 95 to 70 %%\n",e);
+    for(size_t i=0;i<sizeof drs_level_sites/sizeof *drs_level_sites;i++){
+        uint32_t w;memcpy(&w,m->base+drs_level_sites[i].off,4);
+        if(w!=drs_level_sites[i].original){
+            fprintf(stderr,"[totk] 1.4.3 dynamic resolution levels: main+%#llx holds %08x, expected %08x; the game's levels stay\n",
+                    (unsigned long long)drs_level_sites[i].off,w,drs_level_sites[i].original);
+            return;
+        }
+    }
+    const uint64_t data=(m->file_size+0x3fff)&~0x3fffULL,stub=((m->file_size+15)&~15ULL)+PL_T_DRS_LEVELS;
+    int room=stub>=m->patch_off&&stub+PL_LEN_DRS_LEVELS<=data-PL_TOP_DRS;
+    for(unsigned i=0;room&&i<PL_LEN_DRS_LEVELS;i++)if(m->base[stub+i])room=0;
+    const uint32_t setup=dl_branch(DL_SITE_SETUP,stub,1),start=dl_branch(DL_SITE_START,stub+DL_STUB_ENTRY_START,0);
+    uint32_t w[DL_STUB_WORDS];
+    if(!room||!setup||!start||!dl_stub(w,stub,DL_BUILDER,0)){fprintf(stderr,"[totk] 1.4.3 dynamic resolution levels: no room in the patch area; the game's levels stay\n");return;}
+    dl_stub(w,stub,DL_BUILDER,(uint64_t)(uintptr_t)runtime_hle_wrap_named((void *)drs_levels_built,"dynamic resolution levels"));
+    memcpy(m->base+stub,w,sizeof w);
+    memcpy(m->base+DL_SITE_SETUP,&setup,4);memcpy(m->base+DL_SITE_START,&start,4);
+    char steps[48]="";size_t used=0;
+    for(unsigned i=0;i<drs_step_count;i++)used+=(size_t)snprintf(steps+used,sizeof steps-used,"%s%u",i?", ":"",drs_steps[i]);
+    fprintf(stderr,"[totk] 1.4.3 dynamic resolution levels %s %% with FSR in place of the game's (main+%#llx, main+%#llx -> stub main+%#llx)\n",
+            steps,(unsigned long long)DL_SITE_SETUP,(unsigned long long)DL_SITE_START,(unsigned long long)stub);
+}
 #endif
 static void patch_drs_sensor(Module *m){
     const char *e=getenv("TOTK_FIXED_RES");
@@ -2232,6 +2290,7 @@ static void patch_drs_sensor(Module *m){
     const uint32_t b=branch(site,stub);memcpy(m->base+site,&b,4);
     fprintf(stderr,"[totk] 1.4.3 dynamic resolution steers on the GPU time, target %.1f ms (main+%#llx -> stub main+%#llx)\n",
             drs_target_ms,(unsigned long long)site,(unsigned long long)stub);
+    drs_levels_install(m);
 #endif
 }
 /* The game's canvas: any size up to the swapchain's. The scene size goes first (the game rebuilds when told). */

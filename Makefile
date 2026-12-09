@@ -21,6 +21,7 @@ C_TESTS = \
 	totk_fog \
 	totk_patch_layout \
 	totk_ui_heap \
+	drs_levels \
 	feedback_settings \
 	controller_map \
 	keyboard_map \

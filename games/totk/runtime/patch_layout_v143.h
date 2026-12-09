@@ -11,7 +11,7 @@
 
 enum {   /* tail, from T: start of each stub */
     PL_T_BENCH = 0, PL_T_LOD = 128, PL_T_FAR = 368, PL_T_FOV = 392, PL_T_SHADOW = 416, PL_T_DOF = 448,
-    PL_T_SUN = 496, PL_T_TELESCOPE = 1072, PL_T_CAPTURE = 1088, PL_T_UI_HEAP = 1280,
+    PL_T_SUN = 496, PL_T_TELESCOPE = 1072, PL_T_CAPTURE = 1088, PL_T_UI_HEAP = 1280, PL_T_DRS_LEVELS = 1368,
     /* tail, below D: the VR branches, the 32 bytes kept free under them, the dynamic-resolution stub */
     PL_TOP_VR = 64, PL_TOP_VR_FREE = 96, PL_TOP_DRS = 128,
     /* data page, from D */
@@ -22,7 +22,7 @@ enum {   /* tail, from T: start of each stub */
     PL_TAIL_LEN = 0x1940
 };
 enum { PL_LEN_BENCH = 128, PL_LEN_LOD = 12 * 5 * 4, PL_LEN_FAR = 24, PL_LEN_FOV = 24, PL_LEN_SHADOW = 32, PL_LEN_DOF = 48,
-       PL_LEN_SUN = 36, PL_LEN_FONT = 4 * FR_WORDS, PL_LEN_TELESCOPE = 16, PL_LEN_CAPTURE = 4 * 48, PL_LEN_UI_HEAP = 88,
+       PL_LEN_SUN = 36, PL_LEN_FONT = 4 * FR_WORDS, PL_LEN_TELESCOPE = 16, PL_LEN_CAPTURE = 4 * 48, PL_LEN_UI_HEAP = 88, PL_LEN_DRS_LEVELS = 80,
        PL_LEN_VR = 56, PL_LEN_VR_FREE = 32, PL_LEN_DRS = 20, PL_LEN_BENCH_DATA = 112, PL_LEN_FAR_DATA = 8, PL_LEN_FOV_DATA = 8,
        PL_LEN_FONT_T = 4 * FR_T_COUNT };
 
@@ -34,7 +34,7 @@ static const pl_range patch_layout_v143[] = {
     {"shadow resolution stubs", PL_TAIL, PL_T_SHADOW, PL_LEN_SHADOW}, {"depth of field stubs", PL_TAIL, PL_T_DOF, PL_LEN_DOF},
     {"shadow sun stub", PL_TAIL, PL_T_SUN, PL_LEN_SUN}, {"font raster stubs", PL_TAIL, FR_STUB_OFF, PL_LEN_FONT},
     {"telescope stub", PL_TAIL, PL_T_TELESCOPE, PL_LEN_TELESCOPE}, {"UI capture stubs", PL_TAIL, PL_T_CAPTURE, PL_LEN_CAPTURE},
-    {"UI heap stub", PL_TAIL, PL_T_UI_HEAP, PL_LEN_UI_HEAP},
+    {"UI heap stub", PL_TAIL, PL_T_UI_HEAP, PL_LEN_UI_HEAP}, {"dynamic resolution levels stub", PL_TAIL, PL_T_DRS_LEVELS, PL_LEN_DRS_LEVELS},
     {"VR branches", PL_TOP, PL_TOP_VR, PL_LEN_VR}, {"VR free reserve", PL_TOP, PL_TOP_VR_FREE, PL_LEN_VR_FREE},
     {"dynamic resolution stub", PL_TOP, PL_TOP_DRS, PL_LEN_DRS},
     {"frame step", PL_DATA, PL_D_FRAME_STEP, 8}, {"frame interval", PL_DATA, PL_D_FRAME_INTERVAL, 4},
