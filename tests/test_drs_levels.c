@@ -2,8 +2,10 @@
    and append), the pool checks that refuse a damaged list without writing, TOTK_DRS_STEPS and the stub's branches. */
 #include "../games/totk/runtime/drs_levels_v143.h"
 #include <stdio.h>
+#include <stdlib.h>
 
 static int fails;
+static const uint8_t ladder[DL_MAX_STEPS] = {95, 90, 85, 80, 75, 70};   /* the owner's steps, apart from the header's */
 static void expect(int ok, const char *what) {
     if (!ok) { fprintf(stderr, "FAIL %s\n", what); fails++; }
 }
@@ -66,9 +68,9 @@ static void expect_ladder(Model *m, const uint8_t *steps, unsigned n, const char
     const char *why = "";
     char name[96];
     snprintf(name, sizeof name, "%s: pool checks pass", what);
-    if (!dl_walk(m->ctl, list, &count, &why)) { expect(0, name); return; }
+    if (!dl_walk(m->ctl, list, &count, &why)) { expect(0, name); fprintf(stderr, "%d failure(s), stopped: %s\n", fails, why); exit(1); }
     snprintf(name, sizeof name, "%s: %u levels", what, n);
-    if (count != n || dl_i32(m->ctl, DL_CTL_COUNT) != (int32_t)n) { expect(0, name); return; }
+    if (count != n || dl_i32(m->ctl, DL_CTL_COUNT) != (int32_t)n) { expect(0, name); fprintf(stderr, "%d failure(s), stopped\n", fails); exit(1); }
     for (unsigned i = 0; i < count && i < n; i++) {
         const int hi = steps[i] >= 85;   /* 95, 90, 85 take the 0.8978 FSR level's values; 80, 75, 70 the 0.8 one's */
         snprintf(name, sizeof name, "%s: level %u is %u %% with FSR, id %u, values of the %s level", what, i, steps[i], i, hi ? "0.8978" : "0.8");
@@ -101,16 +103,20 @@ int main(void) {
     uint8_t steps[DL_MAX_STEPS];
 
     /* TOTK_DRS_STEPS */
-    expect(dl_steps_parse(NULL, steps, &n) == DL_LADDER && n == 6 && !memcmp(steps, dl_default_steps, 6), "unset: 95 to 70");
+    expect(dl_steps_parse(NULL, steps, &n) == DL_LADDER && n == 6 && !memcmp(steps, ladder, 6), "unset: 95 to 70");
     expect(dl_steps_parse("", steps, &n) == DL_LADDER && n == 6, "empty: 95 to 70");
     expect(dl_steps_parse("0", steps, &n) == DL_OFF && n == 0, "0: the game's own levels");
-    expect(dl_steps_parse("70", steps, &n) == DL_SINGLE && n == 1 && steps[0] == 70, "70: that level alone");
-    expect(dl_steps_parse("95", steps, &n) == DL_SINGLE && n == 1 && steps[0] == 95, "95: that level alone");
+    for (unsigned i = 0; i < DL_MAX_STEPS; i++) {
+        char value[4], name[48];
+        snprintf(value, sizeof value, "%u", ladder[i]);
+        snprintf(name, sizeof name, "%s: that level alone", value);
+        expect(dl_steps_parse(value, steps, &n) == DL_SINGLE && n == 1 && steps[0] == ladder[i], name);
+    }
     static const char *const bad[] = {"100", "60", "7", "abc", "70 ", "-1", "080", "95,90"};
     for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) {
         char name[64];
         snprintf(name, sizeof name, "TOTK_DRS_STEPS=%s: refused, default ladder", bad[i]);
-        expect(dl_steps_parse(bad[i], steps, &n) == DL_BAD && n == 6 && !memcmp(steps, dl_default_steps, 6), name);
+        expect(dl_steps_parse(bad[i], steps, &n) == DL_BAD && n == 6 && !memcmp(steps, ladder, 6), name);
     }
 
     /* The default ladder: 5 shipped levels -> 6, two nodes stay free; the level ids stay. */
@@ -120,15 +126,15 @@ int main(void) {
     dl_set_i32(m.ctl, 0x138, 2);
     expect(dl_walk(m.ctl, list, &n, &why) && n == 5, "shipped list passes the pool checks");
     expect(dl_is_shipped(list, n), "shipped list is Console_900");
-    dl_rebuild(m.ctl, list, dl_default_steps, 6);
-    expect_ladder(&m, dl_default_steps, 6, "default ladder");
+    dl_rebuild(m.ctl, list, ladder, 6);
+    expect_ladder(&m, ladder, 6, "default ladder");
     expect(dl_i32(m.ctl, 0x134) == 3 && dl_i32(m.ctl, 0x138) == 2, "current and previous level ids untouched");
 
     /* The game builds again (mode setup): its clear and append work on the rebuilt pool, and the rebuild repeats. */
     build_shipped(&m);
     expect(dl_walk(m.ctl, list, &n, &why) && dl_is_shipped(list, n), "second build: Console_900 again");
-    dl_rebuild(m.ctl, list, dl_default_steps, 6);
-    expect_ladder(&m, dl_default_steps, 6, "second rebuild");
+    dl_rebuild(m.ctl, list, ladder, 6);
+    expect_ladder(&m, ladder, 6, "second rebuild");
 
     /* One forced level: 5 -> 1, seven nodes free. */
     static const uint8_t seventy[1] = {70};
