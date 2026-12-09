@@ -46,7 +46,8 @@ static const uint8_t dl_shipped_fsr[DL_SHIPPED] = {0, 1, 0, 1, 0};
 static const uint8_t dl_default_steps[DL_MAX_STEPS] = {95, 90, 85, 80, 75, 70};
 
 /* TOTK_DRS_STEPS: unset or empty -> the default ladder; "0" -> the game's own levels; one of the default steps -> that
-   level alone (forced-level shots); anything else -> DL_BAD with the default ladder. */
+   level as the only one below full size (the picker still takes full size while it fits the budget, so a forced-level
+   shot also needs a low TOTK_DRS_TARGET_MS); anything else -> DL_BAD with the default ladder. */
 enum { DL_OFF, DL_LADDER, DL_SINGLE, DL_BAD };
 static inline int dl_steps_parse(const char *e, uint8_t steps[DL_MAX_STEPS], unsigned *n) {
     memcpy(steps, dl_default_steps, DL_MAX_STEPS);

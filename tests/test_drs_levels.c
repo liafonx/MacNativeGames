@@ -27,7 +27,10 @@ static void construct(Model *m) {
 
 /* The builder (main+0x5868c4) with Console_900: clear the list, then append each palette entry. */
 static void build_shipped(Model *m) {
+    /* Console_900 as the Bootup pack stores it, written out here apart from the header's signature constants */
     static const float stress0[DL_SHIPPED] = {182, 202, 212, 217, 227}, stress1[DL_SHIPPED] = {20, 30, 45, 55, 65};
+    static const float scale[DL_SHIPPED] = {1.0f, 0.89778f, 0.8977778f, 0.8f, 0.8f};
+    static const uint8_t fsr[DL_SHIPPED] = {0, 1, 0, 1, 0};
     DlLink *s = sentinel(m);
     for (DlLink *l = s->next; l != s;) {
         DlLink *next = l->next;
@@ -44,8 +47,8 @@ static void build_shipped(Model *m) {
         DlNode *node = dl_ptr(m->ctl, DL_CTL_FREE);
         dl_set_ptr(m->ctl, DL_CTL_FREE, dl_free_next(node));
         node->stress0 = stress0[i];
-        memcpy(&node->scale, &dl_shipped_scale[i], 4);
-        node->fsr = dl_shipped_fsr[i];
+        node->scale = scale[i];
+        node->fsr = fsr[i];
         node->fxaa = 1;
         node->stress1 = stress1[i];
         node->id = (int32_t)i;
@@ -63,9 +66,9 @@ static void expect_ladder(Model *m, const uint8_t *steps, unsigned n, const char
     const char *why = "";
     char name[96];
     snprintf(name, sizeof name, "%s: pool checks pass", what);
-    expect(dl_walk(m->ctl, list, &count, &why), name);
+    if (!dl_walk(m->ctl, list, &count, &why)) { expect(0, name); return; }
     snprintf(name, sizeof name, "%s: %u levels", what, n);
-    expect(count == n && dl_i32(m->ctl, DL_CTL_COUNT) == (int32_t)n, name);
+    if (count != n || dl_i32(m->ctl, DL_CTL_COUNT) != (int32_t)n) { expect(0, name); return; }
     for (unsigned i = 0; i < count && i < n; i++) {
         const int hi = steps[i] >= 85;   /* 95, 90, 85 take the 0.8978 FSR level's values; 80, 75, 70 the 0.8 one's */
         snprintf(name, sizeof name, "%s: level %u is %u %% with FSR, id %u, values of the %s level", what, i, steps[i], i, hi ? "0.8978" : "0.8");

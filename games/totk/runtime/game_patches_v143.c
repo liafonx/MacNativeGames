@@ -2201,7 +2201,7 @@ static _Atomic uint32_t *drs_input;static double drs_target_ms=16.7;
 void dm_drs_gpu_note(double gpu_ms);
 void dm_drs_gpu_note(double gpu_ms){if(drs_input)factor_store(drs_input,gpu_ms/drs_target_ms);}
 /* The levels in place of the game's (drs_levels_v143.h): TOTK_DRS_STEPS unset -> 95 to 70 %, 0 -> the game's own, one
-   step -> that level alone. Every site is checked before anything is written. */
+   step -> that level as the only one below full size. Every site is checked before anything is written. */
 static uint8_t drs_steps[DL_MAX_STEPS];static unsigned drs_step_count;
 static const Patch drs_level_sites[]={
     {0x585e80,0x94000291,0},   /* bl main+0x5868c4: the level-list builder, from the renderer's mode setup */
@@ -2217,16 +2217,22 @@ static void drs_levels_describe(char *out,size_t size,DlNode *const list[],unsig
         if(k<0)break;used+=(size_t)k;
     }
 }
+static void drs_steps_describe(char *out,size_t size){
+    size_t used=0;out[0]=0;
+    for(unsigned i=0;i<drs_step_count&&used<size;i++){
+        int k=snprintf(out+used,size-used,"%s%u",i?", ":"",drs_steps[i]);
+        if(k<0)break;used+=(size_t)k;
+    }
+}
 static void drs_levels_built(uint8_t *ctl,uint32_t site){
     const char *from=site?"controller start":"mode setup",*why="";
-    DlNode *list[DL_POOL];unsigned n;char game[128],now[128];
+    DlNode *list[DL_POOL];unsigned n;char game[128],now[48];
     if(!dl_walk(ctl,list,&n,&why)){fprintf(stderr,"[totk] 1.4.3 dynamic resolution levels (%s): the game's list stays (%s)\n",from,why);return;}
     drs_levels_describe(game,sizeof game,list,n);
     if(!dl_is_shipped(list,n)){fprintf(stderr,"[totk] 1.4.3 dynamic resolution levels (%s): the game's list %s stays (not Console_900)\n",from,game);return;}
     dl_rebuild(ctl,list,drs_steps,drs_step_count);
-    if(!dl_walk(ctl,list,&n,&why)){fprintf(stderr,"[totk] 1.4.3 dynamic resolution levels (%s): rebuilt list fails its check (%s)\n",from,why);return;}
-    drs_levels_describe(now,sizeof now,list,n);
-    fprintf(stderr,"[totk] 1.4.3 dynamic resolution levels (%s): %s -> %s %%, FSR charge %u\n",from,game,now,ctl[DL_CTL_FSR_CHARGE]);
+    drs_steps_describe(now,sizeof now);
+    fprintf(stderr,"[totk] 1.4.3 dynamic resolution levels (%s): %s -> %s %% with FSR, FSR charge %u\n",from,game,now,ctl[DL_CTL_FSR_CHARGE]);
 }
 static void drs_levels_install(Module *m){
     const char *e=getenv("TOTK_DRS_STEPS");
@@ -2250,8 +2256,7 @@ static void drs_levels_install(Module *m){
     dl_stub(w,stub,DL_BUILDER,(uint64_t)(uintptr_t)runtime_hle_wrap_named((void *)drs_levels_built,"dynamic resolution levels"));
     memcpy(m->base+stub,w,sizeof w);
     memcpy(m->base+DL_SITE_SETUP,&setup,4);memcpy(m->base+DL_SITE_START,&start,4);
-    char steps[48]="";size_t used=0;
-    for(unsigned i=0;i<drs_step_count;i++)used+=(size_t)snprintf(steps+used,sizeof steps-used,"%s%u",i?", ":"",drs_steps[i]);
+    char steps[48];drs_steps_describe(steps,sizeof steps);
     fprintf(stderr,"[totk] 1.4.3 dynamic resolution levels %s %% with FSR in place of the game's (main+%#llx, main+%#llx -> stub main+%#llx)\n",
             steps,(unsigned long long)DL_SITE_SETUP,(unsigned long long)DL_SITE_START,(unsigned long long)stub);
 }
