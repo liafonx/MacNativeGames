@@ -126,7 +126,9 @@ class BotwViewPatches(unittest.TestCase):
         self.assertLessEqual(spans[-1][0] + spans[-1][1], 0x450, spans)   # inside the page after the aligned text end (main+0x2129bb0 .. 0x212a000)
         # the data page: every other slot the BOTW runtime uses sits below +0x50
         used = [int(n, 0) for n in re.findall(r'\bpage \+ (0x[0-9a-f]+|\d+)\)', SOURCE)]
-        self.assertTrue(used and max(used) < 0x50, used)   # +8 the pad tick, +16 the output size, +0x20 the aspect
+        low = [n for n in used if n != 0x80]                # +0x80 .. +0x100: the Havok deactivation tick table (botw_phys_tick.h)
+        self.assertTrue(low and max(low) < 0x50, used)      # +8 the pad tick, +16 the output size, +0x20 the aspect
+        self.assertIn('BOTW_PHYS_TICK_TABLE = 0x80,', (RUNTIME / 'botw_phys_tick.h').read_text())   # past the placement check's +0x70 (8 bytes)
         # the view slots (4 bytes each) keep apart, and the FOV's two words sit below them
         slots = sorted(int(re.search(rf'#define VIEW_{n}_SLOT (0x[0-9a-f]+)u', HEADER)[1], 0) for n in ('LOD', 'DISP', 'DOF'))
         self.assertGreaterEqual(slots[0], 0x50)

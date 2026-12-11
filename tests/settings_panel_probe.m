@@ -48,6 +48,22 @@ void dm_gfx_set_flag(const char *name, int value) {
     else abort();
 }
 /* gfx/nvn/totk_ssao.h's row calls (PR #1316): whether this run patched the AO shaders, and the level last set. */
+/* The cheat engine (games/totk/runtime/cheats.c) behind the 金手指 page: a heading, a cheat that can be switched, one
+   refused, the master code (not listed). */
+static int fakeCheatState[4] = {8, 0, 2, 16};
+static const char *const fakeCheatNames[4] = {"--Hearts--", "Infinite hearts", "Moon jump", "Master"};
+int runtime_cheats_ready(void) { return 1; }
+int runtime_cheats_code_ok(void) { return 1; }
+int runtime_cheats_count(void) { return 4; }
+const char *runtime_cheats_name(int i) { return i >= 0 && i < 4 ? fakeCheatNames[i] : ""; }
+int runtime_cheats_state(int i) { return i >= 0 && i < 4 ? fakeCheatState[i] : 0; }
+void runtime_cheats_problem(int i, char *out, size_t n) { snprintf(out, n, "%s", i == 2 ? "main+0x10 is the app's own code" : ""); }
+int runtime_cheats_set(int i, int on) { if (i == 1) fakeCheatState[1] = on ? 1 : 0; return runtime_cheats_state(i); }
+int runtime_cheats_reload(void) { return 1; }
+int runtime_cheats_path(char *out, size_t n, const char *suffix) { snprintf(out, n, "/nonexistent/cheats/277178B7DBA1B6D4%s", suffix); return 1; }
+int runtime_cheats_dir(char *out, size_t n) { snprintf(out, n, "/nonexistent/cheats"); return 1; }
+const char *runtime_cheats_build_id(void) { return "277178B7DBA1B6D4"; }
+const char *runtime_cheats_name_zh(int i) { return i == 1 ? "无限血量" : NULL; }
 static int fakeSsaoLive = 1, fakeSsaoSet = -1, fakeSsaoStart = -1;
 void dm_gfx_ssao_start(int pct) { fakeSsaoStart = pct; }
 int dm_gfx_ssao_locked(void) { return 0; }
@@ -87,6 +103,10 @@ int dm_gfx_keepalive(void) { return fakeKeepalive; }
 void dm_gfx_keepalive_set(int on) { fakeKeepalive = on != 0; }
 void dm_gfx_sharpen_set(int pct) { fakeSharpen = pct; }
 int dm_gfx_sharpen(void) { return fakeSharpen; }
+static int fakeLut, fakeLutFile = 1;   /* Breath of the Wild 1.9.0's colour filter (gfx/nvn/botw_finish.h): its strength; 1 = color-filter.cube read, -1 = none */
+void dm_gfx_lut_set(int pct) { fakeLut = pct; }
+int dm_gfx_lut(void) { return fakeLut; }
+int dm_gfx_lut_file(void) { return fakeLutFile; }
 static int fakeFxaaReplaced;   /* Breath of the Wild 1.9.0: MetalFX replaces the FXAA / upscale draw (gfx/nvn/botw_finish.h) */
 int dm_gfx_botw_fxaa_replaced(void) { return fakeFxaaReplaced; }
 int dm_gfx_fx_count(void) { return 2; }
@@ -408,6 +428,9 @@ static void persistence_probe(const char *action) {
         pick(@"Anti-aliasing method",@"FXAA");pick(@"Anti-aliasing quality",@"Quality");
         pick(@"Anti-aliasing method",@"SMAA");tick();pick(@"Anti-aliasing quality",@"Ultra");
 #endif
+#ifdef GAME_BOTW190
+        pick(@"Colour filter (color-filter.cube)", @"75%"); assert(fakeLut == 75);
+#endif
         assert(fakeLock == 0 && mfx_requested() == MFX_40); return;
     }
     settings_restore_begin();
@@ -416,6 +439,9 @@ static void persistence_probe(const char *action) {
         assert(fakeSmaa&&fakeSmaaQuality==3&&fakeFxaaQuality==1);
         dm_gfx_aa_method_set(1);assert(atomic_load(&g_fin_fxaa_quality));
         dm_gfx_aa_method_set(2);assert(fakeSmaaQuality==3&&!atomic_load(&g_fin_fxaa_quality));
+#ifdef GAME_BOTW190
+        assert(fakeLut == 75);   /* the colour filter's strength comes back at the next launch */
+#endif
     }
 #endif
     if (!strcmp(action, "corrupt")) {
@@ -460,9 +486,9 @@ static void frame_probe(void) {
     assert(getenv("SETTINGS_TEST_DIR"));
     unsetenv("TOTK_MFX");
     TOTKSettingRow *lock=frame_row(@"Frame lock"), *interp=frame_row(@"Frame interpolation (MetalFX)");
-    assert(([lock.values isEqualToArray:@[@0,@30,@40,@60,@72,@90,@120]] && lock.set));
+    assert(([lock.values isEqualToArray:@[@0,@30,@40,@45,@60,@72,@90,@120]] && lock.set));
     assert(fakeLock==0); settings_restore_begin(); assert(fakeLock==0);
-    const int rates[]={0,30,40,60,72,90,120};
+    const int rates[]={0,30,40,45,60,72,90,120};
     for(unsigned i=0;i<sizeof rates/sizeof *rates;i++){
         int fps=rates[i]; char expected[32];
         if(fps)snprintf(expected,sizeof expected,"lock-%d",fps);else strcpy(expected,"off");
@@ -596,24 +622,56 @@ static void hdr_probe(void) {
     hdr_start(NULL, here ? "off" : "on"); assert(front_hdr_enabled() == !here);
     hdr_start("auto", NULL); assert(front_hdr_choice() == HDR_CHOICE_AUTO && front_hdr_enabled() == here);
 
-    /* Auto as the window moves: an SDR monitor (potential 1), an XDR screen (16), back. Frame interpolation follows the
-       switch (mfx_latch takes MFX_OFF while it is on), and the player's request stays for the SDR monitor. */
+    /* Auto as the window moves: an SDR monitor (potential 1), an XDR screen (16), back. Frame interpolation stays on
+       through it: with HDR on MetalFX makes HDR frames (totk_mfx.m), so the game stays held at the mode's rate. */
     front_hdr_auto(1, "probe SDR monitor"); assert(!front_hdr_enabled());
     mfx_set(MFX_30); mfx_latch(); assert(mfx_enabled() == MFX_30);
-    front_hdr_auto(16, "probe XDR"); assert(front_hdr_enabled() && !mfx_enabled());
-    mfx_latch(); assert(!mfx_enabled() && mfx_requested() == MFX_30);
+    front_hdr_auto(16, "probe XDR"); assert(front_hdr_enabled() && mfx_enabled() == MFX_30);
+    mfx_latch(); assert(mfx_enabled() == MFX_30 && mfx_requested() == MFX_30);
     front_hdr_auto(1, "probe SDR monitor"); mfx_latch(); assert(!front_hdr_enabled() && mfx_enabled() == MFX_30);
     mfx_set(MFX_OFF); mfx_latch();
 
-    /* The canvas is drawn for the screen's potential headroom, never its current one: an external HDR display can report
-       current 1.0 while it shows HDR, and a canvas drawn for that showed none; a canvas tagged with the built-in XDR
-       screen's current 1.2 stayed at 1.2. Off, or a screen without HDR, draws for SDR white. */
+    /* The canvas is drawn for the headroom the screen has now, and macOS shows it untouched: drawn for the potential 16,
+       the built-in XDR screen's highlights were mapped down a second time to the 4 or so it had, dimmer than before. An
+       external HDR display can report current 1.0 while it shows HDR, and a canvas drawn for that showed none: there
+       the canvas is drawn for the potential. Off, or a screen without HDR, draws for SDR white. */
     hdr_start(NULL, "on");
     front_hdr_draw_for(4.18, 1.0, "probe external HDR display"); assert(front_hdr_headroom() == 4.18f);
-    front_hdr_draw_for(16, 1.2, "probe XDR"); assert(front_hdr_headroom() == 16);
+    front_hdr_draw_for(16, 4, "probe XDR"); assert(front_hdr_headroom() == 4);
+    front_hdr_draw_for(16, 1.2, "probe XDR"); assert(front_hdr_headroom() == 1.2f);
+    front_hdr_draw_for(16, NAN, "probe XDR"); assert(front_hdr_headroom() == 16);
     front_hdr_draw_for(1, 1, "probe SDR monitor"); assert(front_hdr_headroom() == 1);
     front_hdr_draw_for(NAN, 1, "probe"); assert(front_hdr_headroom() == 1);
-    hdr_start(NULL, "off"); front_hdr_draw_for(16, 8, "probe XDR"); assert(front_hdr_headroom() == 1);
+    /* The tag asks macOS for the potential, whatever the canvas is drawn for: macOS grants a tagged layer no more than
+       its tag (tagged with the current 1.2, the built-in XDR screen stayed at 1.2). The HDR peak row caps it, and it is
+       never below the peak a frame was drawn for. */
+    front_hdr_draw_for(16, 4, "probe XDR"); assert(front_hdr_tag_for(4) == 16);
+    front_hdr_draw_for(4.18, 1.0, "probe external HDR display"); assert(front_hdr_tag_for(4.18f) == 4.18f);
+    runtime_setting_save("hdr-peak.txt", "4", "test"); hdr_start(NULL, "on");
+    front_hdr_draw_for(16, 8, "probe XDR"); assert(front_hdr_headroom() == 8 && front_hdr_tag_for(4) == 4);
+    assert(front_hdr_tag_for(8) == 8);   /* a frame drawn for 8 before the row went down to 4 keeps a tag of 8 */
+    runtime_setting_remove("hdr-peak.txt"); hdr_start(NULL, "on");
+    front_hdr_draw_for(4, 8, "probe XDR"); assert(front_hdr_tag_for(8) == 8);
+    hdr_start(NULL, "off"); front_hdr_draw_for(16, 8, "probe XDR"); assert(front_hdr_headroom() == 1 && front_hdr_tag_for(1) == 1);
+    /* The layer itself: a canvas drawn for the current headroom is shown as it is (toneMapMode never), else the highlights
+       are mapped twice; one drawn for the potential (current 1) is mapped down by macOS (ifSupported), else what the
+       display lacks clips. The tag stays the potential each frame: tagged with the frame's peak, the screen stayed there. */
+    if (@available(macOS 26.0, *)) {
+        metalLayer = [CAMetalLayer layer];
+        hdr_start(NULL, "on");
+        front_hdr_draw_for(16, 4, "probe XDR"); front_hdr_present_mode(1);
+        assert(metalLayer.pixelFormat == MTLPixelFormatRGBA16Float && metalLayer.contentsHeadroom == 16);
+        assert([metalLayer.toneMapMode isEqualToString:CAToneMapModeNever]);
+        front_hdr_present_headroom(4); assert(metalLayer.contentsHeadroom == 16);
+        front_hdr_draw_for(4.18, 1.0, "probe external HDR display"); front_hdr_present_headroom(4.18f);
+        assert([metalLayer.toneMapMode isEqualToString:CAToneMapModeIfSupported] && fabs(metalLayer.contentsHeadroom - 4.18) < 0.01);
+        front_hdr_draw_for(4.18, 2.8, "probe external HDR display"); front_hdr_present_headroom(2.8f);
+        assert([metalLayer.toneMapMode isEqualToString:CAToneMapModeNever] && fabs(metalLayer.contentsHeadroom - 4.18) < 0.01);
+        front_hdr_present_mode(0);
+        assert(metalLayer.pixelFormat == MTLPixelFormatBGRA8Unorm && metalLayer.contentsHeadroom == 0);
+        assert([metalLayer.toneMapMode isEqualToString:CAToneMapModeAutomatic]);
+        metalLayer = nil;
+    }
 
     /* hdr.txt takes each choice's word and the start reads it back. */
     unsetenv("TOTK_HDR");
@@ -624,8 +682,7 @@ static void hdr_probe(void) {
         front_hdr_init(); assert(front_hdr_choice() == c);
     }
 
-    /* The row: Off / Auto / On, so a controller stepping from Off reaches Auto without passing On (On turns frame
-       interpolation off). It shows the choice, not the switch. */
+    /* The row: Off / Auto / On. It shows the choice, not the switch. Neither it nor frame interpolation changes the other. */
     TOTKSettingRow *hdr = frame_row(@"HDR / EDR"), *interp = frame_row(@"Frame interpolation (MetalFX)");
     assert(([hdr.choices isEqualToArray:@[@"Off", @"Auto (on an HDR screen)", @"On"]]));
     assert(([hdr.values isEqualToArray:@[@(HDR_CHOICE_OFF), @(HDR_CHOICE_AUTO), @(HDR_CHOICE_ON)]] && hdr.set));
@@ -636,9 +693,10 @@ static void hdr_probe(void) {
     assert(hdr.get() == HDR_CHOICE_AUTO && !front_hdr_enabled() && !strcmp(savedWord, "auto") && mfx_requested() == MFX_30);   /* auto keeps interpolation */
     interp.set(MFX_40); assert(hdr.get() == HDR_CHOICE_AUTO && mfx_requested() == MFX_40);   /* auto is off here: nothing to turn off */
     front_hdr_auto(16, "probe XDR"); assert(hdr.get() == HDR_CHOICE_AUTO && front_hdr_enabled());
-    interp.set(MFX_30);   /* auto is on here: picking interpolation turns HDR off, as with On */
-    assert(hdr.get() == HDR_CHOICE_OFF && !front_hdr_enabled() && !strcmp(savedName, "hdr.txt") && !strcmp(savedWord, "off"));
-    hdr.set(HDR_CHOICE_ON); assert(hdr.get() == HDR_CHOICE_ON && front_hdr_enabled() && mfx_requested() == MFX_OFF);   /* On turns interpolation off, as before */
+    interp.set(MFX_60);   /* auto is on here: HDR stays on with interpolation */
+    assert(hdr.get() == HDR_CHOICE_AUTO && front_hdr_enabled() && mfx_requested() == MFX_60);
+    hdr.set(HDR_CHOICE_ON); assert(hdr.get() == HDR_CHOICE_ON && front_hdr_enabled() && mfx_requested() == MFX_60);   /* On keeps interpolation */
+    mfx_latch(); assert(mfx_enabled() == MFX_60);
     hdr.set(HDR_CHOICE_OFF); assert(hdr.get() == HDR_CHOICE_OFF && !front_hdr_enabled() && !strcmp(savedWord, "off"));
     mfx_set(MFX_OFF); mfx_latch();
 #endif
@@ -659,7 +717,164 @@ static void shots_probe(void) {
     TOTKShotsPage *page = shots_page();
     assert(settingsOpen && settingsPanel.page == SETTINGS_PAGE_SHOTS && settingsPanel.tabs.selectedSegment == SETTINGS_PAGE_SHOTS && !page.hidden);
     assert([[settingsPanel.tabs labelForSegment:SETTINGS_PAGE_SHOTS] isEqualToString:@"Screenshots"] && SETTINGS_PAGE_SHOTS == SETTINGS_PAGE_BOARD + 1);
-    assert(settingsPanel.tabs.segmentCount == settings_pages() && settings_pages() - 1 == (vr_enabled() ? SETTINGS_PAGE_VR : SETTINGS_PAGE_SHOTS));
+    assert(settingsPanel.tabs.segmentCount == settings_pages() && settings_tab_page(settings_pages() - 1) == (vr_enabled() ? SETTINGS_PAGE_VR : SETTINGS_HAS_BLUEPRINTS ? SETTINGS_PAGE_BLUEPRINTS : SETTINGS_HAS_CLARITY ? SETTINGS_PAGE_CLARITY : SETTINGS_HAS_CHARACTERS && SETTINGS_SHOW_CHARACTERS ? SETTINGS_PAGE_CHARACTERS : SETTINGS_HAS_CHEATS ? SETTINGS_PAGE_CHEATS : SETTINGS_PAGE_SHOTS));
+    for (int t = 0; t < settings_pages(); t++) assert(settings_tab_page(t) != SETTINGS_PAGE_CHARACTERS || SETTINGS_SHOW_CHARACTERS);   /* hidden (user 2026-12-06) */
+#if SETTINGS_HAS_CLARITY
+    {   /* the 画面清晰度 page (settings_clarity.h): four rows; what is in force read from the mod library's record */
+        NSUInteger n = 0; for (TOTKSettingRow *r in settingsPanel.allRows) n += r.page == SETTINGS_PAGE_CLARITY;
+        assert(n == 4 && [[settingsPanel.tabs labelForSegment:settings_page_tab(SETTINGS_PAGE_CLARITY)] isEqualToString:@"Clarity"]);
+        const char *profile = getenv("TOTK_PROFILE_DIR"); char *kept = profile ? strdup(profile) : NULL;
+        NSString *data = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"clarity-probe-%d", getpid()]];
+        setenv("TOTK_PROFILE_DIR", [data stringByAppendingPathComponent:@"profile"].fileSystemRepresentation, 1);
+        int preset, caves; clarity_now(&preset, &caves);
+        assert(preset == CLARITY_OFF && caves == 1 && !clarity_pending());   /* no library: 原版 */
+        clarity_pick = CLARITY_BALANCED; assert(clarity_pending()); clarity_pick = -1;
+        /* what 应用并重启 hands the job: caves a JSON boolean (tab_mods._flag refuses 1 / 0) */
+        assert([clarity_args(CLARITY_BALANCED, 1) isEqualToString:@"{\"caves\":true,\"preset\":\"balanced\"}"]);
+        assert([clarity_args(CLARITY_OFF, 0) isEqualToString:@"{\"caves\":false,\"preset\":null}"]);
+        assert([clarity_args(CLARITY_CRYSTAL, 2 != 0) isEqualToString:@"{\"caves\":true,\"preset\":\"crystal\"}"]);
+        NSString *lib = [data stringByAppendingPathComponent:@"mod-library/v143"];
+        [NSFileManager.defaultManager createDirectoryAtPath:lib withIntermediateDirectories:YES attributes:nil error:NULL];
+        [@"{\"enabled\": [\"builder-clarity\"], \"clarity\": {\"preset\": \"balanced\", \"caves\": false}}" writeToFile:[lib stringByAppendingPathComponent:@"library.json"] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        clarity_now(&preset, &caves);
+        assert(preset == CLARITY_BALANCED && caves == 0 && !clarity_pending());
+        clarity_pick = CLARITY_OFF; assert(clarity_pending()); clarity_pick = -1;
+        [NSFileManager.defaultManager removeItemAtPath:data error:NULL];
+        if (kept) { setenv("TOTK_PROFILE_DIR", kept, 1); free(kept); } else unsetenv("TOTK_PROFILE_DIR");
+        clarity_now(&preset, &caves); assert(preset == CLARITY_OFF);
+    }
+#endif
+#if SETTINGS_HAS_CHEATS
+    {   /* the 金手指 page (cheat_tab.h) from the fake engine above: a heading, one switch on, one refused with its reason, no master */
+        [settingsPanel selectPage:SETTINGS_PAGE_CHEATS];
+        TOTKCheatsPage *cheats = (TOTKCheatsPage *)settingsPanel.pages[SETTINGS_PAGE_CHEATS];
+        assert(!cheats.hidden && cheats.switches.count == 2 && cheats.switches[0].enabled && !cheats.switches[1].enabled);
+        assert([cheats.problems[1].stringValue isEqualToString:@"main+0x10 is the app's own code"] && [cheats.state.stringValue containsString:@"277178B7DBA1B6D4"]);
+        assert([settingsPanel.controllerTargets containsObject:cheats.switches[0]] && ![settingsPanel.controllerTargets containsObject:cheats.switches[1]]);
+        if (getenv("CHEATS_TEST_PNG")) {   /* a picture of the page, for a look */
+            if (getenv("CHEATS_TEST_ZH")) { setenv("TOTK_UI_LANG", "zh", 1); [cheats rebuild]; [cheats refresh]; }   /* its Chinese names */
+            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.6]];   /* the page's fade-in */
+            NSView *v = settingsPanel; NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds]; [v cacheDisplayInRect:v.bounds toBitmapImageRep:rep];
+            [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(getenv("CHEATS_TEST_PNG")) atomically:YES];
+        }
+        cheats.switches[0].state = NSControlStateValueOn; [cheats flipped:cheats.switches[0]];
+        assert(runtime_cheats_state(1) == 1 && cheats.switches[0].state == NSControlStateValueOn);
+        [cheats.switches[0] setState:NSControlStateValueOff]; [cheats flipped:cheats.switches[0]]; assert(runtime_cheats_state(1) == 0);
+        [settingsPanel selectPage:SETTINGS_PAGE_SHOTS];
+    }
+#endif
+#if SETTINGS_HAS_CHARACTERS
+    {   /* 角色替换: a download of several mods offered as parts to choose (character_parts.h; 2026-12-05, a wolf Link of 47
+           folders refused as several): one folder at a time, one of each 必要配置 group, 安装所选 only when each is filled */
+        TOTKCharactersPage *chars = (TOTKCharactersPage *)settingsPanel.pages[SETTINGS_PAGE_CHARACTERS];
+        NSArray<NSString *> *parts = @[@"P/Free", @"P/Std/W Ver3.2", @"P/Std/W【必要配置1】a", @"P/Std/W【必要配置1】b", @"P/Std/W【可选功能】c"];
+        [chars offerParts:parts target:@"/nonexistent/parts.zip" mod:@5];
+        assert(chars.choice && chars.scroll.hidden && chars.partBoxes.count == 5 && chars.choiceButtons.count == 7 && !chars.partsInstall.enabled);
+        assert([chars.partBoxes[1].title isEqualToString:@"Ver3.2"] && [chars.partBoxes[2].title isEqualToString:@"【必要配置1】a"] && [chars.partBoxes[0].title isEqualToString:@"Free"]);
+        [chars togglePart:chars.partBoxes[1]];
+        assert(!chars.partsInstall.enabled && [chars.message containsString:@"1"]);          /* 必要配置1 still empty */
+        [chars togglePart:chars.partBoxes[3]];
+        assert(chars.partsInstall.enabled && chars.partBoxes[1].state == NSControlStateValueOn && chars.partBoxes[3].state == NSControlStateValueOn);
+        [chars togglePart:chars.partBoxes[2]];                                                 /* the other item of group 1 */
+        assert(chars.partBoxes[2].state == NSControlStateValueOn && chars.partBoxes[3].state == NSControlStateValueOff && chars.partsInstall.enabled);
+        [chars togglePart:chars.partBoxes[0]];                                                 /* another folder: the rest go */
+        assert(chars.partBoxes[0].state == NSControlStateValueOn && chars.partBoxes[1].state == NSControlStateValueOff && chars.partsInstall.enabled);
+        [chars cancelParts:nil];
+        assert(!chars.choice && !chars.scroll.hidden && !chars.choiceParts && !chars.partBoxes);
+        /* the row of the mod coming down (user 2026-12-05: "在 row 上显示 进度条 和取消 按钮"): a bar, the amount, 取消 */
+        [chars.records setArray:@[@{@"_idRow": @7, @"_sName": @"Wolf"}, @{@"_idRow": @8, @"_sName": @"Other"}]]; [chars layoutList];
+        NSTextField *sub = [chars.installs[0].superview viewWithTag:CHARACTER_TAB_SUB_TAG]; NSString *detail = sub.stringValue;
+        chars.busy = YES; chars.downloadMod = @7; [chars showDownloadRow];
+        assert(chars.downloadBar && chars.downloadBar.superview == chars.installs[0].superview && chars.downloadCancel == chars.installs[0]);
+        assert([chars.installs[0].title isEqualToString:@"Cancel"] && chars.installs[0].action == @selector(cancelDownload:));
+        assert(NSMaxX(chars.installs[0].frame) <= NSWidth(chars.installs[0].superview.frame) && NSMaxX(chars.downloadBar.frame) < NSMinX(chars.installs[0].frame));
+        chars.downloadFraction = 0.07; chars.downloadAmount = character_tab_amount(8400000, 119051131); [chars updateDownloadRow]; [chars refresh];
+        assert(chars.downloadBar.doubleValue == 0.07 && [sub.stringValue isEqualToString:@"8.4 of 119.1 MB (7%)"]);
+        assert(chars.installs[0].enabled && !chars.installs[1].enabled);                    /* busy: only 取消 */
+        [chars.records insertObject:@{@"_idRow": @6, @"_sName": @"New"} atIndex:0]; [chars layoutList];   /* laid out again */
+        assert([chars.installs[1].title isEqualToString:@"Cancel"] && chars.downloadBar.superview == chars.installs[1].superview);
+        sub = [chars.installs[1].superview viewWithTag:CHARACTER_TAB_SUB_TAG];
+        chars.busy = NO; [chars endDownloadRow];
+        assert(!chars.downloadMod && !chars.downloadBar && [chars.installs[1].title isEqualToString:@"Download"] && chars.installs[1].action == @selector(install:));
+        assert([sub.stringValue isEqualToString:detail]);
+        /* one in use per category (user 2026-12-05 "b"): each row's button from the library and the game's folder
+           (character_library.h), the one in use outlined and marked; 我的模型 adds 删除 */
+        NSDictionary *dl = @{@6: @{@"stems": @[@"a"], @"meta": @{@"category": @(SETTINGS_GAMEBANANA_CHARACTERS), @"_sName": @"New"}},
+                             @7: @{@"stems": @[@"b"], @"meta": @{@"category": @(SETTINGS_GAMEBANANA_CHARACTERS), @"_sName": @"Wolf"}},
+                             @8: @{@"stems": @[@"c"], @"meta": @{@"category": @(SETTINGS_GAMEBANANA_MODELS), @"_sName": @"Other"}}};
+        chars.downloads = dl;
+        chars.library = @{@6: @{@"state": @(CHARACTER_OFF), @"ids": @[@"a"], @"wear": @"Wear: Hylian Hood"}, @7: @{@"state": @(CHARACTER_LIVE), @"ids": @[@"b"], @"on": @[@"b"], @"wear": @"Wear: Cap of the Wild"},
+                          @8: @{@"state": @(CHARACTER_PENDING), @"ids": @[@"c"], @"on": @[@"c"]}};
+        [chars layoutList]; [chars refresh];
+        assert([chars.installs[0].title isEqualToString:@"Use"] && chars.installs[0].action == @selector(useMod:));
+        assert([chars.installs[1].title isEqualToString:@"Stop using"] && chars.installs[1].action == @selector(stopMod:));
+        assert([chars.installs[2].title isEqualToString:@"Restart the game"] && chars.installs[2].action == @selector(restartGame:));
+        NSTextField *liveLine = [chars.installs[1].superview viewWithTag:CHARACTER_TAB_SUB_TAG];
+        assert([((NSTextField *)[chars.installs[0].superview viewWithTag:CHARACTER_TAB_SUB_TAG]).stringValue hasPrefix:@"Wear: Hylian Hood · "]);   /* what to wear (user 2026-12-05 "1 做") */
+        assert([liveLine.stringValue hasPrefix:@"✓ In use · in the game · Wear: Cap of the Wild"] && chars.installs[1].superview.layer.borderWidth > 0 && chars.installs[0].superview.layer.borderWidth == 0);
+        assert([[chars currentLine] isEqualToString:@"Character: Wolf (in the game) · Model: Other (after a restart)"]);
+        /* 2026-12-06 (user: "为什么？"): a mod the tool cannot switch on says why and offers no Use (删除 only, 我的模型);
+           one that Use reads again keeps Use with its line */
+        chars.library = @{@6: @{@"state": @(CHARACTER_UNUSABLE), @"ids": @[@"a"], @"why": @"Made for TOTK 1.1.0–1.1.1 and could not be converted for 1.4.3: it cannot be used."},
+                          @7: @{@"state": @(CHARACTER_OFF), @"ids": @[@"b"], @"why": @"Made for TOTK 1.1.0–1.1.1: Use converts it for 1.4.3."}, @8: @{@"state": @(CHARACTER_OFF), @"ids": @[@"c"]}};
+        [chars layoutList]; [chars refresh];
+        NSTextField *unusable = [chars.installs[0].superview viewWithTag:CHARACTER_TAB_SUB_TAG];
+        assert([chars.installs[0].title isEqualToString:@"Cannot use"] && !chars.installs[0].action && !chars.installs[0].enabled);
+        assert([unusable.stringValue hasPrefix:@"Made for TOTK 1.1.0–1.1.1 and could not be converted"] && [unusable.textColor isEqual:NSColor.systemRedColor]);
+        assert(chars.installs[0].superview.layer.borderWidth == 0);
+        assert([chars.installs[1].title isEqualToString:@"Use"] && chars.installs[1].action == @selector(useMod:));
+        assert([((NSTextField *)[chars.installs[1].superview viewWithTag:CHARACTER_TAB_SUB_TAG]).stringValue hasPrefix:@"Made for TOTK 1.1.0–1.1.1: Use converts it"]);
+        assert([[chars currentLine] isEqualToString:@"Character: original · Model: original"]);
+        chars.downloads = @{@6: dl[@6]}; chars.library = @{@6: @{@"state": @(CHARACTER_DOWNLOADED), @"ids": @[]}}; [chars layoutList];   /* 7 not downloaded */
+        assert([chars.installs[0].title isEqualToString:@"Install"] && chars.installs[0].action == @selector(installLocal:));
+        assert([chars.installs[1].title isEqualToString:@"Download"] && chars.installs[1].action == @selector(install:));
+        assert([[chars currentLine] isEqualToString:@"Character: original · Model: original"]);
+        chars.notes[@7] = @"Download failed (offline)"; [chars layoutList];
+        assert([chars.installs[1].title isEqualToString:@"Try again"] && [((NSTextField *)[chars.installs[1].superview viewWithTag:CHARACTER_TAB_SUB_TAG]).stringValue hasPrefix:@"Download failed (offline)"]);
+        [chars.notes removeAllObjects]; chars.downloads = dl;
+        chars.kind.selectedSegment = 2; [chars showMine];
+        assert(chars.mine && chars.records.count == 3 && chars.deletes.count == 3 && chars.more.hidden);
+        NSButton *del = chars.deletes[0], *main0 = chars.installs[0];
+        assert(del.action == @selector(deleteMod:) && NSMaxX(del.frame) < NSMinX(main0.frame) && del.superview == main0.superview);
+        assert(NSMaxX([main0.superview viewWithTag:CHARACTER_TAB_TITLE_TAG].frame) < NSMinX(del.frame));
+        assert(del.enabled == main0.enabled);   /* both need the Launcher's tools; the probe's app has none: both off */
+        del.enabled = main0.enabled = YES; NSArray *targets = [chars targets];   /* a controller reaches 删除 before the row's button */
+        assert([targets indexOfObject:del] != NSNotFound && [targets indexOfObject:del] < [targets indexOfObject:main0]);
+        chars.kind.selectedSegment = 0; chars.downloads = nil; chars.library = nil;
+        {   /* a stopped download (user 2026-12-05: "必须支持 续传"): its row says how much has come and 继续下载 */
+            const char *profile = getenv("TOTK_PROFILE_DIR"); char *kept = profile ? strdup(profile) : NULL;
+            NSString *data = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"resume-probe-%d", getpid()]];
+            setenv("TOTK_PROFILE_DIR", [data stringByAppendingPathComponent:@"profile"].fileSystemRepresentation, 1);
+            NSString *dir = [data stringByAppendingPathComponent:@"mod-downloads/9"];
+            [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+            [[NSData dataWithBytes:"x" length:1] writeToFile:[dir stringByAppendingPathComponent:@".resume"] atomically:YES];
+            [[NSJSONSerialization dataWithJSONObject:@{@"file": @{@"_sFile": @"w.zip", @"_nFilesize": @119051131}, @"got": @8400000} options:0 error:NULL]
+             writeToFile:[dir stringByAppendingPathComponent:@".resume.json"] atomically:YES];
+            [chars.records setArray:@[@{@"_idRow": @9, @"_sName": @"Wolf"}]]; [chars layoutList];
+            NSTextField *paused = [chars.installs[0].superview viewWithTag:CHARACTER_TAB_SUB_TAG];
+            assert([chars.installs[0].title isEqualToString:@"Continue"] && chars.installs[0].action == @selector(resumeDownload:));
+            assert([paused.stringValue hasPrefix:@"Paused · 8.4 of 119.1 MB (7%)"]);
+            [NSFileManager.defaultManager removeItemAtPath:data error:NULL]; [chars layoutList];
+            assert([chars.installs[0].title isEqualToString:@"Download"]);
+            if (kept) { setenv("TOTK_PROFILE_DIR", kept, 1); free(kept); } else unsetenv("TOTK_PROFILE_DIR");
+        }
+        /* a long list: every row's button its own width at the row's right, its name and line beside it (2026-12-05: the
+           tags of the name and the line were 8 and 7, so rows 8 and 9 found their own button and shrank it to 20 px) */
+        NSMutableArray *many = [NSMutableArray array];
+        for (int i = 0; i < 12; i++) [many addObject:@{@"_idRow": @(100 + i), @"_sName": [NSString stringWithFormat:@"Mod %d", i]}];
+        [chars.records setArray:many];
+        chars.downloads = @{@(108): @{@"stems": @[@"r"], @"meta": @{@"category": @(SETTINGS_GAMEBANANA_CHARACTERS)}}};
+        chars.library = @{@(108): @{@"state": @(CHARACTER_PENDING), @"ids": @[@"r"], @"on": @[@"r"]}}; [chars layoutList];
+        for (NSButton *b in chars.installs) {
+            NSView *band = b.superview; NSView *name = [band viewWithTag:CHARACTER_TAB_TITLE_TAG], *line = [band viewWithTag:CHARACTER_TAB_SUB_TAG];
+            assert(name != b && line != b && [name isKindOfClass:NSTextField.class] && [line isKindOfClass:NSTextField.class]);
+            assert(NSWidth(b.frame) >= 40 && NSMaxX(b.frame) <= NSWidth(band.frame) && NSMaxX(name.frame) < NSMinX(b.frame) && NSMaxX(line.frame) < NSMinX(b.frame));
+        }
+        assert([chars.installs[8].title isEqualToString:@"Restart the game"] && NSWidth(chars.installs[8].frame) > NSWidth(chars.installs[7].frame));
+        chars.downloads = nil; chars.library = nil;
+        [chars.records removeAllObjects]; [chars layoutList];
+    }
+#endif
     assert(!page.toggle.enabled && [page.state.stringValue isEqualToString:@"This run shares no screenshots"] && ![settingsPanel.controllerTargets containsObject:page.toggle]);
     for (NSInteger p = 0; p < (NSInteger)settingsPanel.pages.count; p++) assert(settingsPanel.pages[(NSUInteger)p].hidden == (p != SETTINGS_PAGE_SHOTS));
     /* 截屏 (user 2026-11-11): the capture button's request (screenshot.h screenshot_request is what it calls in the game), by a
@@ -1135,6 +1350,67 @@ static void stops_probe(void) {
     slideOn = YES; settings_refresh_all(); assert(dim.control.enabled && dim.valueLabel.alphaValue == 1);
     puts("pass: slider stops");
 }
+/* 自适应窗口分辨率 (settings_game.h, user 2026-12-08): on, the canvas is the largest 16:9 size the window's pixels hold (at
+   most the swapchain), MetalFX off and Resolution greyed; a resize applies half a second after; off, the saved pick
+   again; a start with it on applies it in place of the saved pick. */
+static uint64_t window_fit(void) {   /* the expected canvas, worked out here apart from settings_window_res_fit */
+    CGFloat s = window.backingScaleFactor > 0 ? window.backingScaleFactor : 1;
+    double pw = round(window.contentView.bounds.size.width * s), ph = round(window.contentView.bounds.size.height * s);
+    unsigned mw, mh; assert(runtime_output_canvas_max(&mw, &mh));
+    double h = fmin(fmax(ph, pw * 9 / 16), fmin((double)mh, mw * 9.0 / 16));   /* covers the window both ways */
+    unsigned u = (unsigned)floor(h / 18 + 1e-3);
+    return (uint64_t)(u * 18) << 32 | u * 32;
+}
+static void settle(double seconds) { [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]]; tick(); }
+static void window_res_probe(void) {
+    NSString *follow = @"Resolution follows the window";
+    assert(getenv("SETTINGS_TEST_DIR"));
+    unsetenv("TOTK_MFX"); unsetenv("TOTK_OUTPUT_RES"); unsetenv("TOTK_MFX_OUTPUT"); unsetenv("TOTK_MFX_UPSCALE");
+    settings_test_output_init(); settings_test_aspect_init(16.0 / 9);
+    window = probe_window();
+    window.contentView = [[TOTKInputView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 720)];
+    settings_show(1); assert(settingsOpen);
+    stopped(@"Resolution", @"1080p"); metalfx(YES); window.contentView.frame = NSMakeRect(0, 0, 1280, 720);
+    [window setContentSize:NSMakeSize(1280, 720)];
+    assert(runtime_output_mode() == OUTPUT_MODE_METALFX && !switched(follow));
+    assert(row(@"Resolution").control.enabled);
+
+    flip(follow, YES);
+    uint64_t want = window_fit();
+    assert(runtime_output_size_current() == want && !mfxup_output_enabled() && switched(follow));
+    [settingsPanel.timer fire]; assert(!row(@"Resolution").control.enabled);   /* greyed: the window decides */
+    char word[16]; assert(runtime_setting_word("graphics-window-res.txt", word, sizeof word) && !strncmp(word, "on", 2));
+
+    [window setContentSize:NSMakeSize(960, 540)]; settings_window_res_view(); settings_window_res_view();   /* a drag: one apply */
+    assert(runtime_output_size_current() == want);   /* not yet: the window has to stay put */
+    settle(0.8);
+    uint64_t smaller = window_fit();
+    assert(smaller != want && runtime_output_size_current() == smaller);
+
+    /* A window wider than 16:9: the aspect ratio is its shape (no bars), Aspect ratio greyed. */
+    [window setContentSize:NSMakeSize(1280, 600)]; settings_window_res_view(); settle(0.8);
+    assert(fabsf(runtime_aspect_ratio() - 1280.0f / 600) < 0.01f && runtime_output_size_current() == window_fit());
+    [settingsPanel.timer fire]; assert(!row(@"Aspect ratio").control.enabled);
+
+    flip(follow, NO);
+    assert(runtime_output_mode() == OUTPUT_MODE_METALFX && mfxup_output_enabled() && !switched(follow));   /* the saved pick */
+    assert(fabsf(runtime_aspect_ratio() - 16.0f / 9) < 0.01f);   /* no ratio saved: the game's own 16:9 again */
+    [settingsPanel.timer fire]; assert(row(@"Aspect ratio").control.enabled);
+    [settingsPanel.timer fire]; assert(row(@"Resolution").control.enabled);
+    assert(runtime_setting_word("graphics-window-res.txt", word, sizeof word) && !strncmp(word, "off", 3));
+    settings_show(0);
+
+    /* A start with it on: the window's canvas, not the saved pick (1080p + MetalFX). */
+    runtime_setting_save("graphics-window-res.txt", "on", "test");
+    assert(runtime_output_mode_set(OUTPUT_MODE_OFF));
+    runtime_setting_save("graphics-aspect.txt", "1.6", "test");   /* a saved 16:10 the window's shape wins over */
+    settingsWindowRes = 0; settings_restore_start(); settings_restore_ready();
+    assert(settingsWindowRes && settingsPendingOutput < 0 && settingsPendingAspect <= 0 && runtime_output_size_current() == window_fit() && !mfxup_output_enabled());
+    CGFloat sc = window.backingScaleFactor > 0 ? window.backingScaleFactor : 1;
+    assert(fabsf(runtime_aspect_ratio() - (float)(round(window.contentView.bounds.size.width * sc) / round(window.contentView.bounds.size.height * sc))) < 0.01f);
+    runtime_setting_remove("graphics-aspect.txt");
+    runtime_setting_save("graphics-window-res.txt", "off", "test");
+}
 /* The Display page's Resolution, MetalFX and Upscale to rows on the production panel, what reaches the graphics layer
    (fakeMfxTarget: the flag "mfx_target", 0 the window) and graphics-mfx-target.txt, which the next start reads. */
 static void restore_output(int mode, const char *target) {   /* a start: the saved files, then the game's patches in */
@@ -1316,6 +1592,269 @@ static void mfx_target_probe(void) {
     fakeVrEnabled = 0;
     puts("pass: mfx target rows");
 }
+#if SETTINGS_HAS_BLUEPRINTS
+/* The 蓝图 page (blueprint_tab.h, Tears of the Kingdom 1.4.3) against the inbox's test/local-server.js (BLUEPRINTS_TEST_URL,
+   its /v1/shots). 我的蓝图: a save's history of two entries (one with the game's picture, one without), 分享 on the first
+   (the blueprint and the picture's JPEG on the site, byte for byte), its mark read back from the site, a save that changed
+   under the page (nothing sent). 网站分享: the shared one listed (mine), 选择 fetches it into the blueprints folder; with
+   no history in the game it says to load a save; with one (another slot's than the newest save) the dialog offers 排第一
+   and its 第 1 个, 第 2 个, the import is told the place picked and its SHA-256 and the outcome is shown; 取消 imports
+   nothing. Then 撤回分享. The dialog, the outcome and the import are the page's hooks, answered here.
+   BLUEPRINTS_TEST_PNG: pictures of the page (-mine, -site). */
+#include <CommonCrypto/CommonDigest.h>
+static NSData *bp_cai(uint8_t tag) {   /* a blueprint as the game keeps one: 6688 bytes, CmbAct, version 2, two parts */
+    NSMutableData *d = [NSMutableData dataWithLength:6688]; uint8_t *b = d.mutableBytes;
+    memcpy(b, "CmbAct", 6); b[8] = 2; b[9] = 2; b[10] = 1; b[0x1900] = tag;
+    const char *names[] = {"SpObj_WindGenerator_A_01", "AsbObj_WoodRectangle_A_LL_01"};
+    for (int i = 0; i < 2; i++) memcpy(b + 0xc + 0x118 * i + 0x98, names[i], strlen(names[i]));
+    float box[6] = {0, 0, 0, 3, 4, 0}; memcpy(b + 0x1800, box, sizeof box);
+    return d;
+}
+static NSString *bp_sha(NSData *d) {
+    unsigned char h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(d.bytes, (CC_LONG)d.length, h);
+    NSMutableString *s = [NSMutableString string]; for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [s appendFormat:@"%02x", h[i]];
+    return s;
+}
+static NSData *bp_got(NSString *url) {   /* a GET from the local server, waited for */
+    __block NSData *got = nil; __block BOOL done = NO;
+    [[NSURLSession.sharedSession dataTaskWithURL:[NSURL URLWithString:url] completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
+        got = !e && [(NSHTTPURLResponse *)r statusCode] == 200 ? data : nil; done = YES; }] resume];
+    wait_for(^BOOL { return done; });
+    return got;
+}
+static NSDictionary *bp_export_answer;   /* what the fake export answers */
+static void bp_fake_export(NSInteger index, void (^done)(NSDictionary *, NSString *)) {
+    NSDictionary *answer = bp_export_answer;
+    dispatch_async(dispatch_get_main_queue(), ^{ done(answer ? [answer dictionaryWithValuesForKeys:answer.allKeys] : nil, answer ? nil : [NSString stringWithFormat:@"no entry %ld", (long)index]); });
+}
+/* the 选择 dialog, the outcome and the import, answered here (blueprint_tab_ask / _tell / _import) */
+static NSArray<NSString *> *bp_asked;     /* the places the dialog offered */
+static NSInteger bp_answer;               /* the place the player picks, NSNotFound: 取消 */
+static NSString *bp_told;                 /* "title: text" of the last message */
+static NSDictionary *bp_import_got;       /* what the import was told (blueprint_import_args) */
+static NSInteger bp_ask(NSString *title, NSPopUpButton *where) {
+    NSMutableArray *titles = [NSMutableArray array]; for (NSMenuItem *i in where.itemArray) [titles addObject:i.title];
+    bp_asked = titles; (void)title;
+    if (bp_answer != NSNotFound) assert([where indexOfItemWithTag:bp_answer] >= 0);
+    return bp_answer;
+}
+static void bp_tell(NSString *title, NSString *text) { bp_told = [NSString stringWithFormat:@"%@: %@", title, text]; }
+/* the game's memory and the blueprints job for 选择 (blueprint_live_now): bp_memory_why set = the game holds no history
+   (the title screen); else bp_job answers blueprint_view with bp_live (nil: the job's live_error), or fails with bp_job_fails */
+static NSString *bp_memory_why, *bp_job_fails;
+static NSDictionary *bp_live;
+static int bp_memory_reads, bp_job_runs;
+static NSString *bp_memory(NSString *name, NSDictionary **stateOut, NSString **whyOut) {
+    bp_memory_reads++;
+    if (bp_memory_why) { *stateOut = nil; *whyOut = bp_memory_why; return nil; }
+    *stateOut = @{@"counter": @7}; *whyOut = nil;
+    return [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+}
+static void bp_job(NSString *file, void (^done)(NSDictionary *, NSString *)) {
+    bp_job_runs++; assert(file);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (bp_job_fails) { done(nil, bp_job_fails); return; }
+        NSMutableDictionary *answer = [blueprint_view mutableCopy]; [answer removeObjectForKey:@"live"];
+        if (bp_live) answer[@"live"] = bp_live; else answer[@"live_error"] = @"each blob is 6688 bytes";
+        blueprint_view = answer; done(answer, nil);
+    });
+}
+static NSString *bp_pick_answer;          /* the file 选择文件's panel answers (blueprint_tab_pick), nil: none picked */
+static int bp_picked;
+static NSString *bp_pick(void) { bp_picked++; return bp_pick_answer; }
+static void bp_import(void (^finished)(BOOL, NSString *)) {
+    bp_import_got = blueprint_import_args(blueprint_chosen()[@"path"], "/p");
+    dispatch_async(dispatch_get_main_queue(), ^{ finished(YES, @"Imported: entry 2 of the Autobuild history. Go and play it in the game!"); });
+}
+static void bp_picture(TOTKBlueprintsPage *page, const char *suffix) {
+    const char *png = getenv("BLUEPRINTS_TEST_PNG"); if (!png) return;
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.6]];
+    NSView *v = settingsPanel; NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds]; [v cacheDisplayInRect:v.bounds toBitmapImageRep:rep];
+    NSString *path = [[@(png) stringByDeletingPathExtension] stringByAppendingFormat:@"-%s.png", suffix];
+    [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
+    (void)page;
+}
+static void blueprints_probe(void) {
+    const char *dir = getenv("SETTINGS_TEST_DIR"), *server = getenv("BLUEPRINTS_TEST_URL"); assert(dir && server);
+    NSString *game = [@(dir) stringByAppendingPathComponent:@"bp/TOTK"];
+    assert([NSFileManager.defaultManager createDirectoryAtPath:game withIntermediateDirectories:YES attributes:nil error:nil]);
+    setenv("TOTK_BOARD_DIR", game.fileSystemRepresentation, 1); setenv("TOTK_SHOT_URL", server, 1);
+    setenv("TOTK_PROFILE_DIR", [game stringByAppendingPathComponent:@"profile"].fileSystemRepresentation, 1);   /* <data> = game */
+    setenv("TOTK_CONTROLS", [@(dir) stringByAppendingPathComponent:@"controls.txt"].UTF8String, 1);
+    NSString *base = [@(server) stringByDeletingLastPathComponent];   /* .../v1 */
+    /* the game's picture of the first entry: a 320x180 PNG with alpha, as the game writes them */
+    NSString *picture = [@(dir) stringByAppendingPathComponent:@"Draft_061.png"];
+    NSBitmapImageRep *png = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:320 pixelsHigh:180 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+                                                                colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    for (int y = 0; y < 180; y++) for (int x = 0; x < 320; x++) { NSUInteger px[4] = {(NSUInteger)x * 255 / 320, 120, (NSUInteger)y * 255 / 180, 255}; [png setPixel:px atX:x y:y]; }
+    assert([[png representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:picture atomically:YES]);
+    NSData *first = bp_cai(1), *second = bp_cai(2);
+    blueprint_view = @{@"slot": @"slot_02", @"free": @1, @"files": @[], @"history": @[
+        @{@"index": @0, @"order": @0, @"favorite": @NO, @"picture": @30, @"parts": @2, @"size_m": @5.0, @"sha256": bp_sha(second)},
+        @{@"index": @1, @"order": @-1, @"favorite": @NO, @"picture": @-1},
+        @{@"index": @2, @"order": @1, @"favorite": @YES, @"picture": @61, @"parts": @2, @"size_m": @5.0, @"sha256": bp_sha(first), @"picture_file": picture,
+          @"actors": @[@{@"actor": @"SpObj_WindGenerator_A_01", @"count": @1}]},
+        /* the same blueprint again, no picture of the game's (an import): the site's stands in once it is shared */
+        @{@"index": @3, @"order": @2, @"favorite": @NO, @"picture": @72, @"parts": @2, @"size_m": @5.0, @"sha256": bp_sha(first)}]};
+    blueprint_read_at = [NSDate distantFuture];   /* no job: the view above stays */
+    blueprint_tab_export = bp_fake_export;
+    blueprint_tab_ask = bp_ask; blueprint_tab_tell = bp_tell; blueprint_tab_import = bp_import;
+    blueprint_live_memory = bp_memory; blueprint_read_job = bp_job;
+    window = probe_window();
+    window.contentView = [[TOTKInputView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 720)];
+    g_settings_page = SETTINGS_PAGE_BLUEPRINTS; settings_show(1);
+    TOTKBlueprintsPage *page = (TOTKBlueprintsPage *)settingsPanel.pages[SETTINGS_PAGE_BLUEPRINTS];
+    assert(settingsOpen && settingsPanel.page == SETTINGS_PAGE_BLUEPRINTS && !page.hidden);
+    assert([[settingsPanel.tabs labelForSegment:settings_page_tab(SETTINGS_PAGE_BLUEPRINTS)] isEqualToString:@"Blueprints"]);
+    /* 网站分享 first: nothing shared yet */
+    wait_for(^BOOL { return page.siteList != nil; });
+    assert(blueprint_tab_view == BLUEPRINT_VIEW_SITE && page.siteButton.state == NSControlStateValueOn && page.cells.count == 0);
+    assert([page.status.stringValue isEqualToString:@"No one has shared a blueprint yet"]);
+    assert([settingsPanel.controllerTargets[0] isEqual:page.siteButton] && [settingsPanel.controllerTargets[1] isEqual:page.mineButton]);   /* no file import, no 导入到 */
+    /* 我的蓝图 */
+    [page.mineButton performClick:nil];
+    wait_for(^BOOL { return page.shared != nil && page.cells.count == 3; });   /* no board id yet: nothing shared, nothing asked */
+    TOTKBlueprintCell *newest = page.cells[0], *older = page.cells[1];
+    assert([newest.row[@"index"] isEqual:@0] && [older.row[@"index"] isEqual:@2]);   /* newest first */
+    assert([older.button.title isEqualToString:@"Share"] && older.button.enabled && [newest.button.title isEqualToString:@"Share"]);
+    assert([page.state.stringValue containsString:@"slot_02"] && [page.state.stringValue containsString:@"3 / 30"]);
+    BOOL (^pictured)(NSUInteger) = ^BOOL(NSUInteger i) {   /* a tile showing a picture */
+        for (NSView *box in page.cells[i].subviews) for (NSView *v in box.subviews) if ([v isKindOfClass:NSImageView.class] && ((NSImageView *)v).image) return YES;
+        return NO; };
+    assert(pictured(1) && !pictured(2));   /* the game's picture; the import has none (nothing on the site yet) */
+    assert([settingsPanel.controllerTargets containsObject:older.button]);
+    /* 分享 on the entry with the picture: the blueprint and its picture on the site */
+    bp_export_answer = @{@"sha256": bp_sha(first), @"cai": [first base64EncodedStringWithOptions:0], @"picture_file": picture};
+    [older.button performClick:nil];
+    wait_for(^BOOL { return page.shared[bp_sha(first)] != nil; });
+    NSString *shareId = page.shared[bp_sha(first)], *me = totk_board_id(NO);
+    assert(me && [older.button.title isEqualToString:@"Take back"] && [page.state.stringValue containsString:@"Shared"]);
+    NSData *list = bp_got([base stringByAppendingString:@"/blueprints?game=totk"]);
+    NSDictionary *listed = [NSJSONSerialization JSONObjectWithData:list options:0 error:nil][@"data"][@"blueprints"][0];
+    assert([listed[@"id"] isEqual:shareId] && [listed[@"picture"] boolValue] && [listed[@"parts"] isEqual:@2] && ![listed[@"me"] boolValue]);
+    assert(!bp_got([NSString stringWithFormat:@"%@/blueprints/%@?what=cai", base, shareId]));   /* no download without the game's id */
+    assert([bp_got([NSString stringWithFormat:@"%@/blueprints/%@?what=cai&me=%@", base, shareId, me]) isEqual:first]);
+    NSData *thumb = bp_got([NSString stringWithFormat:@"%@/blueprints/%@?what=thumb", base, shareId]);
+    assert(thumb.length > 3 && ((const uint8_t *)thumb.bytes)[0] == 0xff && ((const uint8_t *)thumb.bytes)[1] == 0xd8);
+    NSBitmapImageRep *back = [NSBitmapImageRep imageRepWithData:thumb]; assert(back.pixelsWide == 320 && back.pixelsHigh == 180);
+    /* the mark read back from the site (the page shown again a minute later) */
+    page.shared = nil; page.fetchedAt = 0; [page refresh];
+    wait_for(^BOOL { return page.shared != nil && !page.fetching; });
+    assert([page.shared[bp_sha(first)] isEqual:shareId] && page.shared.count == 1 && older.layer.borderWidth == 2);
+    /* the save changed under the page: nothing sent */
+    bp_export_answer = @{@"sha256": bp_sha(bp_cai(9)), @"cai": [bp_cai(9) base64EncodedStringWithOptions:0]};
+    [newest.button performClick:nil];
+    wait_for(^BOOL { return ![page.busy containsObject:bp_sha(second)]; });
+    assert([page.state.stringValue containsString:@"The save just changed"] && !page.shared[bp_sha(second)]);
+    bp_picture(page, "mine");
+    /* 网站分享: the shared one, the player's own; 选择 fetches it into the blueprints folder */
+    [page.siteButton performClick:nil];
+    wait_for(^BOOL { return page.siteList.count == 1 && page.cells.count == 1 && !page.siteFetching; });
+    TOTKBlueprintCell *shared = page.cells[0];
+    assert(shared.site && [shared.row[@"id"] isEqual:shareId] && [shared.row[@"me"] boolValue] && [shared.button.title isEqualToString:@"Choose"]);
+    NSString *fetched = [[game stringByAppendingPathComponent:@"blueprints"] stringByAppendingPathComponent:[NSString stringWithFormat:@"shared-%@.cai", shareId]];
+    /* no history in the game yet (the title screen): read from its memory at the press, told why; nothing asked or imported */
+    bp_asked = nil; bp_told = nil; bp_import_got = nil; bp_answer = NSNotFound;
+    bp_memory_why = @"the game has no game data yet"; bp_memory_reads = 0; bp_job_runs = 0;
+    [shared.button performClick:nil];
+    wait_for(^BOOL { return bp_told != nil && ![page.busy containsObject:shareId]; });
+    assert([blueprint_file isEqual:fetched] && [[NSData dataWithContentsOfFile:fetched] isEqual:first]);
+    assert([bp_told hasPrefix:@"Not yet: The game's Autobuild history could not be read (the game has no game data yet)."]);
+    assert(!bp_asked && !bp_import_got && bp_memory_reads == 1 && bp_job_runs == 0);
+    /* in the game, the job fails, or cannot read what the game holds: told so, in its words; nothing asked */
+    bp_memory_why = nil; bp_job_fails = @"No module named tools.builder_jobs"; bp_told = nil;
+    [shared.button performClick:nil];
+    wait_for(^BOOL { return bp_told != nil && ![page.busy containsObject:shareId]; });
+    assert([bp_told isEqualToString:@"Not yet: Reading the history failed: No module named tools.builder_jobs"] && !bp_asked && !bp_import_got);
+    bp_job_fails = nil; bp_live = nil; bp_told = nil;
+    [shared.button performClick:nil];
+    wait_for(^BOOL { return bp_told != nil && ![page.busy containsObject:shareId]; });
+    assert([bp_told hasPrefix:@"Not yet: The game's Autobuild history could not be read (each blob is 6688 bytes)."] && !bp_asked && !bp_import_got);
+    /* the player in the game, the page's last answer from before (user 2026-12-07: a player in the game was told there was
+       none): the press reads the game's history now, and the dialog offers its places, 排第一 and 第 1, 第 2. The game
+       holds another slot's history than the newest save. */
+    assert(!blueprint_live_view());
+    bp_live = @{@"free": [NSNull null], @"history": @[
+        @{@"index": @0, @"order": @1, @"favorite": @NO, @"picture": @40, @"parts": @3, @"sha256": bp_sha(bp_cai(5))},
+        @{@"index": @1, @"order": @0, @"favorite": @YES, @"picture": @41, @"parts": @2, @"sha256": bp_sha(bp_cai(6))}]};
+    assert([shared.button.title isEqualToString:@"Choose"] && shared.button.enabled);   /* chosen before: can be chosen again */
+    bp_told = nil; bp_answer = 0;   /* 第 2 个: entry 0 */
+    [shared.button performClick:nil];
+    wait_for(^BOOL { return bp_told != nil; });
+    [page refresh];
+    assert([page.state.stringValue containsString:@"The game's Autobuild history 2 / 30"]);
+    assert([bp_asked isEqualToArray:(@[@"First (the history is full: the oldest that is not a favourite goes)",
+                                       @"#1 (in place of it: 2 parts, a favourite)", @"#2 (in place of it: 3 parts)"])]);
+    assert([bp_import_got isEqual:(@{@"file": fetched, @"profile": @"/p", @"replace": @0, @"expect": bp_sha(bp_cai(5))})]);
+    assert([bp_told isEqualToString:@"Imported: Imported: entry 2 of the Autobuild history. Go and play it in the game!"]);
+    /* 取消: nothing imported */
+    bp_asked = nil; bp_told = nil; bp_import_got = nil; bp_answer = NSNotFound;
+    [shared.button performClick:nil];
+    wait_for(^BOOL { return bp_asked != nil && ![page.busy containsObject:shareId] && [page.state.stringValue containsString:@"Not imported"]; });
+    assert(!bp_import_got && !bp_told);
+    /* 选择文件 (user 2026-12-06: "还是支持 文件安装吧 流程和 网站一样，添加一个按钮 选择文件 然后继续选择 位置"): a .cai file on
+       this Mac goes the same way: checked, then the same places, then the live import with that file */
+    blueprint_tab_pick = bp_pick;
+    assert([page.fileButton.title isEqualToString:@"Choose a file"] && [settingsPanel.controllerTargets containsObject:page.fileButton]);
+    NSString *previous = blueprint_file;
+    bp_pick_answer = nil; bp_picked = 0; bp_asked = nil; bp_told = nil; bp_import_got = nil;
+    [page.fileButton performClick:nil];   /* nothing picked: nothing asked or imported */
+    assert(bp_picked == 1 && !bp_asked && !bp_told && !bp_import_got && [blueprint_file isEqual:previous]);
+    NSString *notOne = [@(dir) stringByAppendingPathComponent:@"bp/not-a-blueprint.cai"];
+    [[NSData dataWithBytes:"CmbAct" length:6] writeToFile:notOne atomically:YES];   /* the right start, the wrong size */
+    bp_pick_answer = notOne; bp_answer = NSNotFound;
+    [page.fileButton performClick:nil];
+    assert([bp_told isEqualToString:@"Not a blueprint: not-a-blueprint.cai is not one of the game's blueprint files (.cai)."]);
+    assert(!bp_asked && !bp_import_got && [blueprint_file isEqual:previous]);
+    NSMutableData *exported = [bp_cai(9) mutableCopy]; [exported increaseLengthBy:24];   /* a save editor's export: + the camera */
+    NSString *mine = [@(dir) stringByAppendingPathComponent:@"bp/blueprint_1695015365351.cai"];
+    [exported writeToFile:mine atomically:YES];
+    bp_pick_answer = mine; bp_told = nil; bp_answer = 1;   /* 第 1 个: entry 1 */
+    [page.fileButton performClick:nil];
+    wait_for(^BOOL { return bp_told != nil; });
+    assert([bp_asked isEqualToArray:(@[@"First (the history is full: the oldest that is not a favourite goes)",
+                                       @"#1 (in place of it: 2 parts, a favourite)", @"#2 (in place of it: 3 parts)"])]);
+    assert([blueprint_file isEqual:mine]);
+    assert([bp_import_got isEqual:(@{@"file": mine, @"profile": @"/p", @"replace": @1, @"expect": bp_sha(bp_cai(6))})]);
+    assert([bp_told hasPrefix:@"Imported: "]);
+    bp_pick_answer = mine; bp_asked = nil; bp_told = nil; bp_import_got = nil; bp_answer = NSNotFound;   /* 取消 */
+    [page.fileButton performClick:nil];
+    wait_for(^BOOL { return bp_asked != nil && [page.state.stringValue containsString:@"Not imported"]; });
+    assert(!bp_import_got && !bp_told);
+    assert([settingsPanel.controllerTargets containsObject:shared.button] && [settingsPanel.controllerTargets containsObject:page.mineButton]);
+    bp_picture(page, "site");
+    /* 撤回分享 */
+    [page.mineButton performClick:nil];
+    wait_for(^BOOL { return page.cells.count == 3 && page.cells[1].button.enabled; });
+    older = page.cells[1];
+    wait_for(^BOOL { return pictured(2); });   /* the import: the shared one's picture from the site */
+    [older.button performClick:nil];
+    wait_for(^BOOL { return page.shared[bp_sha(first)] == nil && ![page.busy containsObject:bp_sha(first)]; });
+    assert([older.button.title isEqualToString:@"Share"] && [page.state.stringValue containsString:@"Taken back"]);
+    list = bp_got([base stringByAppendingString:@"/blueprints?game=totk"]);
+    assert([[NSJSONSerialization JSONObjectWithData:list options:0 error:nil][@"data"][@"blueprints"] count] == 0);
+    /* shared before the game drew its picture: the site has none; once the save has the picture, the page sends it */
+    bp_export_answer = @{@"sha256": bp_sha(second), @"cai": [second base64EncodedStringWithOptions:0]};
+    [page.cells[0].button performClick:nil];
+    wait_for(^BOOL { return page.shared[bp_sha(second)] != nil && ![page.busy containsObject:bp_sha(second)]; });
+    NSString *bareId = page.shared[bp_sha(second)];
+    NSDictionary *(^siteRow)(void) = ^NSDictionary *{
+        NSData *l = bp_got([base stringByAppendingString:@"/blueprints?game=totk"]);
+        return [NSJSONSerialization JSONObjectWithData:l options:0 error:nil][@"data"][@"blueprints"][0]; };
+    assert([siteRow()[@"id"] isEqual:bareId] && ![siteRow()[@"picture"] boolValue]);
+    page.fetchedAt = 0; [page refresh];
+    wait_for(^BOOL { return !page.fetching && [page.bare containsObject:bp_sha(second)]; });
+    NSMutableArray *history = [blueprint_view[@"history"] mutableCopy];   /* the game saved: entry 0 has its picture now */
+    NSMutableDictionary *drawn = [history[0] mutableCopy]; drawn[@"picture_file"] = picture; history[0] = drawn;
+    NSMutableDictionary *saved = [blueprint_view mutableCopy]; saved[@"history"] = history; blueprint_view = saved;
+    bp_export_answer = @{@"sha256": bp_sha(second), @"cai": [second base64EncodedStringWithOptions:0], @"picture_file": picture};
+    [page refresh];
+    wait_for(^BOOL { return ![page.bare containsObject:bp_sha(second)]; });
+    assert([siteRow()[@"id"] isEqual:bareId] && [siteRow()[@"picture"] boolValue]);   /* the same share, now with its picture */
+    assert([page.pictureTried containsObject:bp_sha(second)]);
+    settings_show(0);
+}
+#endif
 int main(int argc, const char **argv) { @autoreleasepool {
     setenv("TOTK_BOARD_URL", "http://127.0.0.1:9/v1/board", 1);   /* the 排行榜 page reads no real board in a test */
     setenv("TOTK_SHOT_URL", "http://127.0.0.1:9/v1/shots", 1);    /* nor the 截图分享 page real pictures */
@@ -1370,6 +1909,10 @@ int main(int argc, const char **argv) { @autoreleasepool {
     snprintf(fakeUsers[1].name, sizeof fakeUsers[1].name, "Zelda");
     for (int i = 0; i < 2; i++) { arc4random_buf(&fakeUsers[i].lo, sizeof fakeUsers[i].lo); arc4random_buf(&fakeUsers[i].hi, sizeof fakeUsers[i].hi); }
     if (argc == 2 && !strcmp(argv[1], "mfx-target")) { mfx_target_probe(); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "window-res")) { window_res_probe(); puts("pass: window resolution switch"); return 0; }
+#if SETTINGS_HAS_BLUEPRINTS
+    if (argc == 2 && !strcmp(argv[1], "blueprints")) { blueprints_probe(); puts("pass: blueprints page with the server"); return 0; }
+#endif
     if (argc == 2 && !strcmp(argv[1], "shots")) { shots_probe(); puts(getenv("SHOTS_TEST_URL") ? "pass: screenshots page with pictures" : "pass: screenshots page"); return 0; }
     if (argc == 2 && !strcmp(argv[1], "nick")) { nick_probe(); puts(getenv("NICK_TEST_URL") ? "pass: nickname with the server" : "pass: nickname"); return 0; }
     if (argc == 2 && !strcmp(argv[1], "contrib")) { contrib_probe(); puts(getenv("CONTRIB_TEST_URL") ? "pass: contribution page with the server" : "pass: contribution page"); return 0; }
@@ -1456,7 +1999,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     runtime_input_key_synthetic(18, 1); runtime_input_key_synthetic(18, 1); tick(); runtime_input_key_synthetic(18, 0); tick();
     assert(settingsOpen && fakeSettingsCapture && settingsPanel && !settingsPanel.hidden && settingsPanel.superview == window.contentView);
     assert(NSContainsRect(window.contentView.bounds, settingsPanel.frame));
-    assert(settingsPanel.allRows.count == 36 + 3*TOTK_V143 + 2*BOTW_V190 + ((TOTK_V143 || BOTW_V190) && totk_hdr_available() ? SETTINGS_HDR_ROWS : 0));   /* + the HDR rows (PR #1129; BotW 1.9.0) */   /* 17 (anisotropy last on the display page, controller
+    assert(settingsPanel.allRows.count == 37 + 3*TOTK_V143 + 3*BOTW_V190 + 4*SETTINGS_HAS_CLARITY + ((TOTK_V143 || BOTW_V190) && totk_hdr_available() ? SETTINGS_HDR_ROWS : 0));   /* + the HDR rows (PR #1129; BotW 1.9.0), + the 画面清晰度 page's four (1.4.3) */   /* 17 (anisotropy last on the display page, controller
                                                                  background input on the input page), the user page's
                                                                  two, then the effects page: FOV, two distances, shadows,
                                                                  depth of field, FXAA, sharpening and effect switches
@@ -1514,6 +2057,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     shows(@"Frame lock", @"Off");
     pick(@"Frame lock", @"30 fps"); assert(fakeLock == 30);
     pick(@"Frame lock", @"40 fps"); assert(fakeLock == 40);
+    pick(@"Frame lock", @"45 fps"); assert(fakeLock == 45);   /* user 2026-12-02 "添加 45帧 支持" */
     pick(@"Frame lock", @"60 fps"); assert(fakeLock == 60);
     pick(@"Frame lock", @"72 fps"); assert(fakeLock == 72);
     pick(@"Frame lock", @"90 fps"); assert(fakeLock == 90);
@@ -1537,7 +2081,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     pick(@"Frame interpolation", @"40+40"); assert(mfx_requested() == MFX_40);
     pick(@"Frame interpolation", @"50+50"); assert(mfx_requested() == MFX_50);
     pick(@"Frame interpolation", @"60+60"); assert(mfx_requested() == MFX_60);
-    assert(menu(@"Frame interpolation").numberOfItems == 6 && menu(@"Frame lock").numberOfItems == 7);
+    assert(menu(@"Frame interpolation").numberOfItems == 6 && menu(@"Frame lock").numberOfItems == 8);
     pick(@"Frame interpolation", @"Off"); mfx_latch(); assert(!mfx_enabled());
 
     /* Resolution, MetalFX, Upscale to: the render size, the switch, the size MetalFX upscales to. 1080p without MetalFX
@@ -1723,6 +2267,13 @@ int main(int argc, const char **argv) { @autoreleasepool {
     pick(@"Anti-aliasing method", @"FXAA"); tick(); pick(@"Anti-aliasing quality", @"Quality"); assert(fakeFxaaQuality == 1 && atomic_load(&g_fin_fxaa_quality));
     pick(@"Anti-aliasing method", @"SMAA"); tick(); assert(!atomic_load(&g_fin_fxaa_quality));   /* never alongside SMAA */
     pick(@"Sharpening", @"75%"); assert(fakeSharpen == 75 && !strcmp(savedName, "graphics-sharpen.txt") && !strcmp(savedWord, "75"));
+    /* The colour filter (user 2026-12-11: "放在第一行"): the page's first row; greyed without a filter file. */
+    assert([[(TOTKSettingRow *)settings_effect_rows()[0] title] isEqualToString:@"Colour filter (color-filter.cube)"]);
+    shows(@"Colour filter (color-filter.cube)", @"Off (as the game has it)");
+    pick(@"Colour filter (color-filter.cube)", @"50%"); assert(fakeLut == 50 && !strcmp(savedName, "graphics-lut.txt") && !strcmp(savedWord, "50"));
+    press(18); fakeLutFile = -1; press(18); assert(settingsOpen && !menu(@"Colour filter (color-filter.cube)").enabled);
+    shows(@"Colour filter (color-filter.cube)", @"No filter file");
+    press(18); fakeLutFile = 1; press(18); assert(settingsOpen && menu(@"Colour filter (color-filter.cube)").enabled);
     press(18); fakeFxaaReplaced = 1; press(18);
     assert(settingsOpen && !menu(@"Anti-aliasing method").enabled && !menu(@"Anti-aliasing quality").enabled);
     shows(@"Anti-aliasing method", @"MetalFX replaces it"); shows(@"Anti-aliasing quality", @"MetalFX replaces it"); assert(menu(@"Sharpening").enabled);
@@ -1732,9 +2283,9 @@ int main(int argc, const char **argv) { @autoreleasepool {
     pick(@"Shadow resolution", @"2048 per cascade"); [settingsPanel selectPage:SETTINGS_PAGE_EFFECTS]; tick();
     removedAll[0] = 0; [settingsPanel.effectsButtons[0] performClick:nil]; tick();
     assert(!runtime_shadow_res_saved() && fakeFxOn[0] && strstr(removedAll, "shadows.txt ") && strstr(removedAll, "graphics-effects.txt "));
-    assert(fakeFxaa && !fakeSmaa && !fakeFxaaQuality && fakeSmaaQuality == 2 && !atomic_load(&g_fin_fxaa_quality) && !fakeSharpen);
+    assert(fakeFxaa && !fakeSmaa && !fakeFxaaQuality && fakeSmaaQuality == 2 && !atomic_load(&g_fin_fxaa_quality) && !fakeSharpen && !fakeLut);
     for (const char *const *f = (const char *const[]){"graphics-fxaa.txt ", "graphics-aa-method.txt ", "graphics-fxaa-quality.txt ",
-                                                     "graphics-smaa-quality.txt ", "graphics-sharpen.txt ", NULL}; *f; f++) assert(strstr(removedAll, *f));
+                                                     "graphics-smaa-quality.txt ", "graphics-sharpen.txt ", "graphics-lut.txt ", NULL}; *f; f++) assert(strstr(removedAll, *f));
     [settingsPanel selectPage:SETTINGS_PAGE_DISPLAY]; tick();
     /* The field of view (Breath of the Wild 1.9.0 and 1.6.0, the production calls of game_patches_botw.c; the stub itself:
        tests/test_botw_fov.c): 1x, as the game has it; each choice acts at once and is saved in graphics-fov.txt (x100). */

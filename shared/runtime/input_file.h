@@ -20,6 +20,7 @@
 /* TOTK_INPUT_SCRIPT="sec:keycode:ms,...": press Mac key codes at given seconds after start (diagnostics without a
    picture: does the game react to a button). Key codes go through the fixed script layout (J=38 is A, Return=36 is Plus). */
 static void *input_script(void *arg) {
+    pthread_setname_np("diag-input-script");   /* flag thread_cpu reports it by this name */
     const char *p = arg; uint64_t t0 = runtime_now_ns();
     while (p && *p) {
         double at = strtod(p, (char **)&p); if (*p++ != ':') break;
@@ -40,6 +41,7 @@ __attribute__((constructor)) static void input_script_start(void) {
    actual frame before choosing the next input, instead of guessing load/menu timings. Disabled normally. */
 extern void dm_gfx_shot_at(long frames, const char *path);
 extern void runtime_front_request_close(void);
+int runtime_cheats_set(int i, int on);   /* cheats.c: Tears of the Kingdom on a Mac only (loader.c's condition) */
 #include <TargetConditionals.h>
 #if !TARGET_OS_IPHONE
 extern void runtime_front_hud_shot(const char *path);   /* hud_box.h: the Mac frontends' corner box */
@@ -52,6 +54,7 @@ __attribute__((weak)) int runtime_thread_flag(const char *name, int v) { (void)n
 /* An agent's test game (runtime/game_slot.c in the games that limit them): any command keeps it open. */
 __attribute__((weak)) void runtime_slot_activity(int user) { (void)user; }
 static void *input_file(void *arg) {
+    pthread_setname_np("diag-input");   /* flag thread_cpu reports it by this name */
     FILE *f = fopen((const char *)arg, "r"); if (!f) runtime_fail("cannot open TOTK_INPUT_FILE");
     char line[1200];
     for (;;) {
@@ -123,10 +126,22 @@ static void *input_file(void *arg) {
             runtime_front_text_test(line[2] == 'e' && line[3] == 'n' ? "enter" : "esc", NULL);
         } else if (sscanf(line, "hletrace %u %n", &code, &used) == 1 && used && !line[used] && code <= 2) {
             runtime_hle_trace_set((int)code);   /* 1 count host calls, 2 also log the first call of each, 0 stop and print the counts */
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+        } else if (sscanf(line, "warp %u %n", &code, &used) == 1 && used && !line[used]) {   /* "warp <spot>": the 瞬移 page's warp (oot_warp.h), for tests */
+            extern int oot_warp_request(int s);
+            fprintf(stderr, "[warp] input file: spot %u: %s\n", code, oot_warp_request((int)code) == 0 ? "asked" : "not available");
+#endif
         } else if (!strncmp(line, "framestep ", 10)) {   /* "framestep <ms>": pin the real-time frame step, 0 = back to real time */
             char *end; double step = strtod(line + 10, &end); if (end == line + 10 || step < 0 || step > 100) runtime_fail("framestep takes milliseconds (0 = real time)");
             runtime_frame_step_pin(step);
         } else if (!strncmp(line, "mscan ", 6) && runtime_mem_scan_command(line + 6)) {   /* results in memscan.txt */
+        } else if (sscanf(line, "cheat %u %u %n", &code, &ms, &used) == 2 && used && !line[used] && ms <= 1) {
+            /* "cheat <index> <0|1>": the 金手指 page's switch (cheats.c; the log names each index) */
+#if (defined(GAME_TOTK) || defined(GAME_BOTW)) && !TARGET_OS_IPHONE
+            runtime_cheats_set((int)code, (int)ms);
+#else
+            fprintf(stderr, "[cheats] this game has none\n");
+#endif
         } else if (!strcmp(line, "threads\n")) {   /* every guest thread's wait state and guest return chain, now (a hang: what is each thread waiting for) */
             runtime_dump_threads();
         } else if (!strcmp(line, "close\n")) { runtime_front_request_close(); break; }

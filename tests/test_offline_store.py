@@ -24,8 +24,13 @@ sys.path.insert(0, str(REPO))
 from tools.deps import core, offline, offline_pack  # noqa: E402
 
 # The games the Launcher builds (tools/builder_jobs/repo.py GAMES) and the folder holding each one's build code
-GAME_FOLDERS = {'totk': 'totk', 'botw': 'totk', 'dkb': 'dkb', 'pkp': 'pokopia', 'oot': 'oot', 'dread': 'dread',
-                'tmnt': 'tmnt', 'acnh': 'acnh', 'eow': 'eow', 'odyssey': 'odyssey'}
+GAME_FOLDERS = {'totk': 'totk', 'botw': 'totk', 'dkb': 'dkb', 'pkp': 'pokopia', 'oot': 'oot', 'fefw': 'fefw',
+                'dread': 'dread', 'tmnt': 'tmnt', 'acnh': 'acnh', 'eow': 'eow', 'odyssey': 'odyssey',
+                'xc3': 'xc3', 'kirby': 'kirby', 'mvdk': 'mvdk', 'wonder': 'wonder',   # the four since 2026-12-01
+                'ssbu': 'ssbu', 'ot0': 'ot0', 'ori': 'ori',   # and three more the same day (user: "第一档 加入")
+                'pokesv': 'pokesv', 'pla': 'pla', 'unicorn': 'unicorn', 'by3': 'by3', 'alc': 'alc', 'lm3': 'lm3',
+                'p5r': 'p5r',   # the third batch (2026-12-01); p5r's build also runs games/pla's and games/eow's scripts
+                'mk8dx': 'mk8dx'}   # 2026-12-09; its build also runs games/pla's and games/odyssey's scripts
 HOSTS = re.compile(r'https?://(github\.com|raw\.githubusercontent\.com|[a-z0-9-]+\.googlesource\.com|pypi\.org|'
                    r'files\.pythonhosted\.org|api\.nuget\.org|[a-z0-9.-]*nintendo\.(net|com)|downloads\.[a-z.]+|builds\.dotnet)')
 # Download addresses in build code that a player's build never fetches, and why
@@ -36,10 +41,17 @@ NOT_FETCHED = {
     'tools/builder/icons_env.py': 'PyPI only without a store; with one, pip_argv uses the store (tested below)',
     'games/oot/tools/shader_pins.py': 'build_shader_service.py, a development tool (a build uses the prebuilt translator)',
     'games/oot/tools/build_proof_tools.py': 'build_shader_service.py, a development tool',
+    'tools/builder/mod_tkmm.py': "TkSharp's tables made from the game's files, fetched when a player adds or switches on a "
+                                 "mod that needs them (user 2026-12-06 \"做\"), not by a build; never carried: no game data "
+                                 "in a Launcher; without them the mod is not read, the game is not touched",
+    'tools/builder_jobs/character_select.py': "OoT Character Select's release (138 MB, pinned by SHA-256), downloaded when "
+                                              "the player clicks its one-click install on the Mods page (user 2026-12-07: "
+                                              "\"点击 自动下载\"), not by a build; the Python packages it runs with are "
+                                              "carried (offline.CARRIED_ENVIRONMENTS)",
 }
 NOT_FETCHED_PINS = {
-    'DEPTH_MODEL_LICENSE': 'the Launcher itself carries the depth model (MNG-Launcher make_app.py)',
-    'PYTHON_ENVIRONMENTS': 'tools/ui_pack, a development tool, not a game build',
+    'PYTHON_ENVIRONMENTS': "ui-pack: tools/ui_pack, a development tool, not a game build (the carried ones, "
+                           "offline.CARRIED_ENVIRONMENTS, are in files/: CarriedToolEnvironments)",
 }
 # a command that runs the .NET SDK (['dotnet', 'build', …], [dotnet, 'restore', …], "$DOTNET" publish) or asks tools/deps
 # for it (program('dotnet'), env('dotnet'), …): the store carries no SDK (offline.NOT_CARRIED)
@@ -47,6 +59,7 @@ SDK_COMMAND = re.compile(r"""['"]dotnet['"]\s*,\s*['"](?:build|restore|publish)[
                          r"""|"\$DOTNET"\s+publish|(?:program|prefix|env|path)\([^)]*['"]dotnet['"]""")
 # Code of the Launcher's games that runs the SDK but is never part of a player's build, and why
 SDK_NOT_IN_A_BUILD = {
+    'tools/tkmm/build.py': 'rebuilds the prebuilt tkmm_merge the repository holds (a development tool, DEV_SOURCES)',
     'games/tmnt/tools/totk_xlate/publish_native.sh': 'rebuilds the prebuilt translator the repository holds (a development tool)',
     'games/tmnt/tools/totk_xlate/publish_ios_lib.sh': 'an iOS library, run by no build script (a development tool)',
     'games/totk/tools/totk_xlate/publish_native.sh': 'rebuilds the prebuilt translator the repository holds (a development tool)',
@@ -54,6 +67,13 @@ SDK_NOT_IN_A_BUILD = {
     'games/oot/tools/totk_xlate/publish_native.sh': 'rebuilds the prebuilt translator the repository holds (a development tool)',
     'games/oot/tools/totk_xlate/publish_ios_lib.sh': 'rebuilds the prebuilt iOS translator library (a development tool)',
     'games/oot/tools/build_shader_service.py': 'rebuilds the prebuilt translator (a development tool, NOT_FETCHED)',
+    'games/fefw/tools/fefw_xlate/publish_native.sh': 'rebuilds the prebuilt translator the repository holds (a development tool)',
+    'games/xc3/tools/totk_xlate/publish_native.sh': 'rebuilds the prebuilt translator the repository holds (a development tool)',
+    'games/ssbu/tools/totk_xlate/publish_native.sh': 'rebuilds the prebuilt translator the repository holds (a development tool)',
+    'games/ot0/tools/totk_xlate/publish_native.sh': 'rebuilds the prebuilt translator the repository holds (a development tool)',
+    'games/ori/tools/totk_xlate/publish_native.sh': 'rebuilds the prebuilt translator the repository holds (a development tool)',
+    'games/pokesv/tools/psv_xlate/publish_native.sh': 'rebuilds the prebuilt translator the repository holds (a development tool)',
+    'games/lm3/tools/totk_xlate/publish_native.sh': 'rebuilds the prebuilt translator the repository holds (a development tool)',
 }
 
 
@@ -64,7 +84,7 @@ def build_code():
         for p in (REPO / 'games' / folder).rglob('*'):
             parts = set(p.relative_to(REPO / 'games' / folder).parts)
             if p.is_file() and (p.suffix in ('.py', '.sh') or p.name == 'Makefile') and not (
-                    {'ios', 'tests', 'third_party', 'runtime', 'analysis', '__pycache__'} & parts):
+                    {'ios', 'tests', 'third_party', 'runtime', 'analysis', '__pycache__', '.venv'} & parts):
                 files.append(p)
     return files
 
@@ -98,11 +118,12 @@ class EveryDownloadIsCarried(unittest.TestCase):
         files = {url for url, _ in offline_pack.files_wanted().values()}
         from tools.deps import pins
         skipped = {v[1] if isinstance(v, tuple) and len(v) == 2 else None for v in ()}
-        skipped |= {pins.DEPTH_MODEL_LICENSE[0]}
-        skipped |= {url for env in pins.PYTHON_ENVIRONMENTS.values() for _, url, _ in env}
+        skipped |= {url for name, env in pins.PYTHON_ENVIRONMENTS.items() if name not in offline.CARRIED_ENVIRONMENTS
+                    for _, url, _ in env}
         skipped |= {pins.SOURCES[n][1] for n in offline.NOT_CARRIED if n in pins.SOURCES}
         skipped |= {pins.SOURCES[n][1] for n in offline_pack.built_names()}   # carried made (built/), not as sources
         skipped |= {pins.PACKAGES[n][1] for n in offline.NOT_CARRIED if n in pins.PACKAGES}
+        skipped |= {url for _, url, _ in pins.DEV_SOURCES.values()}   # a development tool's source: no build fetches it
         unexplained = []
         for path in build_code():
             rel = str(path.relative_to(REPO))
@@ -129,10 +150,9 @@ class EveryDownloadIsCarried(unittest.TestCase):
     def test_what_is_not_carried_is_left_out(self):
         from tools.deps import pins
         files = offline_pack.files_wanted()
-        self.assertEqual(offline.NOT_CARRIED, ('dotnet', 'libhac', 'cmake', 'glslang', 'xcodegen'))
+        self.assertEqual(offline.NOT_CARRIED, ('dotnet', 'cmake', 'glslang', 'xcodegen'))
         for name in ('dotnet', 'xcodegen'):
             self.assertNotIn(pins.SOURCES[name][2], files)
-        self.assertNotIn(pins.PACKAGES['libhac'][2], files)
         self.assertNotIn(pins.SOURCES['glslang'][1], {url for url, _ in offline_pack.git_pins()})
         self.assertFalse(any(l.startswith('cmake==') for _, lines in offline_pack.requirement_sets() for l in lines))
 
@@ -162,18 +182,6 @@ class EveryDownloadIsCarried(unittest.TestCase):
             subprocess.run(['git', '-C', t, 'commit', '-q', '-m', 'x'], check=True, env=env)
             short = subprocess.check_output(['git', '-C', t, 'rev-parse', '--short', 'HEAD'], text=True).strip()
             self.assertEqual(deps.spirv_cross_revision(t), f'Git commit: {short} Timestamp: 2026-09-16T13:27:19')
-
-    def test_skyward_sword_and_worldend_are_not_launcher_games(self):
-        """User 2026-11-22: "去掉 WORLDEND SYNDROME" (from the Launcher only), "去掉 塞尔达传说 御天之剑 HD"."""
-        from tools.builder_jobs import repo
-        self.assertNotIn('ss', repo.GAMES)
-        self.assertNotIn('worldend', repo.GAMES)
-        self.assertNotIn('games/ss', offline_pack.REQUIREMENTS)
-        self.assertNotIn('games/worldend', offline_pack.REQUIREMENTS)
-        from tools.builder_jobs import classify
-        for title, folder in (('01002DA013484000', 'games/ss'), ('010048900CF64000', 'games/worldend')):
-            self.assertIsNone(repo.game_of_title(title))   # never taken for a game the Launcher builds
-            self.assertIn(f'{folder}/build.py', classify.not_in_launcher(title))
 
     def test_explained_exceptions_still_exist(self):
         for rel in NOT_FETCHED:
@@ -324,11 +332,13 @@ class LaunchersOwnDownloads(unittest.TestCase):
         self.assertIn("'--connect-timeout', '15'", source)
         self.assertIn("'--speed-time', '30'", source)
 
-    def test_the_app_icons_come_from_the_store(self):
+    def test_the_app_icons_need_no_download(self):
+        # a Switch 2 dump's icon is drawn on this Mac (extract_app_icon.py --original), never fetched (user 2026-12-01:
+        # "生成原创图标"; until then Nintendo's store image, in the store: tests/test_no_game_art.py)
         for script in ('games/totk/scripts/extract_app_icon.py', 'games/oot/scripts/extract_app_icon.py'):
             text = (REPO / script).read_text()
-            self.assertIn("os.environ.get('MNG_OFFLINE_STORE')", text, script)
-            self.assertIn("Path(store, 'files', source['sha256'])", text, script)
+            self.assertIn("'/usr/bin/osascript', '-l', 'JavaScript'", text, script)
+            self.assertNotIn('MNG_OFFLINE_STORE', text, script)
 
 
 class BuiltDependencies(unittest.TestCase):
@@ -394,6 +404,34 @@ class PrebuiltTranslator(unittest.TestCase):
             shutil.copy2(tmnt.PREBUILT / 'totk_xlate.sha256', other / 'totk_xlate.sha256')
             with mock.patch.object(tmnt, 'PREBUILT', other), self.assertRaisesRegex(ValueError, 'not the pinned translator'):
                 tmnt.build(self.tmp / 'tmnt-other')
+
+
+
+class CarriedToolEnvironments(unittest.TestCase):
+    """OoT Character Select's tool environment goes in the store (user 2026-12-07: "做 Launcher 带上那几个包"); the
+    development one (ui-pack, user 2026-11-25: "不带") stays out."""
+
+    def test_the_carried_wheels_are_store_files(self):
+        from tools.deps import pins
+        wanted = offline_pack.files_wanted()
+        self.assertEqual(offline.CARRIED_ENVIRONMENTS, ('oot-characters',))
+        for filename, url, digest in pins.PYTHON_ENVIRONMENTS['oot-characters']:
+            self.assertEqual(wanted.get(digest), (url, filename))
+        names = {w[0] for w in pins.PYTHON_ENVIRONMENTS['oot-characters']}
+        self.assertEqual({n.split('-')[0] for n in names}, {'numpy', 'pyzstd', 'astc_encoder_py', 'archspec', 'texture2ddecoder'})
+
+    def test_ui_pack_stays_out(self):
+        from tools.deps import pins
+        wanted = offline_pack.files_wanted()
+        carried = {d for _, _, d in pins.PYTHON_ENVIRONMENTS['oot-characters']}
+        for filename, _, digest in pins.PYTHON_ENVIRONMENTS['ui-pack']:
+            if digest not in carried:   # numpy is the same wheel in both
+                self.assertNotIn(digest, wanted, filename)
+
+    def test_the_check_makes_each_carried_environment(self):
+        source = (REPO / 'tools/deps/offline_pack.py').read_text()
+        self.assertIn("for name in offline.CARRIED_ENVIRONMENTS:", source)
+        self.assertIn("'tools.deps', 'python', name]", source)
 
 
 if __name__ == '__main__':

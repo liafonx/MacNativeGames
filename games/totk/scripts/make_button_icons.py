@@ -56,6 +56,7 @@ usage: make_button_icons.py <mod folder> (--app <Tears of the Kingdom.app> | --r
 import argparse
 import fnmatch
 import io
+import math
 import struct
 import sys
 import zlib
@@ -394,11 +395,43 @@ def playstation_drawers(g):
             for dy in (-115, 0, 115):
                 rounded(reverse, advance / 2 - 150, CY + dy - 38, advance / 2 + 150, CY + dy + 38, 38)
         return advance, draw
-    def create(advance=640):   # three short strokes rising to the right, as on the Create button
+    def create(advance=640):   # three short strokes fanning upward, as printed beside the DualSense touch pad
         def draw(pen):
-            circle(pen, advance / 2, CY, R); cx = advance / 2
-            for dx in (-110, 0, 110):
-                oriented(pen, [(cx + dx - 30, CY - 150), (cx + dx + 30, CY - 150), (cx + dx + 30, CY + 150), (cx + dx - 30, CY + 150)], hole=True)
+            circle(pen, advance / 2, CY, R); cx, oy, hw, k = advance / 2, CY - 195, 30, K * 30
+            for angle in (-40, 0, 40):   # each stroke a stadium (round ends), cut out of the key
+                t = math.radians(90 + angle); dx, dy = math.cos(t), math.sin(t); nx, ny = -dy, dx
+                a, b = (cx + dx * 145, oy + dy * 145), (cx + dx * 290, oy + dy * 290)
+                pen.moveTo((a[0] + nx * hw, a[1] + ny * hw)); pen.lineTo((b[0] + nx * hw, b[1] + ny * hw))
+                pen.curveTo((b[0] + nx * hw + dx * k, b[1] + ny * hw + dy * k), (b[0] + dx * hw + nx * k, b[1] + dy * hw + ny * k), (b[0] + dx * hw, b[1] + dy * hw))
+                pen.curveTo((b[0] + dx * hw - nx * k, b[1] + dy * hw - ny * k), (b[0] - nx * hw + dx * k, b[1] - ny * hw + dy * k), (b[0] - nx * hw, b[1] - ny * hw))
+                pen.lineTo((a[0] - nx * hw, a[1] - ny * hw))
+                pen.curveTo((a[0] - nx * hw - dx * k, a[1] - ny * hw - dy * k), (a[0] - dx * hw - nx * k, a[1] - dy * hw - ny * k), (a[0] - dx * hw, a[1] - dy * hw))
+                pen.curveTo((a[0] - dx * hw + nx * k, a[1] - dy * hw + ny * k), (a[0] + nx * hw - dx * k, a[1] + ny * hw - dy * k), (a[0] + nx * hw, a[1] + ny * hw))
+                pen.closePath()
+        return advance, draw
+    def letter(symbol, advance=533):
+        """The bare symbol, white, for the letters A B X Y of this font. The game never draws them from it (it has only
+        an empty A and a '?' that stands in for a missing glyph), but a UI mod may: TotK Recomp's "Simple PS5 UI"
+        switches the action guide's petals (blyt/DoCommand_00, T_A/T_B/T_X/T_Y) from Normal_00 to External_00, so with
+        the shipping font they show '?'. Sized and placed like that '?' (advance 533, centre about (320, 295)); the
+        per-symbol shifts were set by eye in play on 1.4.3 so each sits in the middle of its petal."""
+        def draw(pen):
+            sx, sy = LETTER_SHIFT[symbol]; cx, cy, s, w = 320 + sx, 295 + sy, 330, 84
+            if symbol == 'circle':
+                circle(pen, cx, cy, s); circle(ReverseContourPen(pen), cx, cy, s - w)
+            elif symbol == 'square':
+                t = s * 0.86; u = t - w
+                oriented(pen, [(cx - t, cy - t), (cx + t, cy - t), (cx + t, cy + t), (cx - t, cy + t)], hole=False)
+                oriented(pen, [(cx - u, cy - u), (cx + u, cy - u), (cx + u, cy + u), (cx - u, cy + u)], hole=True)
+            elif symbol == 'triangle':
+                r = s * 1.08; pts = [(cx + r * math.cos(math.radians(a)), cy - 0.10 * s + r * math.sin(math.radians(a))) for a in (90, 210, 330)]
+                gx, gy = sum(x for x, _ in pts) / 3, sum(y for _, y in pts) / 3; k = (r / 2 - w) / (r / 2)
+                oriented(pen, pts, hole=False); oriented(pen, [(gx + (x - gx) * k, gy + (y - gy) * k) for x, y in pts], hole=True)
+            else:
+                a, h = s * 0.82, w / 2 * 2 ** 0.5
+                oriented(pen, [(cx, cy + h), (cx + a - h, cy + a), (cx + a, cy + a - h), (cx + h, cy), (cx + a, cy - a + h),
+                               (cx + a - h, cy - a), (cx, cy - h), (cx - a + h, cy - a), (cx - a, cy - a + h), (cx - h, cy),
+                               (cx - a, cy + a - h), (cx - a + h, cy + a)], hole=False)
         return advance, draw
     def stick_press(label, advance=640):
         def draw(pen):
@@ -407,7 +440,9 @@ def playstation_drawers(g):
     fixed = {**xbox_drawers(g)[1], 0xE052: stick(g, 'L3', up=True), 0xE05E: stick(g, 'L3')}   # the d-pad is drawn as for Xbox
     drawers = {'a': face('cross'), 'b': face('circle'), 'x': face('square'), 'y': face('triangle'),
                'l1': bumper('L1'), 'r1': bumper('R1'), 'l2': trigger('L2'), 'r2': trigger('R2'), 'menu': options(), 'view': create(),
-               'l3': stick_press('L3'), 'r3': stick_press('R3')}
+               'l3': stick_press('L3'), 'r3': stick_press('R3'),
+               # the font's letters A B X Y, for a UI mod that draws them (letter): keyed 'letter:' + the controller button
+               'letter:a': letter('cross'), 'letter:b': letter('circle'), 'letter:x': letter('square'), 'letter:y': letter('triangle')}
     return drawers, fixed
 
 
@@ -425,6 +460,9 @@ def slot_glyphs(drawers, controls):
 def icons_for(make, g, controls):
     drawers, fixed = make(g)
     icons = {SLOT_CODEPOINTS[slot]: glyph for slot, glyph in slot_glyphs(drawers, controls).items() if slot in SLOT_CODEPOINTS}
+    for slot in ('a', 'b', 'x', 'y'):   # the letter of a Switch face button shows the button the player presses for it
+        if 'letter:' + str(controls.get(slot)) in drawers:
+            icons[ord(slot.upper())] = drawers['letter:' + controls[slot]]
     return {**fixed, **icons}
 
 
@@ -432,6 +470,7 @@ def default_controls(face_buttons='position'):
     return prompt_controls('', face_buttons)
 
 
+LETTER_SHIFT = {'circle': (-25, 95), 'square': (-25, 95), 'cross': (-40, 125), 'triangle': (0, 35)}
 AZERTY = str.maketrans('QWAZ', 'AZQW')   # US key position -> the letter an AZERTY keyboard prints there
 
 STYLES = {'keyboard': lambda g, controls=None: keyboard_style(g), 'azerty': lambda g, controls=None: keyboard_style(g, AZERTY),
@@ -534,6 +573,15 @@ def redraw(otf, text_fonts, style, controls=None, art=None):
             print(f'note: {note}')
     else:
         icons = STYLES[style](Glyphs(text_fonts), controls)
+    for cp in icons:
+        if cp not in cmap:   # a letter the font has no glyph for (B X Y): a new glyph, mapped in every Unicode cmap
+            name = f'uni{cp:04X}'; order = list(font.getGlyphOrder()) + [name]
+            charstrings.charStringsIndex.append(charstrings.charStringsIndex[0]); charstrings.charStrings[name] = len(charstrings.charStringsIndex) - 1
+            top.charset = order; font.setGlyphOrder(order); font['hmtx'][name] = (0, 0)
+            for table in font['cmap'].tables:
+                if table.isUnicode():
+                    table.cmap[cp] = name
+            cmap[cp] = name
     for cp, (advance, draw) in icons.items():
         pen = T2CharStringPen(advance - nominal, None); draw(pen)
         charstrings[cmap[cp]] = pen.getCharString(private=private, globalSubrs=cff.GlobalSubrs)

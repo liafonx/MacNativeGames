@@ -250,7 +250,7 @@ static uint8_t *fm_find_table(size_t *n, char *path, size_t cap) {
 /* 0 installed; else why not (nothing patched) */
 static const char *fm_install_at(Module *m, size_t stub) {
     uint8_t *b = m->base;
-    if (stub + PAD_V143_FOG_LEN > m->ro_off) return "no veneer space";
+    if (!PAD_V143_TAIL_FITS(m) || stub + PAD_V143_FOG_LEN > PAD_V143_BASE(m) + PAD_V143_SIZE) return "no veneer space";
     for (unsigned i = 0; i < PAD_V143_FOG_LEN; i++) if (b[stub + i]) return "veneer space occupied";
     uint32_t w;
     memcpy(&w, b + FM_SITE_L, 4);
@@ -286,7 +286,7 @@ static void fog_map_install(Module *m) {
     fm.pct = (int)fm_envf("TOTK_FOG_SHRINE_PCT", 65, 0, 100);
     float radius = fm_envf("TOTK_FOG_RADIUS", 60, 10, 2000), dark = fm_envf("TOTK_FOG_DARK", 0.3f, 0, 1);
     tfog_state_init(&fm.st, radius, 2 * TFOG_CELL, 400);
-    why = fm_install_at(m, ((m->text_end + 15) & ~15ULL) + PAD_V143_FOG);
+    why = fm_install_at(m, PAD_V143_BASE(m) + PAD_V143_FOG);   /* text_padding_v143.h */
     if (!why && !totk_fog_gfx_start(d, n, dark, fm.log)) why = "the map side did not start";   /* the veneer stays, the sites go back */
     if (why) {
         if (fm.base) {

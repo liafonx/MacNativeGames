@@ -82,7 +82,7 @@ typedef struct thr {
     uint64_t core_held_prev, core_wait_prev, core_nwait_prev, cpu_prev_ns;   // the same, and the host thread's CPU time, at the last table
     volatile uintptr_t *hle_slot;   // TOTK: this thread's host-stack TSD slot (0 while it runs a host function), read by core waiters (totk_kick)
     volatile uint16_t *tlr16;       // TOTK: its ThreadLocalRegion (+0x100 disable_count, +0x102 interrupt_flag)
-    uint64_t ap_sig_ns;             // TOTK: when a core waiter last signalled it
+    uint64_t ap_sig_ns;             // TOTK/OOT: when an unhandled preemption signal was sent (0 once handled)
 #ifdef GAME_BOTW
     uint64_t cwait_ns;            // when it last queued for a virtual core (starvation rule, core_beats)
     uint64_t protect_until;       // given a core by the starvation rule: no priority preemption before this
@@ -227,6 +227,11 @@ static int64_t block_inner(thr_t *t, int kind, int64_t ns);
 #define NCORE 3
 #endif
 #define ALL_CORES ((1ull << NCORE) - 1)   /* 7 on the Switch, 0x3f on the Switch 2 */
+/* CreateThread's core (w5): -3 to -1, or an application core, 0 to NCORE - 1. The games' own main.npdm allow cores 0-2
+   on the Switch and 0-5 on the Switch 2 (kernel capability ThreadInfo: Tears of the Kingdom 1.4.3 0-2; its NS2 Edition,
+   Donkey Kong Bananza, Pokopia and Ocarina of Time 0-5; read 2026-12-11). Until then every build refused cores 3-5,
+   the Switch 2's too (the check came from the Switch 1 port); Fire Emblem's copy had it right (1b18f424). */
+static int create_core_ok(int core) { return core >= -3 && core < NCORE; }
 static thr_t *g_core_owner[NCORE];
 static thr_t *g_core_wait;
 static uint64_t g_core_wait_all_ns, g_core_wait_all_n;   // all guest threads' waits in core_take (holding G; dm_core_wait_stats)
@@ -524,11 +529,15 @@ static int totk_should_yield(const thr_t *t) {   // holding G: does a better wai
     for (const thr_t *w = g_core_wait; w; w = w->cnext) if (core_allowed(w, t->cur_core) && eff_prio(w) < op) return 1;
     return 0;
 }
-/* The owner's state is read before it is signalled (: 35% of 2 million signals reached an owner in a host
-   function and changed nothing): in a host function (its host-stack slot is 0) it gives the core up at its next SVC
-   anyway, so it is only marked; with preemption disabled (disable_count) the interrupt flag is set for it, as the
-   kernel does, and the switch comes at its SVC 0x36. Only an owner in game code is signalled, and the same owner again
-   at most every AP_RESIGNAL_NS. The handler still checks both itself (the owner may have moved meanwhile). */
+/* The owner's state is read before it is signalled (35% of 2 million signals reached an owner in a host
+   function and changed nothing): in a host function (its host-stack slot is 0) it gives the core up on SVC
+   exit / at its next SVC anyway, so it is only marked; with preemption disabled (disable_count) the interrupt
+   flag is set for it, as the kernel does, and the switch comes at its SVC 0x36. Only an owner in game code
+   without an unhandled signal already in flight is signalled: ap_sig_ns is set before pthread_kill and cleared
+   on entry to totk_preempt_signal (matching BotW's core_kick / preempt_signal, so rapid bursts on the same
+   core are not locked out for AP_RESIGNAL_NS after a handled preemption); AP_RESIGNAL_NS is only a safety-net
+   re-signal timeout if a signal stays unhandled. The handler still checks both itself (the owner may have moved
+   meanwhile). */
 #define AP_RESIGNAL_NS 2000000ull
 static uint64_t g_ap_skip_host, g_ap_skip_disabled, g_ap_skip_recent;
 static void totk_note_self(thr_t *t) {   // the calling thread, once its slots are set (guest_thread_init): for totk_kick
@@ -546,17 +555,21 @@ static int totk_kick(thr_t *t) {   // holding G, t waiting: mark (and signal) th
         __atomic_store_n(&o->preempt, 1, __ATOMIC_RELEASE); n++;
         if (!totk_ap_on()) continue;
         volatile uintptr_t *slot = __atomic_load_n(&o->hle_slot, __ATOMIC_ACQUIRE);
-        if (slot && !*slot) { g_ap_skip_host++; continue; }   // in a host function: marked, it yields at its next SVC
+        if (slot && !*slot) { g_ap_skip_host++; continue; }   // in a host function: marked, it yields on SVC exit / next SVC
         if (slot && o->tlr16 && o->tlr16[0x100 / 2]) { o->tlr16[0x102 / 2] = 1; g_ap_skip_disabled++; continue; }   // preemption disabled: SVC 0x36 switches
         if (!now) now = now_ns();
-        if (o->ap_sig_ns && now - o->ap_sig_ns < AP_RESIGNAL_NS) { g_ap_skip_recent++; continue; }
-        if (!pthread_kill(o->pt, SIGUSR2)) { g_ap_kicks++; o->ap_sig_ns = now; }
+        uint64_t sent = __atomic_load_n(&o->ap_sig_ns, __ATOMIC_ACQUIRE);
+        if (sent && now - sent < AP_RESIGNAL_NS) { g_ap_skip_recent++; continue; }
+        __atomic_store_n(&o->ap_sig_ns, now, __ATOMIC_RELEASE);
+        if (!pthread_kill(o->pt, SIGUSR2)) g_ap_kicks++;
+        else __atomic_store_n(&o->ap_sig_ns, 0, __ATOMIC_RELEASE);
     }
     return n;
 }
 static void totk_preempt_signal(int sig, siginfo_t *si, void *context) {
     (void)sig; (void)si;
     thr_t *t = me_or_null();
+    if (t) __atomic_store_n(&t->ap_sig_ns, 0, __ATOMIC_RELEASE);   // handled: totk_kick may signal it again
     if (!t || !__atomic_load_n(&t->preempt, __ATOMIC_ACQUIRE) || t->cur_core < 0) return;
     uint64_t pc = (uint64_t)((ucontext_t *)context)->uc_mcontext->__ss.__pc;
     uintptr_t tp; __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(tp));
@@ -673,7 +686,7 @@ void runtime_spin_wait(unsigned module, uint64_t head) {
     sw_last = now_ns();
 }
 uint64_t runtime_spin_passes(void) { return atomic_load_explicit(&g_spin_passes, memory_order_relaxed); }
-// Preemption point at SVC entry: a higher-priority thread waits for this core.
+// Preemption point at SVC entry and exit: a higher-priority thread waits for this core.
 void runtime_core_checkpoint(void) {
     thr_t *t = me_or_null();
 #ifdef GAME_BOTW
@@ -688,9 +701,13 @@ void runtime_core_checkpoint(void) {
     return;
 #else
     if (t && !t->hle_slot) totk_note_self(t);   // once, at its first SVC (its slots are set by then)
+    if (!t || !__atomic_load_n(&t->preempt, __ATOMIC_ACQUIRE)) return;
+    if (t->tlr16 && t->tlr16[0x100 / 2]) { t->tlr16[0x102 / 2] = 1; return; }   // preemption disabled: SVC 0x36 switches
+    pthread_mutex_lock(&G);
+    if (t->cur_core >= 0 && (!totk_ap_on() || totk_should_yield(t))) { core_put(t); core_take(t); }
+    else t->preempt = 0;
+    pthread_mutex_unlock(&G);
 #endif
-    if (!t || !t->preempt) return;
-    pthread_mutex_lock(&G); t->preempt = 0; core_put(t); core_take(t); pthread_mutex_unlock(&G);
 }
 int runtime_current_core(void) { thr_t *t = me_or_null(); return t ? (t->cur_core >= 0 ? t->cur_core : t->core) : -1; }
 
@@ -936,11 +953,11 @@ static void core_table(void) {
     int ap_on=g_totk_ap==1;
 #endif
     pthread_mutex_unlock(&G);
-    fprintf(stderr,"[core-table] last %.0f ms; mask: bit 0-2 = virtual cores 0-2\n",span);
+    fprintf(stderr,"[core-table] last %.0f ms; mask: bit 0-%d = virtual cores 0-%d\n",span,NCORE-1,NCORE-1);
     { uint64_t sp = atomic_load_explicit(&g_spin_passes, memory_order_relaxed); if (sp) fprintf(stderr, "[core-table] spin-wait gate passes so far: %llu, core hand-offs %llu%s\n", (unsigned long long)sp, (unsigned long long)atomic_load_explicit(&g_spin_handoffs, memory_order_relaxed), spin_on() ? "" : " (TOTK_SPIN=0: the core is kept)"); }
 #ifndef GAME_BOTW
     if (ap_on) fprintf(stderr,"[core-table] asynchronous preemption so far: %llu signals, %llu cores given up in the handler, %llu refused (host code), "
-                       "%llu deferred to SVC 0x36; not signalled: %llu in a host function, %llu with preemption disabled, %llu signalled < 2 ms ago\n",
+                       "%llu deferred to SVC 0x36; not signalled: %llu in a host function, %llu with preemption disabled, %llu signal pending\n",
                        (unsigned long long)ap[0],(unsigned long long)ap[1],(unsigned long long)ap[2],(unsigned long long)ap[3],
                        (unsigned long long)ap[4],(unsigned long long)ap[5],(unsigned long long)ap[6]);
 #endif
@@ -1067,7 +1084,7 @@ void runtime_yield_backoff_set(int cap_us, int start_us) {
 /* "flag yield_fast <bits>" (test, 2026-11-24): 1 = a yield takes the scheduler lock only when a thread waits for a core
    (a racy look, as runtime_spin_wait's: a waiter missed now is seen at the next yield); 2 = no host sched_yield when the
    core is not handed over (the Mac has cores to spare; the game's workers poll in short runs of yields between waits). */
-static _Atomic int g_yield_fast;
+static _Atomic int g_yield_fast = 1;   /* bit 1 on by default since 2026-12-11, as every other game (yield_takes_lock) */
 void runtime_yield_fast_set(int bits) { atomic_store(&g_yield_fast, bits); LOG("[flag] yield_fast = %d (1 no lock without a core waiter, 2 no host yield)", bits); }
 static uint64_t yield_backoff_ns(uint64_t run_ns) {
     int64_t cap = atomic_load_explicit(&g_yield_cap, memory_order_relaxed), start = atomic_load_explicit(&g_yield_start, memory_order_relaxed);
@@ -1106,7 +1123,7 @@ static int svc_thread_(int num, uint64_t *regs) {
 
     switch (num) {
     case 0x08: {  // CreateThread(→w1 句柄; x1 入口, x2 参数, x3 栈顶, w4 优先级, w5 核) | CreateThread(→w1 handle; x1 entry, x2 argument, x3 stack top, w4 priority, w5 core)
-        if(!regs[1]||!regs[3]||(regs[3]&15)||(int)regs[4]<28||(int)regs[4]>59||(int)regs[5]<-3||(int)regs[5]>2){regs[0]=R_BAD_STATE;return 1;}
+        if(!regs[1]||!regs[3]||(regs[3]&15)||(int)regs[4]<28||(int)regs[4]>59||!create_core_ok((int)regs[5])){LOG("CreateThread rejected: entry=%#llx arg=%#llx sp=%#llx prio=%d core=%d (allowed prio 28..59, core -3..%d)",(unsigned long long)regs[1],(unsigned long long)regs[2],(unsigned long long)regs[3],(int)regs[4],(int)regs[5],NCORE-1);regs[0]=R_BAD_STATE;return 1;}
         thr_t *t = calloc(1, sizeof *t);
         if(!t)die("thread allocation");
         t->cur_core = -1;
@@ -1125,7 +1142,7 @@ static int svc_thread_(int num, uint64_t *regs) {
         pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);   // 退出即回收宿主资源（客体经句柄等待，不 join） | Host resources are reclaimed on exit (the guest waits through the handle, no join)
         if (pthread_create(&t->pt, &a, thread_main, t)) die("pthread_create");
         pthread_attr_destroy(&a);
-        LOG("CreateThread h=%#x entry=%#llx sp=%#llx", t->handle,t->entry,t->stack_top);
+        LOG("CreateThread h=%#x entry=%#llx sp=%#llx prio=%d core=%d", t->handle,t->entry,t->stack_top,t->prio,t->core);
         regs[0] = 0; regs[1] = t->handle; return 1;
     }
     case 0x09: {  // StartThread(w0)

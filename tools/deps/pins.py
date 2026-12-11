@@ -36,10 +36,14 @@ SOURCES = {
                '69f64eb00dc045398755c440b152225d544301a345a146a16e86a56a0c52b7c94b2c331520e976dbb821f18d31930aafbd25bb85961e3517e0665414ce0cbcff'),
 }
 
-PACKAGES = {
-    'libhac': ('libhac.0.19.0.nupkg', 'https://api.nuget.org/v3-flatcontainer/libhac/0.19.0/libhac.0.19.0.nupkg',
-               '1431267861db5ff68216315b164f10c0edab4df162cedf5429bf8a143b76de19'),
+# Sources a development tool compiles a program from that the repository then carries prebuilt: no build fetches them, so
+# they have no recipe here and no Launcher carries them. (version, url, git commit)
+DEV_SOURCES = {
+    # TkSharp, TKMM's mod reader and merger (MIT): tools/tkmm/build.py compiles tkmm_merge from it (prebuilt, so a Launcher
+    # carries no .NET). The commit TKMM-Team/Tkmm c51e258e pins as its submodule lib/TkSharp (2026-11-30).
+    'tksharp': ('2026-11-30', 'https://github.com/TKMM-Team/TkSharp.git', '7e90148826d293cd79d92bdcc8decb7beb078cb7'),
 }
+PACKAGES = {}   # LibHac 0.19.0 was the last one, for the nxnative-runtime ports removed on 2026-12-07
 
 # meson and ninja build dav1d; cmake builds glslang and the iPhone / iPad libraries (games/*/ios/tools/build_deps.py).
 # PyPI wheels pinned by SHA-256, in a virtual environment under the cache. The folder name is a hash of exactly this
@@ -61,21 +65,6 @@ OPEN_FONTS = (
     (5, 'nintendo-extension', 'notosanssymbols2/NotoSansSymbols2-Regular.ttf', '7d5fb73b7ca67a6798101741f5d280a3d016a56a197afcd4199dbb57b4b82a21'),
 )
 OPEN_FONTS_LICENSE = ('notosanssc/OFL.txt', '1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9')
-# The Launcher's case pictures in depth (tools/deps/depth_model.py; MNG-Launcher DepthScene.swift; user 2026-11-19
-# "做一个 mac上 我看看" a phone's spatial scene, "好 做"): Depth Anything V2 Small, Apple's Core ML conversion on Hugging
-# Face at a fixed commit, the 8-bit palettized float16 package (25 MB). The small model alone is Apache-2.0 (its larger
-# ones are not); the licence text is the upstream repository's, at a fixed commit. (path, sha256)
-DEPTH_MODEL_REPO = ('apple/coreml-depth-anything-v2-small', 'cfef6f6f2a70783dedc0bfae40cecbc2052285d3')
-DEPTH_MODEL_PACKAGE = 'DepthAnythingV2SmallF16P8.mlpackage'
-DEPTH_MODEL_FILES = (
-    ('Manifest.json', '5530317f2a7c4318b34efd9855694480a78122d8be89e703278b0f7b9337dbdc'),
-    ('Data/com.apple.CoreML/model.mlmodel', 'da3f4c6a8be93a439b1bc56ba57074c09f270b3d28052d798bc106d1259e5a1d'),
-    ('Data/com.apple.CoreML/weights/weight.bin', '660a57cf7becfeac080a9bb02a263be59fd57b5c4d17ff8912833bc8b6edae04'),
-)
-DEPTH_MODEL_CARD = ('README.md', 'a3280768d250f8a0c38f1f60971284e9658bc000eeb897eab126e20bd7cdee46')
-DEPTH_MODEL_LICENSE = ('https://raw.githubusercontent.com/DepthAnything/Depth-Anything-V2/a561b849ebae10a6f5ef49e26c83cbbcd36c71bf/LICENSE',
-                       'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4')
-
 # fontTools pins the variable fonts at Regular: the pure-Python wheel (released 2025-09-29), any Python 3.9 or later.
 FONTTOOLS = ('fonttools-4.60.1-py3-none-any.whl',
              'https://files.pythonhosted.org/packages/c7/93/0dd45cd283c32dea1545151d8c3637b4b8c53cdb3a625aeb2885b184d74d/fonttools-4.60.1-py3-none-any.whl',
@@ -96,5 +85,25 @@ PYTHON_ENVIRONMENTS = {
         ('contourpy-1.4.0-cp314-cp314-macosx_11_0_arm64.whl',
          'https://files.pythonhosted.org/packages/04/5a/513484208742f65af2648c519f0b7ab034616e183c4403538024c136a1ab/contourpy-1.4.0-cp314-cp314-macosx_11_0_arm64.whl',
          '072a702e2e178f4fcf96f04775d0c059e4c917925abf0d3208ebb6865df3c23d'),
+    ),
+    # OoT Character Select's own tool (build-from-your-game/player.py) makes the mod's models from the player's game; the
+    # Launcher carries these wheels (tools/deps/offline.py CARRIED_ENVIRONMENTS; user 2026-12-07: "做 Launcher 带上那几个
+    # 包"), the tool's README names the four packages (archspec: astc_encoder's requirement). pyzstd 0.20 on 3.14 is pure Python over the standard library's zstd.
+    'oot-characters': (
+        ('numpy-2.5.4-cp314-cp314-macosx_14_0_arm64.whl',
+         'https://files.pythonhosted.org/packages/d5/b2/c6ce165acffceb15a82c07b9cc77d391f86b3f379ba62911908ae5d34b91/numpy-2.5.4-cp314-cp314-macosx_14_0_arm64.whl',
+         '956555e0603a4d38019ae6925711cb9dc43195c076a928accf7ea5d50bddfe53'),
+        ('pyzstd-0.20.0-py3-none-any.whl',
+         'https://files.pythonhosted.org/packages/b9/92/e924ae7de1d3fdbfed9022e78085e5028d8b5c7bc6c98b2fbf8b4def5f98/pyzstd-0.20.0-py3-none-any.whl',
+         '9c6aff5aa9b12bb14d51f724915f176db9b187214d66d93d990c75ff054483c6'),
+        ('astc_encoder_py-0.1.12-cp37-abi3-macosx_11_0_arm64.whl',
+         'https://files.pythonhosted.org/packages/96/6c/096111aa3b31149edf384f24272086ca91d224f0fb2dcdeb2c21cf47ffd7/astc_encoder_py-0.1.12-cp37-abi3-macosx_11_0_arm64.whl',
+         'b7fdd11d997610da9e64a91bb031a5e18f41cfd20315763019fb14227b461c85'),
+        ('archspec-0.2.7-py3-none-any.whl',   # astc_encoder's one requirement (it picks the build for this CPU)
+         'https://files.pythonhosted.org/packages/8a/51/ef383bb83ed9018413d3a9259c3d0535c9fb2c05ebce13a7ada259b20a0b/archspec-0.2.7-py3-none-any.whl',
+         'b6d97c2d840d8538d3f63b70c7c45ace2d26b3d9591d7c93d5fb33e50b1bc592'),
+        ('texture2ddecoder-1.0.6-cp311-abi3-macosx_11_0_arm64.whl',
+         'https://files.pythonhosted.org/packages/af/39/e95286fdff39227eef8741c3138dfec22bbbaf4bea966ae081df1e664ba5/texture2ddecoder-1.0.6-cp311-abi3-macosx_11_0_arm64.whl',
+         'ebb12555f8774a2e497c92803102224546abe4d9bb8d10c77c2f300f07ce6ed9'),
     ),
 }

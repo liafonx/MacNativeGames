@@ -23,6 +23,8 @@ static NSWindow *window;
 uint64_t dm_nvn_frame_count(void);   /* gfx/nvn/hle_nvn.c: game frames presented so far */
 static CAMetalLayer *metalLayer;
 static _Atomic float hdrHeadroom=1;
+static _Atomic float hdrPotential=1;   /* what the tag asks macOS for (front_hdr_tag_for) */
+static _Atomic int hdrMapped;   /* drawn for the potential: macOS maps the canvas down (front_hdr_tag) */
 static _Atomic int hdrEnabled;
 static _Atomic int hdrChoice;   /* HDR_CHOICE_OFF / ON / AUTO (hdr_auto.h); hdrEnabled is what it means on the window's screen */
 static CGColorSpaceRef hdrSDRColorSpace;
@@ -76,8 +78,8 @@ static void front_hdr_parameters_load(void){
 }
 
 float front_hdr_headroom(void){return atomic_load_explicit(&hdrHeadroom,memory_order_relaxed);}
-/* hdrEnabled, the switch every reader takes (totk_hdr_active: the renderer latches it once a frame, frame interpolation
-   stays off while it is on), follows the choice on the window's screen. Main thread, from front_hdr_update: the start,
+/* hdrEnabled, the switch every reader takes (totk_hdr_active: the renderer latches it once a frame; frame interpolation
+   then makes HDR frames), follows the choice on the window's screen. Main thread, from front_hdr_update: the start,
    the window changing screen or backing, the 0.5 s timer (a screen's HDR turned on or off in System Settings) and the
    settings row. Tests pass a potential. */
 static void front_hdr_auto(double potential,const char *screen){
@@ -86,13 +88,19 @@ static void front_hdr_auto(double potential,const char *screen){
  if(choice!=HDR_CHOICE_AUTO){shown=-1;return;}
  if(on!=shown){shown=on;fprintf(stderr,"[hdr] auto: %s, potential EDR %.2f: HDR %s\n",screen?:"no screen",potential,on?"on":"off");}
 }
-/* The canvas is drawn for the display's potential headroom and tagged with it (front_hdr_tag): macOS grants a tagged
-   layer only the headroom of its tag (tagged with the current 1.2, the built-in XDR screen stayed at 1.2 for a whole
-   run), and maps the canvas down to what the display has now. The current headroom only goes to the log: an external
-   HDR display can report 1.0 while it shows HDR (potential above 1, an HDR video on it; Apple developer forum thread
-   810008), and the canvas drawn for it had no HDR there. Main thread, from front_hdr_update; tests pass the values. */
+/* The canvas is drawn for the headroom the display has now, and macOS shows it untouched (toneMapMode never): drawn
+   for the potential and mapped down by macOS to what the built-in XDR screen had, the highlights were dimmer than the
+   game's own map to it. The tag still asks for the potential (front_hdr_tag_for): macOS grants a tagged layer only the
+   headroom of its tag (tagged with the current 1.2, the built-in XDR screen stayed at 1.2 for a whole run). An external
+   HDR display can report current 1.0 while it shows HDR (potential above 1, an HDR video on it; Apple developer forum
+   thread 810008), and the canvas drawn for that had no HDR there: at current 1 the canvas is drawn for the potential,
+   and macOS maps it down to what the display has (toneMapMode ifSupported), as before. Main thread, from
+   front_hdr_update; tests pass the values. */
 static void front_hdr_draw_for(double potential,double current,const char *screen){
- float h=front_hdr_enabled()&&isfinite(potential)&&potential>1?(float)potential:1;
+ int on=front_hdr_enabled()&&isfinite(potential)&&potential>1;
+ int now=on&&isfinite(current)&&current>1;
+ float h=!on?1:now?(float)current:(float)potential;
+ atomic_store(&hdrPotential,on?(float)potential:1);atomic_store(&hdrMapped,on&&!now);
  float old=atomic_exchange(&hdrHeadroom,h);
  if(fabsf(old-h)>0.05f)fprintf(stderr,"[hdr] display %s: drawn for headroom %.3f (current %.3f, potential %.3f; SDR white = 1)\n",screen?:"no screen",h,current,potential);
 }
@@ -117,18 +125,27 @@ static void front_hdr_init(void){
  atomic_store(&hdrChoice,hdr_choice_parse(e,!(e && *e) && runtime_setting_word("hdr.txt",word,sizeof word)?strtok(word," \t\r\n"):NULL));
  front_hdr_update();   /* hdrEnabled from the choice on the window's screen, before the layer takes its format */
 }
-/* The HDR canvas's tag (CALayer contentsHeadroom, macOS 26): the peak it was drawn for. Main thread or the presenter;
-   the explicit transaction commits the change at once on the presenter thread too, which has no run loop to commit an
-   implicit one. */
+/* The HDR canvas's tag (CALayer contentsHeadroom, macOS 26), what it asks macOS for (front_hdr_tag_for), and whether
+   macOS maps it (front_hdr_draw_for). Main thread or the presenter; the explicit transaction commits the change at once
+   on the presenter thread too, which has no run loop to commit an implicit one. */
 static void front_hdr_tag(float peak){
  if(@available(macOS 26.0,*)){
   CGFloat h=fmaxf(peak,1);
-  if(fabs(metalLayer.contentsHeadroom-h)<=0.01)return;
+  int mapped=atomic_load(&hdrMapped);CAToneMapMode mode=mapped?CAToneMapModeIfSupported:CAToneMapModeNever;
+  BOOL sameMode=[metalLayer.toneMapMode isEqualToString:mode];
+  if(fabs(metalLayer.contentsHeadroom-h)<=0.01&&sameMode)return;
   [CATransaction begin];[CATransaction setDisableActions:YES];
-  metalLayer.contentsHeadroom=h;
+  metalLayer.contentsHeadroom=h;if(!sameMode)metalLayer.toneMapMode=mode;
   [CATransaction commit];
-  static float logged;if(fabsf(logged-(float)h)>0.25f){logged=(float)h;fprintf(stderr,"[hdr] canvas tagged with headroom %.3f\n",(double)h);}
+  static float logged;static int loggedMapped=-1;
+  if(fabsf(logged-(float)h)>0.25f||loggedMapped!=mapped){logged=(float)h;loggedMapped=mapped;fprintf(stderr,"[hdr] canvas tagged with headroom %.3f (%s)\n",(double)h,mapped?"drawn for it, macOS maps it to the display":"drawn for the current headroom, shown as it is");}
  }
+}
+/* The tag: the display's potential, capped by the HDR peak row, and never below the peak a frame was drawn for. */
+static float front_hdr_tag_for(float drawn){
+ float tag=atomic_load(&hdrPotential),row=front_hdr_parameter(TOTK_HDR_PEAK);
+ if(row>0)tag=fminf(tag,fmaxf(row,1));
+ return fmaxf(tag,drawn);
 }
 void front_hdr_present_mode(int enabled){
  if(!metalLayer || !totk_hdr_available())return;
@@ -138,21 +155,19 @@ void front_hdr_present_mode(int enabled){
  CGColorSpaceRef cs=on?CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearSRGB):NULL;
  [CATransaction begin];[CATransaction setDisableActions:YES];   /* the presenter calls this too: committed at once, as front_hdr_tag */
  metalLayer.pixelFormat=format;metalLayer.colorspace=on?cs:hdrSDRColorSpace;
- /* macOS 26's layer HDR (the Mac builds need macOS 26): a tagged canvas that macOS maps to the display, in place of
-    wantsExtendedDynamicRangeContent, which showed the values as they are. */
+ /* macOS 26's layer HDR (the Mac builds need macOS 26): a tagged canvas, in place of wantsExtendedDynamicRangeContent;
+    front_hdr_tag sets its tone map mode. */
  if(@available(macOS 26.0,*)){
   metalLayer.preferredDynamicRange=on?CADynamicRangeHigh:CADynamicRangeStandard;
-  metalLayer.toneMapMode=on?CAToneMapModeIfSupported:CAToneMapModeAutomatic;
-  if(on)front_hdr_tag(front_hdr_headroom());else metalLayer.contentsHeadroom=0;   /* front_hdr_present_headroom follows each frame's peak */
+  if(on)front_hdr_tag(front_hdr_tag_for(1));else{metalLayer.toneMapMode=CAToneMapModeAutomatic;metalLayer.contentsHeadroom=0;}   /* front_hdr_present_headroom keeps the tag each frame */
  }
  [CATransaction commit];
  if(cs)CGColorSpaceRelease(cs);
  fprintf(stderr,"[hdr] surface %s: format %lu, color space %s\n",on?"on":"off",(unsigned long)format,metalLayer.colorspace?[(NSString *)CFBridgingRelease(CGColorSpaceCopyName(metalLayer.colorspace)) UTF8String]:"default");
 }
-/* The presenter, for each HDR frame: the peak the canvas was drawn for (the headroom, capped by the HDR peak row) is the
-   layer's tag, so macOS maps exactly that range to the display. */
+/* The presenter, for each HDR frame: the peak the canvas was drawn for (the headroom, capped by the HDR peak row). */
 void front_hdr_present_headroom(float peak){
- if(metalLayer && isfinite(peak))front_hdr_tag(peak);
+ if(metalLayer && isfinite(peak))front_hdr_tag(front_hdr_tag_for(peak));
 }
 static void front_hdr_apply(int enabled){
  if(!totk_hdr_available())return;
@@ -236,6 +251,7 @@ extern void totk_sr_picture(int key,int visible) __attribute__((weak_import));
 extern void totk_sr_window(int key,int visible) __attribute__((weak_import));
 extern void totk_sr_view(int w,int h,int display_hz,int fullscreen) __attribute__((weak_import));
 extern void totk_sr_closing(void) __attribute__((weak_import));
+extern void mtl_pipeline_archive_quit(void) __attribute__((weak_import));   /* nvn_mtl.m (absent in builds without the graphics layer) */
 extern void totk_sr_settings(int open) __attribute__((weak_import));
 int runtime_front_window_visible(void);   /* below: 1 seen, 0 covered, -1 not known yet */
 void *front_metal_layer(void){return (__bridge void *)metalLayer;}
@@ -426,6 +442,20 @@ static void front_mouse_update(void){   /* main thread; also runtime/gamepad.m's
 }
 #define HUD_HINT_KEY_ONLY 1   /* local (owner 2026-11-14): no controller button opens the settings panel (gamepad_game.h GAMEPAD_GAME_TILT) */
 #include "hud_box.h"   /* shared/runtime/hud_box.h: the corner box and the FPS graph */
+#include "fullscreen_start.h"   /* shared/runtime/fullscreen_start.h: --fullscreen, MNG_FULLSCREEN, fullscreen.txt (#2357) */
+/* Once the window is on screen: full screen when the launch argument, MNG_FULLSCREEN or fullscreen.txt asks for it, as
+   the menu's Ctrl-Cmd-F (a Steam shortcut can pass --fullscreen but no environment, #2357). */
+static int front_start_fullscreen(void){   /* 1 when one of them chose (full screen or a window), 0 when none did */
+ NSArray<NSString *> *args=NSProcessInfo.processInfo.arguments;
+ const char *argv[64];int argc=0;for(NSString *a in args){if(argc==64)break;argv[argc++]=a.UTF8String;}
+ char word[16];const char *file=runtime_setting_word("fullscreen.txt",word,sizeof word)?word:NULL;
+ const char *from="";int want=mng_fullscreen_requested(argc,argv,getenv("MNG_FULLSCREEN"),file,&from);
+ if(want<0)return 0;
+ fprintf(stderr,"[totk] start: %s (%s)\n",want?"full screen":"window",from);
+ if(want&&!(window.styleMask&NSWindowStyleMaskFullScreen))
+  dispatch_async(dispatch_get_main_queue(),^{if(!(window.styleMask&NSWindowStyleMaskFullScreen))[window toggleFullScreen:nil];});
+ return 1;
+}
 /* zeldaVR: the headset's picture on the Mac window (user 2026-10-29: "屏幕 显示 类似vr 那种 两个屏幕"): both eyes side by side,
    the newest image the VR thread handed to the streamer (gfx/nvn/totk_vr.m vr_mirror_copy, an IOSurface, +1), as this
    view's layer contents over the game's picture, 60 times a second; hidden while there is none (VR off, not connected,
@@ -600,6 +630,7 @@ static void front_sync_drawable(void){
  if(px.width<1||px.height<1||CGSizeEqualToSize(metalLayer.drawableSize,px))return;
  metalLayer.contentsScale=s;metalLayer.drawableSize=px;fprintf(stderr,"[totk] window drawable %.0fx%.0f (scale %.0f)\n",px.width,px.height,s);runtime_aspect_view(px.width,px.height);
  front_sr_view();
+ settings_window_res_view();   /* 自适应窗口分辨率: the canvas follows (settings_game.h) */
 }
 /* BotW, the settings panel's aspect ratio: the window takes the selected camera ratio. Keep the chosen height across toggles, even when a wide
    window has to shrink to fit the display; a manual resize establishes a new height. AppKit stays on the main queue. */
@@ -636,6 +667,7 @@ void runtime_front_resize_aspect(double ratio){
  [(TOTKInputView *)window.contentView setCursorAutoHideEnabled:NO];
  if(mouseHeld){mouseHeld=NO;CGAssociateMouseAndMouseCursorPosition(true);[NSCursor unhide];}
  runtime_triggers_release();   /* _exit skips atexit; a save can also keep the game running a while without its window */
+ if(mtl_pipeline_archive_quit)mtl_pipeline_archive_quit();   /* the device list's queued rows (nvn_mtl.m pso_user_queue): _exit skips their atexit drain */
  if(!runtime_fs_save_busy()){fprintf(stderr,"[totk] window closed; graceful guest shutdown pending\n");runtime_cloud_save_quit();_exit(0);}
  fprintf(stderr,"[totk] window closed while the game is saving: quitting when the save is done\n");
  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
@@ -860,8 +892,9 @@ void runtime_front_run(void(*callback)(void)){
   /* The player's window opens in native full screen at every start (owner 2026-11-20: "I want to open the game window in
      full screen everytime I open the game"). Control-Command-F still leaves it. A test window stays a window: an agent's
      slot owner, TOTK_ASSUME_FOCUS, TOTK_WINDOW_FLOAT or TOTK_WINDOW_SIZE. TOTK_START_FULLSCREEN=0 keeps the window too.
-     Async: the window is on screen before the full-screen animation starts. */
-  {const char *e=getenv("TOTK_START_FULLSCREEN"),*size=getenv("TOTK_WINDOW_SIZE");
+     Async: the window is on screen before the full-screen animation starts. An explicit choice (--fullscreen,
+     MNG_FULLSCREEN, fullscreen.txt; #2357) wins over this default. */
+  if(!front_start_fullscreen()){const char *e=getenv("TOTK_START_FULLSCREEN"),*size=getenv("TOTK_WINDOW_SIZE");
    int player=!owner||!*owner||!strcmp(owner,"user");
    if(player&&!assume_focus()&&window.level!=NSFloatingWindowLevel&&!(size&&*size)&&!(e&&!strcmp(e,"0"))){
     fprintf(stderr,"[totk] window: opening in full screen (TOTK_START_FULLSCREEN=0: a window)\n");

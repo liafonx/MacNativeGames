@@ -27,32 +27,6 @@
     }
    ]
   },
-  "games/aoc/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate": {
-   "code_sha256": "98a988d6ff7923e6ee2ff57b4a275d5d1c7537a3e9a7a1ced56cd377e60b7ed5",
-   "history": [
-    {
-     "code_sha256": "98a988d6ff7923e6ee2ff57b4a275d5d1c7537a3e9a7a1ced56cd377e60b7ed5",
-     "date": "2026-10-27",
-     "commit": "c2ecba19",
-     "why": "基线：2026-11-18 建账时仓库里的版本，来自提交 c2ecba19（feat(aoc): add experimental Age of Calamity 1.3.0 native target）。之前的变化没有逐条记录理由。",
-     "necessary": "基线，不是一次改动（建账前已在使用）。",
-     "evidence": "git log -- games/aoc/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate"
-    }
-   ]
-  },
-  "games/aoc/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate.dll": {
-   "code_sha256": "08d31903d666ea0cfa9faa6ed61a8a5da21ba40c36430888304d32e77bcc8fa3",
-   "history": [
-    {
-     "code_sha256": "08d31903d666ea0cfa9faa6ed61a8a5da21ba40c36430888304d32e77bcc8fa3",
-     "date": "2026-10-27",
-     "commit": "c2ecba19",
-     "why": "基线：2026-11-18 建账时仓库里的版本，来自提交 c2ecba19（feat(aoc): add experimental Age of Calamity 1.3.0 native target）。之前的变化没有逐条记录理由。",
-     "necessary": "基线，不是一次改动（建账前已在使用）。",
-     "evidence": "git log -- games/aoc/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate.dll"
-    }
-   ]
-  },
   "games/by3/prebuilt/macos-arm64/totk_xlate": {
    "code_sha256": "50d4721c5ce309bc0cf02310743dcd324eea7911321abda069f18f3a428fffc0",
    "history": [
@@ -63,6 +37,19 @@
      "why": "基线：2026-11-18 建账时仓库里的版本，来自提交 947d4c09（refactor: Bayonetta 3 carries its own rewriter, graphics layer, translator and scripts; games/totk stays as it was (after PR #62)）。之前的变化没有逐条记录理由。",
      "necessary": "基线，不是一次改动（建账前已在使用）。",
      "evidence": "git log -- games/by3/prebuilt/macos-arm64/totk_xlate"
+    }
+   ]
+  },
+  "games/dkb/prebuilt/macos-arm64/totk_xlate": {
+   "code_sha256": "678bebaabb27b24098431d77e8dbc6d5f7f9c245bdd97445ed816aaa7fd15ea1",
+   "history": [
+    {
+     "code_sha256": "678bebaabb27b24098431d77e8dbc6d5f7f9c245bdd97445ed816aaa7fd15ea1",
+     "date": "2026-12-11",
+     "commit": "(this commit)",
+     "why": "大金刚 Bananza（dkb）有了自己的翻译器（build_app.py NS2 own_translator，game_translator），用 games/totk 的源码、按本文件夹 totk_xlate.patches 的补丁编（publish_native.sh）。比 games/totk 那份多两个补丁：0017 片元着色器的深度寄存器按“有分量的颜色目标数 × 4 + 1”算（翻译器读颜色时就是每个目标 4 个寄存器，算深度时却按分量个数数，部分写的目标后面深度读错寄存器；时之笛 0033 同一个修法）；0018 Ampere 64 位浮点运算（F2F 的双精度一侧、DADD、DMUL、DFMA，Metal 没有 double，按 Ryujinx 的 DoubleToFloat 降成单精度）。数据：大金刚有 46 个片元着色器在部分写的颜色目标后输出深度，翻译器读错寄存器（深度成了别的值）；它没有 64 位浮点指令，0018 对它不改任何着色器。",
+     "necessary": "必要：不改则这个游戏的着色器画错或画不出来（见 why）。用这个游戏自己的翻译器而不是改 games/totk 那份，是为了王国之泪、旷野之息、Pokopia 和链接它的游戏一个字节都不变、玩家不用重翻（用户 2026-12-11：“翻译器 能不能 每个游戏独立，这样 ns1的游戏 不用重新更新全部着色器重翻”；这两个补丁也不改它们的任何着色器：深度寄存器读错的着色器王国之泪 1.4.3 0 个、旷野之息 1.9 0 个、Pokopia 0 个，它们也没有 64 位浮点翻译失败）。用户同日批准翻译器改动（“允许 做吧”）。",
+     "evidence": "scratch/runs/2026-12/totk2/tools/depthreg-dkb.txt：深度寄存器读错的片元着色器 46 个；games/totk/tools/totk_xlate/patches/0017、0018 的注释；tests/test_translator_recipes.py；scratch/runs/2026-12/totk2（tools/depthreg-*.txt、ff7089-regs.txt、diag/skip-altar-1、xlate-build）；issues_lessons.md 2026-12-11 王国之泪 NS2 版一节。"
     }
    ]
   },
@@ -92,29 +79,16 @@
     }
    ]
   },
-  "games/jamboree/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate": {
-   "code_sha256": "98a988d6ff7923e6ee2ff57b4a275d5d1c7537a3e9a7a1ced56cd377e60b7ed5",
+  "games/fefw/prebuilt/macos-arm64/fefw_xlate": {
+   "code_sha256": "b2992350e22a2c889bf73ccc58b425e025f2414d9194d3944d9bb3aad80c6fe6",
    "history": [
     {
-     "code_sha256": "98a988d6ff7923e6ee2ff57b4a275d5d1c7537a3e9a7a1ced56cd377e60b7ed5",
-     "date": "2026-10-25",
-     "commit": "2be215ae",
-     "why": "基线：2026-11-18 建账时仓库里的版本，来自提交 2be215ae（feat: Super Mario Party Jamboree 2.3.0 native Mac port, games/jamboree (PR #684, squashed)）。之前的变化没有逐条记录理由。",
-     "necessary": "基线，不是一次改动（建账前已在使用）。",
-     "evidence": "git log -- games/jamboree/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate"
-    }
-   ]
-  },
-  "games/jamboree/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate.dll": {
-   "code_sha256": "08d31903d666ea0cfa9faa6ed61a8a5da21ba40c36430888304d32e77bcc8fa3",
-   "history": [
-    {
-     "code_sha256": "08d31903d666ea0cfa9faa6ed61a8a5da21ba40c36430888304d32e77bcc8fa3",
-     "date": "2026-10-25",
-     "commit": "2be215ae",
-     "why": "基线：2026-11-18 建账时仓库里的版本，来自提交 2be215ae（feat: Super Mario Party Jamboree 2.3.0 native Mac port, games/jamboree (PR #684, squashed)）。之前的变化没有逐条记录理由。",
-     "necessary": "基线，不是一次改动（建账前已在使用）。",
-     "evidence": "git log -- games/jamboree/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate.dll"
+     "code_sha256": "b2992350e22a2c889bf73ccc58b425e025f2414d9194d3944d9bb3aad80c6fe6",
+     "date": "2026-12-04",
+     "commit": "",
+     "why": "新增：火焰纹章 Fortune's Weave（Switch 2，PR #2471，oneincase）自己的翻译服务。源码是 games/fefw/tools/fefw_xlate：vendor/ryujinx 加 16 个与 games/totk 逐字节相同的补丁，再加它自己的 0017（Ampere 新操作码：64 位 F2I / I2F、BREV 等，这款游戏的着色器用到）和 0018（bindless 数组与表句柄）。用户 2026-11-30：“火焰纹章 准许使用 单独的 翻译器”；2026-12-04：“做 改后合”。",
+     "necessary": "这两个补丁改翻译输出（Pokopia 183 个请求里 6 个输出文件、时之笛 1,040 个请求里 81 个不同、588 个只有它能翻），放进共享的 games/totk 翻译器会让王国之泪、旷野之息、大金刚、Pokopia 等玩家全部重翻；所以单独一份，只有这款游戏用。没有只改运行时的做法：缺的是翻译器对这些指令的解码。",
+     "evidence": "作者的二进制（文件 8840d0b5…，代码 a0cfa3d5…）换成我们用仓库源码、.NET SDK 10.0.401 重编的（文件 546f9587…）。keep/tools/xlate-rebuild/replay.py 回放三份缓存，作者的与我们的输出逐字节相同：王国之泪 4,356 个请求 17,424 个文件；Pokopia 183 个请求 732 个文件、时之笛 1,040 个请求 3,900 个文件（这两份按 Switch 2 请求带 arch sm86）。反向对照：我们的对共享 games/totk 翻译器，Pokopia 6 个不同，时之笛 81 个不同、588 个只有我们的有。数据 scratch/runs/2026-12/fefw-xlate/。没有这款游戏的文件，它自己的着色器没有回放。"
     }
    ]
   },
@@ -131,32 +105,6 @@
     }
    ]
   },
-  "games/la/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate": {
-   "code_sha256": "98a988d6ff7923e6ee2ff57b4a275d5d1c7537a3e9a7a1ced56cd377e60b7ed5",
-   "history": [
-    {
-     "code_sha256": "98a988d6ff7923e6ee2ff57b4a275d5d1c7537a3e9a7a1ced56cd377e60b7ed5",
-     "date": "2026-11-08",
-     "commit": "c7273b84",
-     "why": "基线：2026-11-18 建账时仓库里的版本，来自提交 c7273b84（feat(la): The Legend of Zelda: Link's Awakening 1.1.0 as its own Mac target）。之前的变化没有逐条记录理由。",
-     "necessary": "基线，不是一次改动（建账前已在使用）。",
-     "evidence": "git log -- games/la/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate"
-    }
-   ]
-  },
-  "games/la/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate.dll": {
-   "code_sha256": "08d31903d666ea0cfa9faa6ed61a8a5da21ba40c36430888304d32e77bcc8fa3",
-   "history": [
-    {
-     "code_sha256": "08d31903d666ea0cfa9faa6ed61a8a5da21ba40c36430888304d32e77bcc8fa3",
-     "date": "2026-11-08",
-     "commit": "c7273b84",
-     "why": "基线：2026-11-18 建账时仓库里的版本，来自提交 c7273b84（feat(la): The Legend of Zelda: Link's Awakening 1.1.0 as its own Mac target）。之前的变化没有逐条记录理由。",
-     "necessary": "基线，不是一次改动（建账前已在使用）。",
-     "evidence": "git log -- games/la/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate.dll"
-    }
-   ]
-  },
   "games/lm3/prebuilt/macos-arm64/totk_xlate": {
    "code_sha256": "e5b7ed48541087517e8f31a71e3ef64d0ee89e218074944525579fd1375889fa",
    "history": [
@@ -167,32 +115,6 @@
      "why": "基线：2026-11-18 建账时仓库里的版本，来自提交 f8570df6（fix(lm3): our rebuild of its translator, the root README rows, and no copied Tears of the Kingdom patch code (after PR #218)）。之前的变化没有逐条记录理由。",
      "necessary": "基线，不是一次改动（建账前已在使用）。",
      "evidence": "git log -- games/lm3/prebuilt/macos-arm64/totk_xlate"
-    }
-   ]
-  },
-  "games/mk8d/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate": {
-   "code_sha256": "000ac0baf0e4aa352a19365bd2196bc58e1330114278bb2badeb2de6fa2019bd",
-   "history": [
-    {
-     "code_sha256": "000ac0baf0e4aa352a19365bd2196bc58e1330114278bb2badeb2de6fa2019bd",
-     "date": "2026-10-28",
-     "commit": "721c96f2",
-     "why": "基线：2026-11-18 建账时仓库里的版本，来自提交 721c96f2（feat(mk8d): Mario Kart 8 Deluxe 4.0.1 target from nxnative 062cd06 (work in progress)）。之前的变化没有逐条记录理由。",
-     "necessary": "基线，不是一次改动（建账前已在使用）。",
-     "evidence": "git log -- games/mk8d/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate"
-    }
-   ]
-  },
-  "games/mk8d/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate.dll": {
-   "code_sha256": "dbc483247a4cb22d424603a95aa0e62ec82d11ab461bbb31d75eab05aeae91fa",
-   "history": [
-    {
-     "code_sha256": "dbc483247a4cb22d424603a95aa0e62ec82d11ab461bbb31d75eab05aeae91fa",
-     "date": "2026-10-28",
-     "commit": "721c96f2",
-     "why": "基线：2026-11-18 建账时仓库里的版本，来自提交 721c96f2（feat(mk8d): Mario Kart 8 Deluxe 4.0.1 target from nxnative 062cd06 (work in progress)）。之前的变化没有逐条记录理由。",
-     "necessary": "基线，不是一次改动（建账前已在使用）。",
-     "evidence": "git log -- games/mk8d/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate.dll"
     }
    ]
   },
@@ -397,6 +319,19 @@
     }
    ]
   },
+  "games/totk2/prebuilt/macos-arm64/totk_xlate": {
+   "code_sha256": "678bebaabb27b24098431d77e8dbc6d5f7f9c245bdd97445ed816aaa7fd15ea1",
+   "history": [
+    {
+     "code_sha256": "678bebaabb27b24098431d77e8dbc6d5f7f9c245bdd97445ed816aaa7fd15ea1",
+     "date": "2026-12-11",
+     "commit": "(this commit)",
+     "why": "NS2 版王国之泪（tk2）有了自己的翻译器（build_app.py NS2 own_translator，game_translator），用 games/totk 的源码、按本文件夹 totk_xlate.patches 的补丁编（publish_native.sh）。比 games/totk 那份多两个补丁：0017 片元着色器的深度寄存器按“有分量的颜色目标数 × 4 + 1”算（翻译器读颜色时就是每个目标 4 个寄存器，算深度时却按分量个数数，部分写的目标后面深度读错寄存器；时之笛 0033 同一个修法）；0018 Ampere 64 位浮点运算（F2F 的双精度一侧、DADD、DMUL、DFMA，Metal 没有 double，按 Ryujinx 的 DoubleToFloat 降成单精度）。数据：tk2 远处地形片元 ff7089b556abd505（OmapTargets 0x1000f0f0）把深度写进 R13，翻译器读 R10（常数 0.25），远处地形盖住一切，10 个存档里 8 个有这条带子，跳过这个着色器带子消失；深度寄存器读错的着色器 28 个；81 个着色器（火、火把、灯）停在 F2F.F64 翻译失败，它们的绘制被跳过。",
+     "necessary": "必要：不改则这个游戏的着色器画错或画不出来（见 why）。用这个游戏自己的翻译器而不是改 games/totk 那份，是为了王国之泪、旷野之息、Pokopia 和链接它的游戏一个字节都不变、玩家不用重翻（用户 2026-12-11：“翻译器 能不能 每个游戏独立，这样 ns1的游戏 不用重新更新全部着色器重翻”；这两个补丁也不改它们的任何着色器：深度寄存器读错的着色器王国之泪 1.4.3 0 个、旷野之息 1.9 0 个、Pokopia 0 个，它们也没有 64 位浮点翻译失败）。用户同日批准翻译器改动（“允许 做吧”）。",
+     "evidence": "tk2 种子日志 ns2-seed-tk2.log：82 个着色器翻译失败，81 个停在 Ampere 0x310（F2F.F64）；games/totk/tools/totk_xlate/patches/0017、0018 的注释；tests/test_translator_recipes.py；scratch/runs/2026-12/totk2（tools/depthreg-*.txt、ff7089-regs.txt、diag/skip-altar-1、xlate-build）；issues_lessons.md 2026-12-11 王国之泪 NS2 版一节。"
+    }
+   ]
+  },
   "games/unicorn/prebuilt/macos-arm64/totk_xlate": {
    "code_sha256": "50d4721c5ce309bc0cf02310743dcd324eea7911321abda069f18f3a428fffc0",
    "history": [
@@ -420,32 +355,6 @@
      "why": "基线：2026-11-18 建账时仓库里的版本，来自提交 9e4c7b7b（feat: Super Mario Bros. Wonder 1.0.0 and 1.2.1 (early port, games/wonder, self-contained)）。之前的变化没有逐条记录理由。",
      "necessary": "基线，不是一次改动（建账前已在使用）。",
      "evidence": "git log -- games/wonder/prebuilt/macos-arm64/totk_xlate"
-    }
-   ]
-  },
-  "games/worldend/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate": {
-   "code_sha256": "98a988d6ff7923e6ee2ff57b4a275d5d1c7537a3e9a7a1ced56cd377e60b7ed5",
-   "history": [
-    {
-     "code_sha256": "98a988d6ff7923e6ee2ff57b4a275d5d1c7537a3e9a7a1ced56cd377e60b7ed5",
-     "date": "2026-11-14",
-     "commit": "d7301fb9",
-     "why": "基线：2026-11-18 建账时仓库里的版本，来自提交 d7301fb9（feat: WORLDEND SYNDROME 1.0.0 native Mac port (games/worldend)）。之前的变化没有逐条记录理由。",
-     "necessary": "基线，不是一次改动（建账前已在使用）。",
-     "evidence": "git log -- games/worldend/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate"
-    }
-   ]
-  },
-  "games/worldend/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate.dll": {
-   "code_sha256": "08d31903d666ea0cfa9faa6ed61a8a5da21ba40c36430888304d32e77bcc8fa3",
-   "history": [
-    {
-     "code_sha256": "08d31903d666ea0cfa9faa6ed61a8a5da21ba40c36430888304d32e77bcc8fa3",
-     "date": "2026-11-14",
-     "commit": "d7301fb9",
-     "why": "基线：2026-11-18 建账时仓库里的版本，来自提交 d7301fb9（feat: WORLDEND SYNDROME 1.0.0 native Mac port (games/worldend)）。之前的变化没有逐条记录理由。",
-     "necessary": "基线，不是一次改动（建账前已在使用）。",
-     "evidence": "git log -- games/worldend/prebuilt/macos-arm64/dmsh_xlate/dmsh_xlate.dll"
     }
    ]
   },

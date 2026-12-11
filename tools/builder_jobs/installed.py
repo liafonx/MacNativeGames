@@ -3,9 +3,10 @@
 there, plus those in the Launcher's apps folder, each with the update it needs (update_runtime.py --plan): an installed
 game is updated in place, with the work folder it records, by the fastest update that fits.
 
-Contract: apps(apps_dir) returns a list of dicts {app, name, game, version, kind, reason, work, commit, shaders}; it never
-raises. shaders is the App's MNGShaders: 'title' for a quick App (only the title's shaders), else 'full'.
-kind is express, fast, full or error (update_runtime.plan)."""
+Contract: apps(apps_dir) returns a list of dicts {app, name, game, version, kind, reason, work, commit, current, shaders};
+it never raises. shaders is the App's MNGShaders: 'title' for a quick App (only the title's shaders), else 'full'.
+kind is express, fast, full or error (update_runtime.plan). current: the App was built from the source this Launcher
+carries (its MNGSourceCommit is source_commit()), so an express or fast update would bring nothing new."""
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -19,14 +20,25 @@ from tools.builder_jobs import repo
 
 LSREGISTER = ('/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister')
 OOT_BUNDLE = 'org.macnativegames.oot'   # games/oot/build.py
+FEFW_BUNDLE = 'org.macnativegames.fortunesweave'   # games/fefw/build.py
 ACNH_BUNDLE = 'org.macnativegames.acnh'   # games/acnh/build.py
 EOW_BUNDLE = 'org.macnativegames.eow'     # games/eow/build.py
 ODYSSEY_BUNDLE = 'org.macnativegames.odyssey'   # games/odyssey/build.py
+MK8DX_BUNDLE = 'org.macnativegames.mk8dx'       # games/mk8dx/build.py (scripts/package_app.py BUNDLE_ID), 2026-12-09
+# The ports added 2026-12-01: games/xc3/game.json, games/kirby/scripts/package_native_app.py,
+# games/mvdk/scripts/build_mvdk.py, games/wonder/scripts/build_wonder.py
+PORT_BUNDLES = ('org.macnativegames.xc3', 'org.macnativegames.kirby', 'org.macnativegames.mvdk', 'org.macnativegames.wonder',
+                # the second batch: games/ssbu/scripts/build_ssbu.py, games/ot0/Makefile app, games/ori/scripts/build_ori.py
+                'org.macnativegames.ssbu', 'org.macnativegames.ot0', 'org.macnativegames.ori',
+                # the third batch: games/pokesv/Makefile app, games/pla/Makefile app, games/unicorn/app/Info.plist,
+                # games/by3/Makefile app, games/alc/Makefile app, games/lm3/Makefile app, games/p5r/scripts/package_app.py
+                'org.macnativegames.pokesv', 'org.macnativegames.pla', 'org.macnativegames.unicorn', 'org.macnativegames.by3',
+                'org.macnativegames.alc', 'org.macnativegames.lm3', 'org.macnativegames.p5r')
 
 
 def bundle_ids():
-    """The Mac bundle IDs of the games the Launcher builds (build_app.APPS, and Ocarina of Time's; not repo.NOT_IN_LAUNCHER's)."""
-    return {bundle for _, bundle, _ in repo.build_app().APPS.values()} | {OOT_BUNDLE, 'org.macnativegames.dread', 'org.macnativegames.tmnt.private', ACNH_BUNDLE, EOW_BUNDLE, ODYSSEY_BUNDLE}
+    """The Mac bundle IDs of the games the Launcher builds (build_app.APPS, and standalone ports)."""
+    return {bundle for _, bundle, _ in repo.build_app().APPS.values()} | {OOT_BUNDLE, FEFW_BUNDLE, 'org.macnativegames.dread', 'org.macnativegames.tmnt.private', ACNH_BUNDLE, EOW_BUNDLE, ODYSSEY_BUNDLE, MK8DX_BUNDLE, *PORT_BUNDLES}
 
 
 # LaunchServices asked by bundle ID (NSWorkspace URLsForApplicationsWithBundleIdentifier, macOS 12+) through osascript's
@@ -75,6 +87,22 @@ def usable(path):
     p = Path(path)
     return (p.suffix == '.app' and '.partial' not in p.name and '.replaced-' not in p.name and '/.Trash' not in str(p)
             and (p / 'Contents/Info.plist').is_file())
+
+
+def source_commit():
+    """The commit of the source this Launcher's jobs run from (build_app.source_commit: the release's .mng-source-commit,
+    else the checkout's HEAD), '' when it cannot be told."""
+    try:
+        return repo.build_app().source_commit()
+    except Exception:   # a source without git or marker: nothing is called current
+        return ''
+
+
+def current(commit, source):
+    """True when the App was built from this source (user 2026-12-08: "极速更新 这个按钮 总是蓝色，要求 只有需要更新的时候
+    显示蓝色 比如 laungcher 更新了"). Both are short hashes (7 hex digits, build_app.source_commit); an App without a
+    recorded commit, or a source without one, is not current."""
+    return bool(commit) and bool(source) and commit[:7] == source[:7]
 
 
 def plan(app, python=sys.executable, work=None, env=None):
@@ -166,11 +194,13 @@ def apps(apps_dir=None, python=sys.executable, known_file=KNOWN):
     # each app's plan is its own process and reads only its own app: asked at the same time
     with ThreadPoolExecutor(max_workers=max(1, min(8, len(found)))) as pool:
         plans = dict(zip(found, pool.map(lambda real: plan(real, python), found)))
+    source = source_commit()
     out = [{'app': real, 'name': info.get('CFBundleDisplayName') or info.get('CFBundleName') or Path(real).stem,
             'game': plans[real].get('game'),
             'version': plans[real].get('display_version') or info.get('CFBundleShortVersionString'),
             'kind': plans[real].get('kind', 'error'), 'reason': plans[real].get('reason', ''), 'work': plans[real].get('work'),
             'commit': info.get('MNGSourceCommit'),
+            'current': current(info.get('MNGSourceCommit'), source),
             # 'title': a quick App (games/oot/build.py shader_mode), offered 补全着色器 on its card
             'shaders': info.get('MNGShaders') or 'full'} for real, info in found.items()]
     remember(list(found), known_file)

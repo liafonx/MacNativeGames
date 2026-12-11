@@ -6,14 +6,14 @@ would download, so a player needs no network (user 2026-11-20; most players are 
     python3 -m tools.deps.offline_pack check <store>   with the network off (denied by check itself, NO_NETWORK): from an
                                                        empty deps cache, takes every item from the store and makes it;
                                                        records the manifest it passed for in <store>/.checked.json
-A release (MNG-Launcher make_app.py) carries a store only when `check` passed for its very manifest (checked()), so
+A release (launcher/make_app.py) carries a store only when `check` passed for its very manifest (checked()), so
 the steps are: build (online), check (offline), then the release, which builds again (nothing changes) and checks the
 record.
 
 What goes in is read from the code that downloads it, not listed twice: tools/deps/pins.py (sources, packages, fonts,
-build tools), the games' requirements.txt, the git commits the build scripts pin (git_pins reads them) and the app icons
-the games pin (games/*/assets/app-icon.json); not what no game the Launcher builds uses (offline.NOT_CARRIED: the .NET
-SDK, LibHac). tests/test_offline_store.py checks that every download in a build script is one of them.
+build tools), the games' requirements.txt and the git commits the build scripts pin (git_pins reads them); never a game's
+picture (user 2026-12-01: "开源部分 不要有侵权资源"); not what no game the Launcher builds uses (offline.NOT_CARRIED: the .NET
+SDK). tests/test_offline_store.py checks that every download in a build script is one of them.
 The manifest has no date, so building again with nothing new leaves it (and the check record) valid.
 Python 3.10 or later (run it with the build's Python 3.14)."""
 import argparse
@@ -39,7 +39,12 @@ from tools.deps.pins import FONTTOOLS, OPEN_FONTS, OPEN_FONTS_LICENSE, PACKAGES 
 
 # Every game the Launcher builds (tools/builder_jobs/repo.py GAMES) installs one of these with pip; Super Mario Odyssey
 # names its packages in games/odyssey/build.py PACKAGES.
-REQUIREMENTS = ('games/totk', 'games/oot', 'games/acnh', 'games/dread', 'games/eow', 'games/tmnt')
+REQUIREMENTS = ('games/totk', 'games/oot', 'games/fefw', 'games/acnh', 'games/dread', 'games/eow', 'games/tmnt',
+                'games/xc3', 'games/kirby', 'games/mvdk', 'games/wonder',   # the four since 2026-12-01 (user: "加入 建议第一批")
+                'games/ssbu', 'games/ot0', 'games/ori',   # and three more the same day (user: "第一档 加入")
+                'games/pokesv', 'games/pla', 'games/unicorn', 'games/by3', 'games/alc', 'games/lm3',
+                'games/p5r',   # the third batch (2026-12-01)
+                'games/mk8dx')   # 2026-12-09
 ICONS_FONTTOOLS = 'tools/builder/icons_env.py'   # the controller-icons page's fontTools (VERSION)
 PYTHON = '3.14'
 PLATFORM = 'macosx_14_0_arm64'
@@ -86,10 +91,22 @@ def git_pins():
             if url.endswith('.git') and name not in offline.NOT_CARRIED and name not in built_names()]
     pins += [constant('build_app.py', 'HACTOOL'), constant('build_app.py', 'SPIRV_CROSS'),
              constant('games/acnh/tools/build_hactool.py', 'HACTOOL'),
-             constant('games/odyssey/scripts/build_odyssey.py', 'SPIRV_CROSS')]
-    make = (REPO / 'games/eow/Makefile').read_text()
-    pins.append((re.search(r'git clone -q (https://\S+)', make).group(1),
-                 re.search(r'^SPIRV_CROSS_COMMIT\s*:?=\s*([0-9a-f]{40})', make, re.M).group(1)))
+             constant('games/odyssey/scripts/build_odyssey.py', 'SPIRV_CROSS'),
+             constant('games/kirby/scripts/build_kirby.py', 'SPIRV_CROSS'),
+             constant('games/mvdk/scripts/build_mvdk.py', 'SPIRV_CROSS'),
+             constant('games/wonder/scripts/build_wonder.py', 'SPIRV_CROSS'),
+             constant('games/p5r/scripts/build_p5r.py', 'SPIRV_CROSS'),
+             constant('games/mk8dx/scripts/build_mk8dx.py', 'SPIRV_CROSS')]
+    for makefile in ('games/eow/Makefile', 'games/xc3/Makefile', 'games/ssbu/Makefile', 'games/ot0/Makefile',
+                     'games/ori/Makefile', 'games/pokesv/Makefile', 'games/pla/Makefile', 'games/by3/Makefile',
+                     'games/alc/Makefile', 'games/lm3/Makefile'):   # make shader-tools / runtime: git clone, then SPIRV_CROSS_COMMIT
+        make = (REPO / makefile).read_text()
+        pins.append((re.search(r'git clone -q (https://\S+/SPIRV-Cross\.git)', make).group(1),
+                     re.search(r'^SPIRV_CROSS_COMMIT\s*:?=\s*([0-9a-f]{40})', make, re.M).group(1)))
+    for makefile in ('games/ori/Makefile', 'games/lm3/Makefile'):   # make hactool: git clone, then HACTOOL_COMMIT (build_app.py's)
+        make = (REPO / makefile).read_text()
+        pins.append((re.search(r'git clone -q (https://\S+/hactool\.git)', make).group(1),
+                     re.search(r'^HACTOOL_COMMIT\s*:?=\s*([0-9a-f]{40})', make, re.M).group(1)))
     fps = constant('games/acnh/build.py', 'FPS_SOURCE_URL')
     pins += [(fps, c) for c in re.findall(r'"commit":\s*"([0-9a-f]{40})"', (REPO / 'games/acnh/tools/prepare_fps.py').read_text())]
     return sorted(set(pins))
@@ -114,12 +131,11 @@ def files_wanted():
            if not url.endswith('.git') and name not in offline.NOT_CARRIED and name not in built_names()}
     out.update({d: (url, filename) for name, (filename, url, d) in PACKAGES.items() if name not in offline.NOT_CARRIED})
     out[FONTTOOLS[2]] = (FONTTOOLS[1], FONTTOOLS[0])
+    from tools.deps.pins import PYTHON_ENVIRONMENTS
+    out.update({d: (url, filename) for name in offline.CARRIED_ENVIRONMENTS for filename, url, d in PYTHON_ENVIRONMENTS[name]})
     out.update({d: (_url(path), path) for _, _, path, d in OPEN_FONTS})
     out[OPEN_FONTS_LICENSE[1]] = (_url(OPEN_FONTS_LICENSE[0]), OPEN_FONTS_LICENSE[0])
-    for spec in sorted(REPO.glob('games/*/assets/app-icon.json')):
-        icon = json.loads(spec.read_text())
-        out[icon['sha256']] = (icon['url'], f'{spec.parent.parent.name} app icon')
-    return out
+    return out   # no game's picture: the Switch 2 games' icons are drawn (assets/app-icon-original.json), never fetched
 
 
 def requirement_sets():
@@ -410,6 +426,10 @@ def check(store, python):
         os.environ['MNG_OFFLINE_STORE'] = str(store)
         run(icons_env.pip_argv(icons, wanted), env=icons_env.pip_env())
         say('pip   the controller-icons page (fontTools, hash-pinned)')
+        for name in offline.CARRIED_ENVIRONMENTS:   # tools/deps python <name>: its wheels from files/, by digest
+            made = run([python, '-B', '-m', 'tools.deps', 'python', name], env=env, cwd=REPO).strip().splitlines()[-1]
+            run([made, '-c', 'import sys; sys.exit(0)'], env=env)
+            say(f'python {name}: made from the store')
         for url, commit in git_pins():
             a, b = tmp / f'git-a-{commit[:12]}', tmp / f'git-b-{commit[:12]}'
             run(['git', 'init', '-q', a], env=env)
@@ -430,7 +450,7 @@ def check(store, python):
 def not_carried(python, env, tmp):
     """What the store leaves out is refused, not downloaded; TMNT's translator, the one .NET program a Launcher game
     runs, is its prebuilt NativeAOT file and starts with no .NET at all."""
-    for name in offline.NOT_CARRIED:   # a package (LibHac) has no command of its own
+    for name in offline.NOT_CARRIED:   # a package has no command of its own
         command = 'prefix' if name in SOURCES else 'program' if name in BUILD_TOOLS else None
         if command is None:
             continue

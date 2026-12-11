@@ -23,6 +23,7 @@
 // All waits hang on one global lock G, with one condition variable per thread; correctness first, performance to be measured later.
 #include "thread_compat.h"
 #include "dm_wait_stats.h"
+#include "thread_cpu.h"   /* flag thread_cpu: every thread's CPU over a span */
 #include "ipc.h"
 #include <errno.h>
 #include <sched.h>
@@ -203,8 +204,30 @@ static int64_t block_inner(thr_t *t, int kind, int64_t ns);
 #define NCORE 3
 #endif
 #define ALL_CORES ((1ull << NCORE) - 1)   /* 7 on the Switch, 0x3f on the Switch 2 */
+/* CreateThread's core (w5): -3 to -1, or an application core, 0 to NCORE - 1. The games' own main.npdm allow cores 0-2
+   on the Switch and 0-5 on the Switch 2 (kernel capability ThreadInfo: Tears of the Kingdom 1.4.3 0-2; its NS2 Edition,
+   Donkey Kong Bananza, Pokopia and Ocarina of Time 0-5; read 2026-12-11). Until then every build refused cores 3-5,
+   the Switch 2's too (the check came from the Switch 1 port); Fire Emblem's copy had it right (1b18f424). */
+static int create_core_ok(int core) { return core >= -3 && core < NCORE; }
 static thr_t *g_core_owner[NCORE];
 static thr_t *g_core_wait;
+/* A yield takes G only when a thread waits for a core (2026-12-11). Horizon's yield hands the core to a waiting thread of
+   equal or higher priority and, with none waiting, does nothing; the game's workers poll with runs of yields (Tears of
+   the Kingdom NS2: 12 workers, its main thread's first leaf function was __psynch_mutexwait), and every yield took G, the
+   lock of every core hand-over, wait and wake. The look is racy, as the spin waits' (g_core_wait changes only under G): a
+   waiter queued just after it is seen at the next yield, as one queued just after the lock was let go always was.
+   TOTK_YIELD_LOCK=1 takes G at every yield again, to compare ("flag yield_lock 1" where the scheduler takes flags). */
+static int g_yield_lock = -1;
+static int yield_takes_lock(void) {
+    int every = __atomic_load_n(&g_yield_lock, __ATOMIC_RELAXED);
+    if (every < 0) {
+        const char *e = getenv("TOTK_YIELD_LOCK");
+        every = e && !strcmp(e, "1");
+        if (every) fprintf(stderr, "[threads] TOTK_YIELD_LOCK=1: a yield takes the scheduler lock every time\n");
+        __atomic_store_n(&g_yield_lock, every, __ATOMIC_RELAXED);
+    }
+    return every || __atomic_load_n(&g_core_wait, __ATOMIC_RELAXED) != NULL;
+}
 static uint64_t g_core_wait_all_ns, g_core_wait_all_n;   // all guest threads' waits in core_take (holding G; dm_core_wait_stats)
 static int g_cores_on = -1;
 static int cores_enabled(void) { if (g_cores_on < 0) g_cores_on = getenv("TOTK_FREE_CORES") ? 0 : 1; return g_cores_on; }
@@ -629,8 +652,18 @@ static void preempt_signal(int sig, siginfo_t *si, void *context) {
     errno = saved;
 }
 #endif
+static void thread_cpu_start(int seconds);   /* below, after the module names (runtime_describe_address) */
+static void cpu_profile_start(int seconds);
 /* "flag <name> <v>" lines for the scheduler (input.c, TOTK_INPUT_FILE); 1 when the name is one of these. */
 int runtime_thread_flag(const char *name, int v) {
+    if (!strcmp(name, "thread_cpu")) { thread_cpu_start(v); return 1; }   /* every thread's CPU over the next v s (thread_cpu.h) */
+    if (!strcmp(name, "cpu_profile")) { cpu_profile_start(v); return 1; }   /* and the functions it went to (thread_cpu.h cprof_*) */
+    if (!strcmp(name, "yield_lock")) {   /* 1: a yield takes G every time, as before 2026-12-11; 0: only when a thread waits for a core */
+        __atomic_store_n(&g_yield_lock, v != 0, __ATOMIC_RELAXED);
+        fprintf(stderr, "[threads] [flag] yield_lock = %d (a yield takes the scheduler lock %s)\n", v != 0,
+                v ? "every time" : "only when a thread waits for a core");
+        return 1;
+    }
 #ifdef GAME_BOTW
     if (!strcmp(name, "kick_filter")) {
         atomic_store(&g_kick_filter, v != 0);
@@ -891,7 +924,7 @@ static void core_table(void) {
     int ap_on=g_async_preempt==1;
 #endif
     pthread_mutex_unlock(&G);
-    fprintf(stderr,"[core-table] last %.0f ms; mask: bit 0-2 = virtual cores 0-2\n",span);
+    fprintf(stderr,"[core-table] last %.0f ms; mask: bit 0-%d = virtual cores 0-%d\n",span,NCORE-1,NCORE-1);
     { uint64_t sp = atomic_load_explicit(&g_spin_passes, memory_order_relaxed); if (sp) fprintf(stderr, "[core-table] spin-wait gate passes so far: %llu, core hand-offs %llu%s\n", (unsigned long long)sp, (unsigned long long)atomic_load_explicit(&g_spin_handoffs, memory_order_relaxed), spin_on() ? "" : " (TOTK_SPIN=0: the core is kept)"); }
 #ifndef GAME_BOTW
     if (ap_on) fprintf(stderr,"[core-table] asynchronous preemption so far: %llu signals, %llu cores given up in the handler, %llu refused (host code), "
@@ -1035,7 +1068,7 @@ int svc_thread(int num, uint64_t *regs) {
 
     switch (num) {
     case 0x08: {  // CreateThread(→w1 句柄; x1 入口, x2 参数, x3 栈顶, w4 优先级, w5 核) | CreateThread(→w1 handle; x1 entry, x2 argument, x3 stack top, w4 priority, w5 core)
-        if(!regs[1]||!regs[3]||(regs[3]&15)||(int)regs[4]<28||(int)regs[4]>59||(int)regs[5]<-3||(int)regs[5]>2){regs[0]=R_BAD_STATE;return 1;}
+        if(!regs[1]||!regs[3]||(regs[3]&15)||(int)regs[4]<28||(int)regs[4]>59||!create_core_ok((int)regs[5])){LOG("CreateThread rejected: entry=%#llx arg=%#llx sp=%#llx prio=%d core=%d (allowed prio 28..59, core -3..%d)",(unsigned long long)regs[1],(unsigned long long)regs[2],(unsigned long long)regs[3],(int)regs[4],(int)regs[5],NCORE-1);regs[0]=R_BAD_STATE;return 1;}
         thr_t *t = calloc(1, sizeof *t);
         if(!t)die("thread allocation");
         t->cur_core = -1;
@@ -1054,7 +1087,7 @@ int svc_thread(int num, uint64_t *regs) {
         pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);   // 退出即回收宿主资源（客体经句柄等待，不 join） | Host resources are reclaimed on exit (the guest waits through the handle, no join)
         if (pthread_create(&t->pt, &a, thread_main, t)) die("pthread_create");
         pthread_attr_destroy(&a);
-        LOG("CreateThread h=%#x entry=%#llx sp=%#llx", t->handle,t->entry,t->stack_top);
+        LOG("CreateThread h=%#x entry=%#llx sp=%#llx prio=%d core=%d", t->handle,t->entry,t->stack_top,t->prio,t->core);
         regs[0] = 0; regs[1] = t->handle; return 1;
     }
     case 0x09: {  // StartThread(w0)
@@ -1079,10 +1112,13 @@ int svc_thread(int num, uint64_t *regs) {
             uint64_t y0 = now_ns();
             if (me && me->nsvc != me->yrun_svc + 1) me->yrun_ns = y0;   // another SVC since the last yield: a new run
             if (me) me->yrun_svc = me->nsvc;
-            pthread_mutex_lock(&G);   // Horizon yield: hand the core to a waiting thread of equal or higher priority
-            int give = 0; for (thr_t *w = g_core_wait; w && !give; w = w->cnext) give = me->cur_core >= 0 && core_allowed(w, me->cur_core) && w->prio <= me->prio;
-            if (give) { core_put(me); core_take(me); }
-            pthread_mutex_unlock(&G);
+            int give = 0;   // Horizon yield: hand the core to a waiting thread of equal or higher priority
+            if (yield_takes_lock()) {   // only when a thread waits for a core
+                pthread_mutex_lock(&G);
+                for (thr_t *w = g_core_wait; w && !give; w = w->cnext) give = me->cur_core >= 0 && core_allowed(w, me->cur_core) && w->prio <= me->prio;
+                if (give) { core_put(me); core_take(me); }
+                pthread_mutex_unlock(&G);
+            }
             uint64_t backoff = !give && me ? yield_backoff_ns(y0 - me->yrun_ns) : 0;
             if (backoff) {   // a long poll: sleep with the core given up, as SleepThread(ns) does
                 pthread_mutex_lock(&G); core_put(me); pthread_mutex_unlock(&G);
@@ -1385,6 +1421,145 @@ __attribute__((weak)) void runtime_frametrace_event(int kind) { (void)kind; }   
 __attribute__((weak)) uint64_t runtime_vr_camera_block(void) { return 0; }   // nvn_mtl.m stereo replay: the main scene camera's constant block (game_patches_v143.c; none elsewhere)
 __attribute__((weak)) uint64_t runtime_account_lock_owner(void) { return 0; }   // account.c is not linked into the thread probe
 __attribute__((weak)) void runtime_hle_describe(unsigned i, char *out, size_t n) { snprintf(out, n, "wrapper %u", i); }   // hle_stack.c names it
+__attribute__((weak)) void *runtime_symbol(const char *name) { (void)name; return NULL; }   // loader.c; the thread probes link threads.c without it (flag thread_cpu then reads no game thread names)
+
+/* ---------- flag thread_cpu <seconds>: every thread's CPU over the next seconds (thread_cpu.h; user 2026-12-11: "记录清楚
+   cpu gpu 各种成本 详细记录") ----------
+   On a helper thread of its own: the guest threads are copied under G before each snapshot (so describing one takes no
+   lock) and go by the game's own name for them. Every game thread starts at the same SDK entry (2026-12-11: the 56
+   CreateThread of a 1.4.3 run all have one entry), so the name is read from nn::os: the current ThreadType is at
+   TLR + c and its name pointer at ThreadType + n, both offsets taken at the first report from the sdk module's own
+   accessors (GetCurrentThread: the TLR read, the rewriter's site tpidrro_r, then ldr x0, [x8, #c]; ret;
+   GetThreadNamePointer: ldr x0, [x0, #n]; ret; 1.4.3 and the NS2 Edition: c = 0x1f8, n = 0x1a0). A thread with no TLR
+   yet (recorded at its first SVC, totk_note_self), other code in those accessors, or a name that is not printable
+   ASCII: the thread goes by its priority. Game memory is read with mach_vm_read_overwrite (a thread may exit meanwhile).
+   Threads that have exited are left out of the copy (a new thread may get the port name). One report at a time. */
+enum { GUEST_COPY = 512, GUEST_NAME = 32 };
+typedef struct { mach_port_t mport; uint64_t tlr; int prio, core; uint32_t handle; char name[GUEST_NAME]; } guest_copy;
+static guest_copy g_guests[GUEST_COPY];
+static int g_nguests, g_tt_off = -1, g_name_off = -1, g_name_offsets_read;
+static _Atomic int g_thread_cpu_busy;
+static int game_read(uint64_t at, void *out, size_t n) {
+    mach_vm_size_t got = 0;
+    return at && mach_vm_read_overwrite(mach_task_self(), at, n, (mach_vm_address_t)(uintptr_t)out, &got) == KERN_SUCCESS && got == n;
+}
+static void name_offsets_read(void) {
+    if (g_name_offsets_read) return;
+    g_name_offsets_read = 1;
+    uint32_t cur[3], name[2];
+    if (game_read((uintptr_t)runtime_symbol("_ZN2nn2os16GetCurrentThreadEv"), cur, sizeof cur) && tcpu_tlr_read(cur[0]))
+        g_tt_off = tcpu_ldr_ret(cur + 1, 8);
+    if (game_read((uintptr_t)runtime_symbol("_ZN2nn2os20GetThreadNamePointerEPKNS0_10ThreadTypeE"), name, sizeof name))
+        g_name_off = tcpu_ldr_ret(name, 0);
+    if (g_tt_off >= 0 && g_name_off >= 0)
+        fprintf(stderr, "[thread-cpu] the game's thread names: ThreadType at TLR + %#x, its name pointer at + %#x (the SDK's accessors)\n", g_tt_off, g_name_off);
+    else fprintf(stderr, "[thread-cpu] the game's thread names unread: GetCurrentThread %s, GetThreadNamePointer %s; threads go by priority\n",
+                 g_tt_off >= 0 ? "ok" : "not found or other code", g_name_off >= 0 ? "ok" : "not found or other code");
+}
+static void guest_name_read(guest_copy *g) {
+    uint64_t tt = 0, at = 0;
+    g->name[0] = 0;
+    if (!g->tlr || g_tt_off < 0 || g_name_off < 0 || !game_read(g->tlr + (uint64_t)g_tt_off, &tt, sizeof tt) || !tt ||
+        !game_read(tt + (uint64_t)g_name_off, &at, sizeof at) || !at) return;
+    char s[GUEST_NAME];
+    size_t n = sizeof s, page = 0x4000 - (at & 0x3fff);   /* a name near a page end: only up to it */
+    if (!game_read(at, s, n) && !(page < n && game_read(at, s, n = page))) return;
+    if (tcpu_name_ok(s, n)) memcpy(g->name, s, sizeof g->name);
+}
+static void guest_copy_take(void) {
+    pthread_mutex_lock(&G);
+    g_nguests = 0;
+    for (thr_t *t = g_all; t && g_nguests < GUEST_COPY; t = t->all)
+        if (t->mport && !t->exited)
+            g_guests[g_nguests++] = (guest_copy){t->mport, (uintptr_t)t->tlr16, t->prio, t->core, t->handle, {0}};
+    pthread_mutex_unlock(&G);
+    name_offsets_read();
+    for (int i = 0; i < g_nguests; i++) guest_name_read(&g_guests[i]);
+}
+static int guest_thread_describe(mach_port_t port, char *group, size_t gn, char *detail, size_t dn) {
+    for (int i = 0; i < g_nguests; i++) {
+        const guest_copy *t = &g_guests[i];
+        if (t->mport != port) continue;
+        if (t->name[0]) snprintf(group, gn, "game %s", t->name);
+        else snprintf(group, gn, "game thread with no name read, priority %d", t->prio);
+        snprintf(detail, dn, "handle %#x, priority %d, ideal core %d", t->handle, t->prio, t->core);
+        return 1;
+    }
+    return 0;
+}
+static void *thread_cpu_main(void *arg) {
+    int seconds = (int)(intptr_t)arg;
+    pthread_setname_np("thread-cpu");
+    tcpu_row *before = calloc(TCPU_MAX, sizeof *before), *after = calloc(TCPU_MAX, sizeof *after);
+    uint64_t t0 = now_ns();
+    guest_copy_take(); int nb = before ? tcpu_snapshot(before, TCPU_MAX, guest_thread_describe) : -1;
+    struct timespec rest = {seconds, 0};
+    while (nanosleep(&rest, &rest) && errno == EINTR) {}
+    guest_copy_take(); int na = after ? tcpu_snapshot(after, TCPU_MAX, guest_thread_describe) : -1;
+    double span = (now_ns() - t0) / 1e9;
+    if (nb < 0 || na < 0) fputs("[thread-cpu] no snapshot (memory or task_threads)\n", stderr);
+    else tcpu_report(stderr, before, nb, after, na, span);
+    free(before); free(after);
+    atomic_store(&g_thread_cpu_busy, 0);
+    return NULL;
+}
+static void thread_cpu_start(int seconds) {
+    if (seconds < 1 || seconds > 600) { fprintf(stderr, "[thread-cpu] flag thread_cpu takes 1..600 seconds, not %d\n", seconds); return; }
+    if (atomic_exchange(&g_thread_cpu_busy, 1)) { fputs("[thread-cpu] a report is already under way\n", stderr); return; }
+    fprintf(stderr, "[thread-cpu] every thread's CPU over the next %d s\n", seconds);
+    pthread_t th;
+    if (pthread_create(&th, NULL, thread_cpu_main, (void *)(intptr_t)seconds)) {
+        atomic_store(&g_thread_cpu_busy, 0); fputs("[thread-cpu] no helper thread\n", stderr); return;
+    }
+    pthread_detach(th);
+}
+
+/* ---------- flag cpu_profile <seconds>: the functions that use the CPU over the next seconds (thread_cpu.h cprof_*) ----------
+   On a helper thread like thread_cpu's (one report of the two at a time): the same snapshots and thread groups before and
+   after, the sampling rounds in between, TOTK_CPU_PROFILE_US microseconds apart on average (200 to 100000; 2000). The
+   sampler keeps a core busy reading the clock between rounds (thread_cpu.h: its timer would bring other threads' timers
+   forward); TOTK_CPU_PROFILE_WAIT=sleep has it sleep instead. The report goes to stderr ("[cpu-profile]"), every stack to
+   TOTK_CPU_PROFILE_FILE when it is set (the folded form, written at the end). The game's code is named module+offset
+   (runtime_describe_address, loader.c), ours and the system's by dladdr. 1 to 120 seconds (the stack table's size). */
+static uintptr_t cpu_profile_name(uintptr_t pc, int ret, char *frame, size_t fn, char *func, size_t un) {
+    return cprof_name_with(pc, ret, frame, fn, func, un, runtime_describe_address);
+}
+static void cpu_profile_write(cprof_t *p, const tcpu_row *before, int nb, const tcpu_row *after, int na) {
+    const char *path = getenv("TOTK_CPU_PROFILE_FILE");
+    FILE *stacks = path && *path ? fopen(path, "w") : NULL;
+    if (path && *path && !stacks) fprintf(stderr, "[cpu-profile] cannot write %s: %s\n", path, strerror(errno));
+    cprof_report(stderr, stacks, p, before, nb, after, na, cpu_profile_name);
+    if (stacks && fclose(stacks)) fprintf(stderr, "[cpu-profile] writing %s failed: %s\n", path, strerror(errno));
+    else if (stacks) fprintf(stderr, "[cpu-profile] stacks in %s\n", path);
+}
+static void *cpu_profile_main(void *arg) {
+    int seconds = (int)(intptr_t)arg;
+    pthread_setname_np("cpu-profile");
+    const char *us = getenv("TOTK_CPU_PROFILE_US"), *wait = getenv("TOTK_CPU_PROFILE_WAIT");
+    long step = us ? strtol(us, NULL, 10) : 2000;
+    if (step < 200 || step > 100000) step = 2000;
+    tcpu_row *before = calloc(TCPU_MAX, sizeof *before), *after = calloc(TCPU_MAX, sizeof *after);
+    cprof_t *p = cprof_new((uint64_t)step * 1000);
+    guest_copy_take(); int nb = before ? tcpu_snapshot(before, TCPU_MAX, guest_thread_describe) : -1;
+    if (p && nb >= 0) cprof_run(p, seconds, wait && !strcmp(wait, "sleep") ? CPROF_SLEEP : CPROF_SPIN);
+    guest_copy_take(); int na = after ? tcpu_snapshot(after, TCPU_MAX, guest_thread_describe) : -1;
+    if (!p || nb < 0 || na < 0) fputs("[cpu-profile] no memory or no snapshot (task_threads)\n", stderr);
+    else cpu_profile_write(p, before, nb, after, na);
+    cprof_free(p); free(before); free(after);
+    atomic_store(&g_thread_cpu_busy, 0);
+    return NULL;
+}
+static void cpu_profile_start(int seconds) {
+    if (seconds < 1 || seconds > 120) { fprintf(stderr, "[cpu-profile] flag cpu_profile takes 1..120 seconds, not %d\n", seconds); return; }
+    if (atomic_exchange(&g_thread_cpu_busy, 1)) { fputs("[cpu-profile] a report is already under way\n", stderr); return; }
+    fprintf(stderr, "[cpu-profile] sampling the running threads over the next %d s\n", seconds);
+    pthread_t th;
+    if (pthread_create(&th, NULL, cpu_profile_main, (void *)(intptr_t)seconds)) {
+        atomic_store(&g_thread_cpu_busy, 0); fputs("[cpu-profile] no helper thread\n", stderr); return;
+    }
+    pthread_detach(th);
+}
+
 static void dump_chain(uint64_t lr, uint64_t fp) {
     char where[96]; runtime_describe_address(lr, where, sizeof where); fprintf(stderr, "    %s", where);
     for (int i = 0; i < 10 && fp && !(fp & 15); i++) {

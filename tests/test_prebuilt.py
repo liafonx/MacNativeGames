@@ -18,8 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import build_app  # noqa: E402
 from tools import prebuilt  # noqa: E402
-# a release's source.tar.gz carrying .prebuilt (make_app.source_archive) is checked in MNG-Launcher, the Launcher's own
-# repository since 2026-11-20 (tests/test_porting_contract.py SourceArchive)
+# a release's source.tar.gz carrying .prebuilt (make_app.source_archive) is checked in
+# launcher/tests (test_porting_contract.py SourceArchive)
 
 
 def source_with(root, programs, commit='c0ffee', manifest_commit=None):
@@ -129,7 +129,7 @@ class BuildUsesThem(unittest.TestCase):
         its aoc-config.txt rule, and no Breath of the Wild build got past placing the game data."""
         found = self.makefile_game_data()
         self.assertIn(('prepare_romfs_backend.py', '--aoc'), found['botw190'][1])
-        self.assertEqual(set(found), {'v0', 'v121', 'v143', 'botw160', 'botw190', 'dkb', 'pkp'})
+        self.assertEqual(set(found), {'v0', 'v121', 'v143', 'botw160', 'botw190', 'dkb', 'pkp', 'tk2'})
         for version, (files, steps) in found.items():
             with self.subTest(version), mock.patch.object(build_app, 'run') as run:
                 build_app.make_game_data(Path('/w'), version, Path('/logs'), {})
@@ -205,8 +205,8 @@ class LauncherChecks(unittest.TestCase):
 
 
 class GamesTheProgramsDoNotCover(unittest.TestCase):
-    """Page 1 says the developer tools are not needed; the games with their own games/<game>/build.py (ss, dread,
-    worldend, tmnt, acnh) still compile on this Mac, so their build is held at page 3 with the installer, not left to fail
+    """Page 1 says the developer tools are not needed; the games with their own games/<game>/build.py (dread,
+    tmnt, acnh) still compile on this Mac, so their build is held at page 3 with the installer, not left to fail
     halfway (2026-11-17, found when origin's Animal Crossing commit met this change)."""
 
     def plan(self, game):

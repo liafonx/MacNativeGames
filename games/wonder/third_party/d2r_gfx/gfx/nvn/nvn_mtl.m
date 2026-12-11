@@ -850,6 +850,12 @@ static int mtl_addr_range(uint64_t addr, uint64_t len, uintptr_t *lo, uintptr_t 
     pthread_mutex_unlock(&g_mu);
     return p != NULL;
 }
+static int mtl_addr_known(uint64_t addr,uint64_t len) {   /* is [addr, addr+len) in a pool, without making that pool resident */
+    pthread_mutex_lock(&g_mu);
+    int found=pool_query((uintptr_t)addr,len)!=NULL;
+    pthread_mutex_unlock(&g_mu);
+    return found;
+}
 int mtl_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
     uint64_t base, gpu;
     if (!pool_lookup(addr, len, buf, &base, &gpu)) return 0;
@@ -7876,30 +7882,50 @@ static int pso_pend_state(const pso_key *k) {   // -1 not predicted, 0 compiling
    Its B row (brec, border recipes) and T row (trec, tile reads) go in when the lists lack that row, also when they have
    the plain R row: they were written only with a new R row, so the tile-reading variants of listed pipelines never
    reached the list and every new install built them in play (58 of the 58 a 5-minute route built in the world, 2026-10-26). */
-static void pso_contribute(const pso_skey *sk, NSString *brec, NSString *trec) {
-    static int on = -1; static dispatch_queue_t q; static NSMutableSet<NSNumber *> *shipped;   // seen_key of the lists' R / B / T rows and those written
+/* The contribution queue (nil when contributing is off) and, on it, the rows the app's lists hold or this run wrote
+   (seen_key of R rows by their key, B / T rows whole, C rows by their variant), read once. */
+static dispatch_queue_t pso_contrib_queue(void) {
+    static int on = -1; static dispatch_queue_t q;
     if (on < 0) { on = totk_rt_contrib_on(); if (on) q = dispatch_queue_create("totk.pso-contrib", DISPATCH_QUEUE_SERIAL); }
-    if (!on) return;
+    return on ? q : nil;
+}
+static NSMutableSet<NSNumber *> *g_pso_shipped;
+static void pso_contrib_send(NSString *dir, NSString *const *rows, NSString *const *locals, int n) {   // on pso_contrib_queue
+    if (!g_pso_shipped) {
+        NSMutableSet *have = [NSMutableSet set];
+        for (NSString *name in @[@"pso_title.tsv", @"pso_manifest.tsv", @"pso_list.tsv"]) @autoreleasepool {   // pso_list: iOS's copy of the shared list's pipelines
+            NSString *text = dir ? [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:name] encoding:NSUTF8StringEncoding error:nil] : nil;
+            for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+                NSArray *f = [line componentsSeparatedByString:@"\t"];
+                if (f.count >= 2 && [f[0] isEqual:@"R"]) [have addObject:seen_key_str([@"R\t" stringByAppendingString:f[1]])];
+                if (f.count >= 2 && [f[0] isEqual:@"C"]) [have addObject:seen_key_str([@"C\t" stringByAppendingString:f[1]])];   // a list's C row may carry flags
+                if ((f.count >= 4 && [f[0] isEqual:@"B"]) || (f.count >= 3 && [f[0] isEqual:@"T"])) [have addObject:seen_key_str(line)];
+            }
+        }
+        g_pso_shipped = have;
+    }
+    for (int i = 0; i < n; i++) {
+        if (!rows[i] || [g_pso_shipped containsObject:seen_key_str(rows[i])] || (locals[i] && [g_pso_shipped containsObject:seen_key_str(locals[i])])) continue;
+        [g_pso_shipped addObject:seen_key_str(rows[i])];
+        totk_rt_contrib_line(rows[i]);
+    }
+}
+/* A variant as another player's build names it (totk_rt_portable_variant); the name itself when it has no other. */
+static NSString *pso_portable_name(NSString *name) {
+    NSString *portable = name.length ? totk_rt_portable_variant(name) : name;
+    return portable.length ? portable : name;
+}
+static void pso_contribute(const pso_skey *sk, NSString *brec, NSString *trec) {
+    dispatch_queue_t q = pso_contrib_queue();
+    if (!q) return;
     pso_skey copy = *sk; NSString *dir = g_shmap_path.stringByDeletingLastPathComponent;
     dispatch_async(q, ^{
-        if (!shipped) {
-            NSMutableSet *rows = [NSMutableSet set];
-            for (NSString *name in @[@"pso_title.tsv", @"pso_manifest.tsv", @"pso_list.tsv"]) @autoreleasepool {   // pso_list: iOS's copy of the shared list's pipelines
-                NSString *text = dir ? [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:name] encoding:NSUTF8StringEncoding error:nil] : nil;
-                for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
-                    NSArray *f = [line componentsSeparatedByString:@"\t"];
-                    if (f.count >= 2 && [f[0] isEqual:@"R"]) [rows addObject:seen_key_str([@"R\t" stringByAppendingString:f[1]])];
-                    if ((f.count >= 4 && [f[0] isEqual:@"B"]) || (f.count >= 3 && [f[0] isEqual:@"T"])) [rows addObject:seen_key_str(line)];
-                }
-            }
-            shipped = rows;
-        }
         pso_skey key = copy;
         char local[sizeof key * 2 + 1]; pso_skey_hex(&key, local);   // as this build names its shaders: the exported lists are renamed so (shader_list.py rename)
         for (int st = 0; st < 2; st++) {
             char *field = st ? key.fs : key.vs;
             NSString *name = [[NSString alloc] initWithBytes:field length:strnlen(field, sizeof key.vs) encoding:NSASCIIStringEncoding];
-            NSString *portable = name.length ? totk_rt_portable_variant(name) : name;
+            NSString *portable = pso_portable_name(name);
             if (portable && ![portable isEqualToString:name] && portable.length < sizeof key.vs) {
                 memset(field, 0, sizeof key.vs); memcpy(field, portable.UTF8String, portable.length);
             }
@@ -7909,11 +7935,20 @@ static void pso_contribute(const pso_skey *sk, NSString *brec, NSString *trec) {
                              trec ? [NSString stringWithFormat:@"T\t%s\t%@", hexs, trec] : nil};
         NSString *locals[3] = {[NSString stringWithFormat:@"R\t%s", local], brec ? [NSString stringWithFormat:@"B\t%s\t%@", local, brec] : nil,
                                trec ? [NSString stringWithFormat:@"T\t%s\t%@", local, trec] : nil};
-        for (int i = 0; i < 3; i++) {
-            if (!rows[i] || [shipped containsObject:seen_key_str(rows[i])] || [shipped containsObject:seen_key_str(locals[i])]) continue;
-            [shipped addObject:seen_key_str(rows[i])];
-            totk_rt_contrib_line(rows[i]);
-        }
+        pso_contrib_send(dir, rows, locals, 3);
+    });
+}
+/* A compute pipeline a dispatch built (its C row, the compute shader's variant) into the contribution file when the
+   lists lack it, as the R rows go (user 2026-11-30, ported from games/totk 68c61df4: compute pipelines were never
+   contributed, and this game's list holds no C row, so every install builds them at their first dispatch; its warm-up
+   builds the C rows a list has). */
+static void pso_contribute_compute(const char *variant) {
+    dispatch_queue_t q = pso_contrib_queue();
+    if (!q || !variant || !*variant) return;
+    NSString *dir = g_shmap_path.stringByDeletingLastPathComponent, *v = @(variant);
+    dispatch_async(q, ^{
+        NSString *rows[1] = {[@"C\t" stringByAppendingString:pso_portable_name(v)]}, *locals[1] = {[@"C\t" stringByAppendingString:v]};
+        pso_contrib_send(dir, rows, locals, 1);
     });
 }
 static void pso_adopt(const pso_key *k, NvShader *vs, NvShader *fs, int border, int merged, id<MTLRenderPipelineState> ps, uint64_t bt, int bg, NSString *brec) {
@@ -12892,7 +12927,7 @@ static void dispatch(const p_dispatch *dp) {
         if (!ps) { MLOG("【红】建计算管线失败：%s", e.localizedDescription.UTF8String); return; }
         if (survey_shader_log()) MLOG("[survey-shader] frame %llu compute pipeline %s in %.2f ms", (unsigned long long)atomic_load(&g_cur_frame), cs->key, (bp_now() - bt) / 1e6);
         pso_record("C\t%s\n", cs->key);
-        if (cs->key[0]) pso_user_record("C\t%s\n", cs->key);
+        if (cs->key[0]) { pso_user_record("C\t%s\n", cs->key); pso_contribute_compute(cs->key); }
         hm_put_id(&g_cps, &k, ps);
     }
     if (g_nupd) upd_guard_stage(cs, 5);   // TOTK: renamed uniform updates touched by this dispatch's storage / texture buffers
@@ -12981,12 +13016,46 @@ static void copy_t2b(const p_copy_b2t *c) {
 /* GPU region conversion avoids a full-level CPU decode/encode for small texel access.
    Completion is synchronous: CPU results and guest pool mirrors are visible before returning.
    Caller-owned pool/texture lifetimes and NVN synchronization requirements are unchanged. */
-static _Atomic uint64_t g_texels_gpu_reads,g_texels_gpu_writes,g_texels_gpu_bytes,g_texels_gpu_failures;
+static _Atomic uint64_t g_texels_gpu_reads,g_texels_gpu_writes,g_texels_gpu_bytes,g_texels_gpu_failures,
+    g_texels_gpu_cpu_writes;   // the last: writes left to the CPU, their span not tracked whole (texels_storage_buffer)
 void mtl_texels_gpu_report(void) {
-    MLOG("[texels-gpu] reads=%llu writes=%llu bytes=%llu failures=%llu",
+    MLOG("[texels-gpu] reads=%llu writes=%llu bytes=%llu failures=%llu cpu_writes=%llu",
          (unsigned long long)atomic_load(&g_texels_gpu_reads),(unsigned long long)atomic_load(&g_texels_gpu_writes),
-         (unsigned long long)atomic_load(&g_texels_gpu_bytes),(unsigned long long)atomic_load(&g_texels_gpu_failures));
+         (unsigned long long)atomic_load(&g_texels_gpu_bytes),(unsigned long long)atomic_load(&g_texels_gpu_failures),
+         (unsigned long long)atomic_load(&g_texels_gpu_cpu_writes));
     fflush(stderr);
+}
+/* TOTK (2026-12-11): the GPU converts a region through a buffer over the texture's own storage, made for the call and
+   bound to its one command buffer, not through its pool's buffer. Looking the pool up for that (mtl_addr: pool_lookup)
+   put the whole pool into the queues' residency set for good, and the GPU driver wires each allocation of the set, all
+   of it, written or not, at every submission (probe, M6, macOS 27.2: a 2 GiB buffer never written, 1.90 GiB more wired
+   at its first submission). Tears of the Kingdom NS2's 4,512 MB texture pool (CPU and GPU cached, its GPU address never
+   asked for) went in at the first ReadTexels of a load (123 reads and 154 writes of 9 MB in all, in the first 30 s); in
+   the shrine the driver then let go of some 5 GB and wired it again every 5-10 s with 0.1 GB free, the GPU idle meanwhile
+   (22-55 % busy, frames of 121-128 ms with 6-8 ms of GPU work). A buffer bound to one command buffer is resident for it
+   alone, over these pages; it costs 0.1-0.6 ms more a call for 1-32 MiB (probe). Made over pages that are read-only at
+   the time (the write tracking's), a buffer takes none of the GPU's writes, with no error (probe; reads go through): for
+   a write it is made with the tracked pages writable (nvn_dirty_gpu_write_begin, as mtl_pool_add's retry), and a span the
+   tracking does not hold whole (a pool over part of another's range) is written by the CPU. TOTK_TEXELS_POOL_BUFFER=1:
+   the pool's buffer, as before, for a comparison. */
+static int texels_pool_buffer(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("TOTK_TEXELS_POOL_BUFFER"); on = e && *e == '1'; }
+    return on;
+}
+static id<MTLBuffer> texels_storage_buffer(const tex_t *t, int gpu_writes, uint64_t *off, int *failed) {
+    uintptr_t pg = (uintptr_t)getpagesize(), lo = (uintptr_t)t->mem, a = lo & ~(pg - 1), b = (lo + t->L.size + pg - 1) & ~(pg - 1);
+    void *tok = NULL;
+    *failed = 0;
+    if (gpu_writes && (!nvn_dirty_tracked((void *)a, b - a) || !(tok = nvn_dirty_gpu_write_begin((void *)a, b - a)))) {
+        atomic_fetch_add(&g_texels_gpu_cpu_writes, 1);
+        return nil;
+    }
+    id<MTLBuffer> buf = [g_dev newBufferWithBytesNoCopy:(void *)a length:b - a options:MTLResourceStorageModeShared deallocator:nil];
+    nvn_dirty_gpu_write_end(tok);
+    *failed = !buf;
+    *off = lo - a;
+    return buf;
 }
 static int texels_gpu_region(const tex_t *t,unsigned level,unsigned layer0,const NVNcopyRegion *r,
                              void *cpu,size_t row,size_t img,int to_linear) { @autoreleasepool {
@@ -13013,7 +13082,11 @@ static int texels_gpu_region(const tex_t *t,unsigned level,unsigned layer0,const
     uintptr_t cp=(uintptr_t)cpu,pool=(uintptr_t)t->mem;
     if(cpu_span>UINTPTR_MAX-cp||t->L.size>UINTPTR_MAX-pool)return 0;
     if(cp<pool+t->L.size&&pool<cp+cpu_span)return 0; /* Preserve CPU overlap/order behavior through the old path. */
-    void *mb;uint64_t mo;if(!mtl_addr((uint64_t)t->mem,t->L.size,&mb,&mo))return 0;
+    void *mb;uint64_t mo=0;id<MTLBuffer> storage;
+    if(texels_pool_buffer()){if(!mtl_addr((uint64_t)t->mem,t->L.size,&mb,&mo))return 0;storage=(__bridge id<MTLBuffer>)mb;}
+    else{int failed=0;   /* the storage in a pool, as before, but not that pool's buffer */
+        if(!mtl_addr_known((uint64_t)t->mem,t->L.size)||!(storage=texels_storage_buffer(t,!to_linear,&mo,&failed))){
+            if(failed)atomic_fetch_add(&g_texels_gpu_failures,1);return 0;}}
     id<MTLBuffer> linear=[g_dev newBufferWithLength:total options:MTLResourceStorageModeShared];
     if(!linear){atomic_fetch_add(&g_texels_gpu_failures,1);return 0;}
     if(!to_linear)for(int z=0;z<nz;z++)for(size_t j=0;j<hb;j++)
@@ -13021,7 +13094,7 @@ static int texels_gpu_region(const tex_t *t,unsigned level,unsigned layer0,const
     id<MTLCommandBuffer> cb=q_cb();id<MTLComputeCommandEncoder> ce=[cb computeCommandEncoder];
     int ok=ce!=nil;
     for(int z=0;ok&&z<(is3d?1:nz);z++)
-        ok=nvn_texels_gpu_encode(ce,(__bridge id<MTLBuffer>)mb,mo,&t->d,level,is3d?0:first+z,
+        ok=nvn_texels_gpu_encode(ce,storage,mo,&t->d,level,is3d?0:first+z,
              (uint32_t)x,(uint32_t)y,is3d?(uint32_t)r->zoffset:0,(uint32_t)wb,(uint32_t)hb,is3d?(uint32_t)nz:1,
              linear,(uint64_t)z*tight_img,(size_t)wb,tight_img,to_linear)==0;
     [ce endEncoding];

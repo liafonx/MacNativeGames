@@ -22,8 +22,11 @@ static inline int gamepad_names_any(const char *text, const char *const *words, 
     return 0;
 }
 
-static inline int gamepad_names_nintendo(const char *text) {   /* "Nintendo", "Switch", "Joy-Con" */
-    static const char *const words[] = {"nintendo", "switch", "joy-con", "joycon"};
+/* "Pro Controller" too: a third-party controller in Switch mode that iPadOS names only that (GameSir Nova Pro, issue #2459)
+   has a Switch Pro Controller's buttons; gamepad_hid_order below reads the same name as Switch Pro. "8BitDo SN30 Pro" and
+   other "... Pro" pads do not say "pro controller". */
+static inline int gamepad_names_nintendo(const char *text) {   /* "Nintendo", "Switch", "Joy-Con", "Pro Controller" */
+    static const char *const words[] = {"nintendo", "switch", "joy-con", "joycon", "pro controller"};
     return gamepad_names_any(text, words, sizeof words / sizeof *words);
 }
 
@@ -151,6 +154,26 @@ static inline uint64_t gamepad_face_bits(int bottom, int right, int left, int to
     if (by_position)
         return (right ? GAMEPAD_SWITCH_A : 0) | (bottom ? GAMEPAD_SWITCH_B : 0) | (top ? GAMEPAD_SWITCH_X : 0) | (left ? GAMEPAD_SWITCH_Y : 0);
     return (bottom ? GAMEPAD_SWITCH_A : 0) | (right ? GAMEPAD_SWITCH_B : 0) | (left ? GAMEPAD_SWITCH_X : 0) | (top ? GAMEPAD_SWITCH_Y : 0);
+}
+
+enum { GAMEPAD_HID_WAIT, GAMEPAD_HID_NATIVE, GAMEPAD_HID_DIRECT };
+
+/* An exact, opt-in VID:PID may resolve a missing flag, but never overrides a native claim. */
+static inline int gamepad_hid_route(int ownership, uint32_t device, uint32_t preferred) {
+    return ownership == GAMEPAD_HID_WAIT && preferred && device == preferred ? GAMEPAD_HID_DIRECT : ownership;
+}
+
+/* A hexadecimal vendor:product pair, or zero when it is invalid. */
+static inline uint32_t gamepad_hid_device_id(const char *text) {
+    while (isspace((unsigned char)*text)) text++;
+    if (!isxdigit((unsigned char)*text)) return 0;
+    char *end;
+    unsigned long vendor = strtoul(text, &end, 16);
+    if (!vendor || vendor > UINT16_MAX || *end != ':' || !isxdigit((unsigned char)end[1])) return 0;
+    unsigned long product = strtoul(end + 1, &end, 16);
+    while (isspace((unsigned char)*end)) end++;
+    if (!product || product > UINT16_MAX || *end) return 0;
+    return ((uint32_t)vendor << 16) | (uint32_t)product;
 }
 
 /* ---- HID pads GameController does not take (runtime/gamepad.m hid_pad_*) ----

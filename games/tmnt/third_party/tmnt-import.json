@@ -5,7 +5,7 @@
       "origin": "games/totk/ios/tools/build_deps.py",
       "commit": "6bef700320ecd16c5e74bb5f18ea1a405568be8b",
       "source_blob": "485866220df30f90e18365f7a4519f148ebb9112",
-      "sha256": "fbe13ec8ce482d92f94015f68eaa62af4417536d35ff190b2bad4397f8a4113f"
+      "sha256": "74654f364d997969f3fdfb2f139c146e5f8b17e86011f3879b6533701192b0a2"
     },
     "ios/tools/gen_embed.py": {
       "origin": "games/totk/ios/tools/gen_embed.py",
@@ -137,7 +137,7 @@
       "origin": "games/ssbu/runtime/frontend.m",
       "commit": "9fe3fdc1d08ce5e1a64d120f257d79cc2dc7c0ca",
       "source_blob": "a6f346f25605ec9c4ba24416a4033bbf152ab904",
-      "sha256": "a9641bce8553657cd44b5f7e9977f2ef0d61be99c5e0162be850e0a0d418a7dc"
+      "sha256": "2649cebc0f845240aae8530963b37afc8b639a12bd0dd6d492f2c95001b34cfd"
     },
     "runtime/frontend_ios.m": {
       "origin": "games/ssbu/runtime/frontend_ios.m",
@@ -431,7 +431,7 @@
       "origin": "games/ssbu/runtime/threads.c",
       "commit": "9fe3fdc1d08ce5e1a64d120f257d79cc2dc7c0ca",
       "source_blob": "b8fd9fc7963fbfb4acbb31492381cee388c44d92",
-      "sha256": "adfdc957c9acd6c3af45152f74cd159f7bbcdf80b6c854ecb3a712e2f41e5a05"
+      "sha256": "f4bb9d9ec8c79ba736f877537b240363d3508245e61edc4ef3f9b6433c80cf88"
     },
     "runtime/time_host.c": {
       "origin": "games/ssbu/runtime/time_host.c",
@@ -779,7 +779,7 @@
       "origin": "games/ssbu/third_party/d2r_gfx/gfx/nvn/nvn_mtl.m",
       "commit": "9fe3fdc1d08ce5e1a64d120f257d79cc2dc7c0ca",
       "source_blob": "ac51c930eb93a7818b1f20c016a92752c94d2328",
-      "sha256": "0a389437ce733074baa78996188ce926d211e830509a3bb99d0302bcf930d20e"
+      "sha256": "72f8c19deb2130b50907854cab848f23e3627dbb5e8a10902594075698b2e0e6"
     },
     "third_party/d2r_gfx/gfx/nvn/nvn_obj.h": {
       "origin": "games/ssbu/third_party/d2r_gfx/gfx/nvn/nvn_obj.h",
@@ -875,7 +875,7 @@
       "origin": "games/ssbu/third_party/d2r_gfx/gfx/nvn/nvn_texels_region_probe.h",
       "commit": "9fe3fdc1d08ce5e1a64d120f257d79cc2dc7c0ca",
       "source_blob": "277ebb06987c69967429d5f92bbe2f36e7a723d5",
-      "sha256": "41b85b4f760c846028946bfe1393a8d1dacbff0777c23fd65d8139abf7a3c28c"
+      "sha256": "b6a1aa7cb9a2580ffc29da3235cc08cd030839d039efe2b647830e77ae9122ce"
     },
     "third_party/d2r_gfx/gfx/nvn/nvn_texture_plan.h": {
       "origin": "games/ssbu/third_party/d2r_gfx/gfx/nvn/nvn_texture_plan.h",
@@ -959,7 +959,7 @@
       "origin": "games/ssbu/third_party/d2r_gfx/gfx/nvn/totk_shader_contrib.h",
       "commit": "49ff9ec3f16f9d83dd97af505ad3b88d6bd6f35d",
       "source_blob": "e5c88b62c8dd53c24f3ef5f12d9f9f70cd5c6e07",
-      "sha256": "756d26734c249d30007458ae8951032f834e49115f3c81004abcb474fe0f075f"
+      "sha256": "a9fde04f1894cbe637f7d3af8ea82d39f13b5d66068a3ddb053fe4ae72b6c73f"
     },
     "third_party/d2r_gfx/gfx/nvn/totk_shader_observed.h": {
       "origin": "games/ssbu/third_party/d2r_gfx/gfx/nvn/totk_shader_observed.h",
@@ -3461,7 +3461,7 @@
       "origin": "games/totk/runtime/cloud_save.m",
       "commit": "49ff9ec3f16f9d83dd97af505ad3b88d6bd6f35d",
       "source_blob": "3f6e421b9adcabdb3a6c610738b0e0e2909b9eb4",
-      "sha256": "69bd3af50329009aa1fe1d90d886af0bc73a93356fef9d0790bcfc62b7ddbd4a"
+      "sha256": "8dd5a091fad8ed9ad6e135b3afbaf11d5b3acf9c55500f827240eac4d36c243d"
     },
     "third_party/d2r_gfx/gfx/nvn/totk_contrib_upload.h": {
       "origin": "games/ssbu/third_party/d2r_gfx/gfx/nvn/totk_contrib_upload.h",
@@ -3511,6 +3511,7 @@
     "scripts/build_private_bundle.py",
     "scripts/build_shader_tools.py",
     "scripts/expected_inputs.py",
+    "scripts/extract_app_icon.py",
     "scripts/inspect_packages.py",
     "scripts/language_catalogue.py",
     "scripts/package_private.py",
@@ -3538,6 +3539,7 @@
     "tests/lazy_bridge_probe.S",
     "tests/lazy_bridge_probe.c",
     "tests/symbols_probe.c",
+    "tests/test_app_icon.py",
     "tests/test_app_package.py",
     "tests/test_cloud_save.py",
     "tests/test_graphics_phase.py",

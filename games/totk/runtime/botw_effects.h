@@ -20,6 +20,10 @@ int dm_gfx_fx_available(int i); int dm_gfx_fx_on(int i); void dm_gfx_fx_set(int 
 void dm_gfx_fxaa_set(int on); int dm_gfx_fxaa_on(void); void dm_gfx_sharpen_set(int pct); int dm_gfx_sharpen(void);   /* gfx/nvn/totk_finish.h */
 int dm_gfx_botw_fxaa_replaced(void);   /* gfx/nvn/botw_finish.h */
 #define SETTINGS_LOD_MAX 1e6   /* "Always the finest": a factor no distance in the map reaches (graphics-lod.txt "max") */
+#if !TARGET_OS_IPHONE   /* the colour filter: botw_finish.h, Mac only (user 2026-12-10) */
+void dm_gfx_lut_set(int pct); int dm_gfx_lut(void); int dm_gfx_lut_file(void);
+#define SETTINGS_BOTW_LUT 1
+#endif
 
 static void settings_aa_save(void) {   /* as 1.4.3's (settings_game.h) */
  settings_save_int("graphics-fxaa-quality.txt",dm_gfx_fxaa_quality(),"FXAA quality");
@@ -54,6 +58,9 @@ static void settings_effects_restore(void) {
  }
  if(!runtime_far_scale_locked()&&settings_read_number("graphics-far.txt",10,150,&pct))runtime_far_scale_set(pct/100);
  if(runtime_setting_word("graphics-dof.txt",word,sizeof word)&&!strncmp(word,"off",3))runtime_dof_set(0);
+#ifdef SETTINGS_BOTW_LUT
+ if(settings_read_number("graphics-lut.txt",0,100,&pct))dm_gfx_lut_set((int)pct);   /* the colour filter's strength; its file is read at the first switch-on */
+#endif
 }
 /* The page's "Reset to defaults": every switch on, the game's FXAA (1.4.3's defaults: FXAA Original, SMAA High), no
    sharpening, the distances 1x, depth of field on, and their files removed (a distance the environment decides stays). */
@@ -63,8 +70,11 @@ static void settings_botw_effects_reset(void) {
  if(runtime_lod_available()&&!runtime_lod_scale_locked()){runtime_lod_scale_set(1);runtime_setting_remove("graphics-lod.txt");}
  if(runtime_far_available()&&!runtime_far_scale_locked()){runtime_far_scale_set(1);runtime_setting_remove("graphics-far.txt");}
  if(runtime_dof_available()){runtime_dof_set(1);runtime_setting_remove("graphics-dof.txt");}
+#ifdef SETTINGS_BOTW_LUT
+ dm_gfx_lut_set(0);   /* the filter file stays; only its strength goes */
+#endif
  for(const char *const *f=(const char *const[]){"graphics-effects.txt","graphics-fxaa.txt","graphics-aa-method.txt","graphics-fxaa-quality.txt",
-  "graphics-smaa-quality.txt","graphics-sharpen.txt",NULL};*f;f++)runtime_setting_remove(*f);
+  "graphics-smaa-quality.txt","graphics-sharpen.txt","graphics-lut.txt",NULL};*f;f++)runtime_setting_remove(*f);
 }
 /* The sun shadows' row (settings_botw_shadow_row in settings_panel.h names it): off, the game's sizes or 2048 per cascade.
    The sizes are the next launch's (botw_shadow_res.h); off is the effect switch "shadow" and acts at once (P9, 2026-11-05:
@@ -116,6 +126,14 @@ static NSArray<TOTKSettingRow *> *settings_effect_rows(void) {
  NSString *none=settings_text("这个版本没有","Not in this version");
  NSMutableArray<TOTKSettingRow *> *rows=[NSMutableArray arrayWithObjects:settings_botw_fov_row(),
   settings_botw_distance_row(1),settings_botw_distance_row(0),settings_botw_shadow_row(),nil];
+#ifdef SETTINGS_BOTW_LUT
+ /* The colour filter, the page's first row (user 2026-12-10: "放在第一行"): color-filter.cube in this game's settings folder (botw_finish.h); without it the row says so. */
+ NSString *lut=settings_text("调色滤镜（color-filter.cube）","Colour filter (color-filter.cube)");
+ if(dm_gfx_lut_file()==1)
+  [rows insertObject:settings_row(lut,@[settings_text("关（游戏原样）","Off (as the game has it)"),@"50%",@"75%",@"100%"],@[@0,@50,@75,@100],
+   ^int{return dm_gfx_lut();},^(int v){dm_gfx_lut_set(v);settings_save_int("graphics-lut.txt",v,"colour filter");}) atIndex:0];
+ else [rows insertObject:settings_fixed(lut,settings_text("没有滤镜文件","No filter file")) atIndex:0];
+#endif
  /* 1.4.3's anti-aliasing rows: the quality row follows the method (settings_aa_rebuild). */
  NSString *method=settings_text("抗锯齿方式","Anti-aliasing method"),*quality=settings_text("抗锯齿质量","Anti-aliasing quality");
  if(dm_gfx_botw_fxaa_replaced()){

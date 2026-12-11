@@ -19,6 +19,9 @@
 #include "botw_fov.h"   /* 1.9.0 and 1.6.0: the field of view (TOTK_FOV_SCALE, graphics-fov.txt) */
 #include "botw_view_patches.h"   /* 1.9.0 and 1.6.0: model detail distance, render distance, depth of field (TOTK_LOD_SCALE, TOTK_FAR_SCALE) */
 #include "botw_heap_patch.h"   /* startup/root heap sizes above 4 GiB */
+#ifdef GAME_BOTW190
+#include "botw_phys_tick.h"    /* 1.9.0 Havok deactivation pacing at high fps (TOTK_PHYS_TICK) */
+#endif
 #include "botw_output_heaps.h"
 #include "../third_party/d2r_gfx/gfx/nvn/mfx_target.h"   /* mfx_target_pack: 4K + MetalFX's fixed 5K output */
 #include "../zeldaVR/gfx/vr_resolution_policy.h"
@@ -113,6 +116,14 @@ static uint8_t *g_pad_main;
 #endif
 
 static int realtime_enabled(void) { const char *e = getenv("TOTK_REALTIME"); return ios_code() || !(e && !strcmp(e, "0")); }
+/* The game time the frame being presented added, in seconds (0 with the real-time step off): the graphics layer's
+   transition hold (#2138, gfx/nvn/botw_transition_hold.h) counts it from the last frame that drew the world. */
+double runtime_frame_step_seconds(void) {
+    if (!frame_step_data) return 0;
+    uint32_t hi = (uint32_t)(atomic_load_explicit(frame_step_data, memory_order_relaxed) >> 32);
+    float seconds; memcpy(&seconds, &hi, 4);
+    return seconds > 0 && seconds < 1 ? seconds : 0;
+}
 static uint64_t frame_step_bits(float seconds) {
     float ratio = seconds * 30.0f; uint32_t lo, hi;
     memcpy(&lo, &ratio, 4); memcpy(&hi, &seconds, 4);
@@ -210,6 +221,114 @@ static uint32_t branch_to(uint64_t site, uint64_t target) {   /* b <target>, bot
     int64_t delta = (int64_t)target - (int64_t)site;
     if ((delta & 3) || delta < -(1 << 27) || delta >= (1 << 27)) runtime_fail("patch branch outside range");
     return 0x14000000u | ((uint32_t)(delta >> 2) & 0x3ffffffu);
+}
+/* Particle emitters at any frame rate (TOTK_EMIT_WAIT=0: as shipped; Mac only; #2506). An emitter that emits by time
+   (1.9.0 main+0x4eb90, 1.6.0 main+0x1d5a990: x1 / x2 / x3 = its counter +0x48, saving +0x4c and interval +0x50, s0 = its
+   step) adds the step to the counter until the counter reaches the interval; on the frame after that it adds its rate to
+   the saving and emits the saving's whole part. After an emission the counter keeps what it had over the interval, plus
+   the step. When the whole part is 0 (a rate under 1, as the shrines' mist: 0.266 an attempt, interval 1) the counter is
+   cleared instead, so the next attempt comes one frame later than after an emission: interval + 1 frames on the console.
+   That frame is a rendered frame, not game time. With the measured step the attempts came sooner above 30 fps; at a
+   locked 30 fps, where the step is a hair under 1.0 half the time, the cleared counter needed a third frame. Particles
+   the mist's emitter keeps alive (their life is 150 frames; counted in game from the geometry dump and replayed in
+   float32, which gives the births' spacing frame for frame): the console's 30 fps 23.0 (births 7, 7, 7, 5 frames apart),
+   a locked 30 fps 18.2, 60 fps 25.0, 164 fps 33.2. They are additive sprites lit by the light shafts, and the picture's
+   mean brightness followed them: 100.3, 102.2 and 103.6 of 255 (with the cure 102.1, 102.3 and 101.6, and 22.8 to 23.0
+   particles; docs/botw-v1.9.0-port.md has the runs).
+   Cure: an empty attempt keeps what the counter had over the interval as well and waits one console frame of real time
+   whatever the frame's length: counter = min(counter - interval, 2 step) + step - step / ratio, the ratio from the
+   frame-step page (step / ratio is the step the console would have had: slow motion and an emitter set's own rate stay
+   in it). What is kept is under one step from 30 fps up and under two below (a step longer than the interval adds to it
+   at each emission); the cap only stops a counter left far over the interval, by a shortened interval or a long run of
+   emissions under 30 fps, from being carried along. At 30 fps on the console's grid the sum is +0.0, the shipped value.
+   games/botw/scripts/verify_emit_wait_patch.py runs the veneer natively: the console's particles a second at every rate
+   from 20 to 240 fps.
+     site    str wzr, [x24]  -> b <veneer>      (1.9.0 main+0x4ee64, 1.6.0 main+0x1d5acac)
+     veneer  fsub s0, s0, s1 / fadd s1, s8, s8 / fmin s0, s0, s1 / adrp x8, <page> / ldr s1, [x8] / fdiv s1, s8, s1 /
+             fsub s1, s8, s1 / fadd s0, s0, s1 / str s0, [x24] / b <site + 4>
+   s0 (the counter), s1 (the interval) and s8 (the step) are not written between the compare and the site (1.9.0
+   main+0x4ecd4..0x4ed7c; 1.6.0 main+0x1d5aa30 and main+0x1d5aafc..0x1d5ab90) and x24 is the counter's address; x8, s0
+   and s1 are free at the site: only the function's epilogue follows it. */
+/* The end of the room a veneer at stub may fill: main's text padding ends at the text page; the patch area's tail (from the
+   16-byte aligned file end; 1.9.0, whose text padding the sensor caves fill) ends at the data page. */
+static int botw_in_tail(const Module *m, uint64_t stub) { return stub >= ((m->file_size + 15) & ~15ULL); }
+static uint64_t botw_veneer_end(const Module *m, uint64_t stub) {
+    return botw_in_tail(m, stub) ? ((m->file_size + 0x3fff) & ~0x3fffULL) : ((m->text_end + 0xfff) & ~0xfffULL);
+}
+static void patch_emit_wait(Module *m, uint64_t page, uint64_t stub) {
+    const char *e = getenv("TOTK_EMIT_WAIT");
+    if (ios_code()) { fprintf(stderr, "[botw] particle emitters: an empty attempt waits one rendered frame, as shipped (the Mac fix is not in the iPhone and iPad export)\n"); return; }
+    if (e && !strcmp(e, "0")) { fprintf(stderr, "[botw] particle emitters: an empty attempt waits one rendered frame, as shipped (TOTK_EMIT_WAIT=0)\n"); return; }
+#ifdef GAME_BOTW160
+    enum { SITE = 0x1d5acac };
+    static const struct { uint32_t off, original; } check[] = {
+        {0x1d5aa24u, 0x4ea01c08u},   /* mov v8.16b, v0.16b      (s8 = the step) */
+        {0x1d5aa28u, 0xbd400020u},   /* ldr s0, [x1]            (the counter) */
+        {0x1d5aa2cu, 0xbd400061u},   /* ldr s1, [x3]            (the interval) */
+        {0x1d5aa30u, 0x1e212000u},   /* fcmp s0, s1 */
+        {0x1d5aa38u, 0xaa0103f8u},   /* mov x24, x1 */
+        {0x1d5aa3cu, 0x5400060au},   /* b.ge main+0x1d5aafc     (an attempt) */
+        {0x1d5aa40u, 0x1e282800u},   /* fadd s0, s0, s8         (else the counter takes the step) */
+        {0x1d5aa44u, 0xbd000300u},   /* str s0, [x24] */
+        {0x1d5ab88u, 0x1e38005au},   /* fcvtzs w26, s2          (the saving's whole part) */
+        {0x1d5ab8cu, 0xbd000262u},   /* str s2, [x19] */
+        {0x1d5ab90u, 0x340008fau},   /* cbz w26, main+0x1d5acac (nothing to emit) */
+        {0x1d5aba8u, 0x1e213809u},   /* fsub s9, s0, s1         (an emission keeps the rest) */
+        {0x1d5abdcu, 0x1e282920u},   /* fadd s0, s9, s8 */
+        {0x1d5abe0u, 0xbd000300u},   /* str s0, [x24] */
+        {0x1d5ac8cu, 0x6d4223e9u},   /* ldp d9, d8, [sp, #0x20] (the epilogue) */
+        {0x1d5acacu, 0xb900031fu},   /* str wzr, [x24]          (SITE: an empty attempt clears the counter) */
+        {0x1d5acb0u, 0x17fffff7u},   /* b main+0x1d5ac8c        (the veneer returns here) */
+    };
+#else
+    enum { SITE = 0x4ee64 };
+    static const struct { uint32_t off, original; } check[] = {
+        {0x4ebb4u, 0x1e204008u},     /* fmov s8, s0             (the step) */
+        {0x4ecc4u, 0xbd400020u},     /* ldr s0, [x1]            (the counter) */
+        {0x4ecccu, 0xaa0103f8u},     /* mov x24, x1 */
+        {0x4ecd0u, 0xbd400061u},     /* ldr s1, [x3]            (the interval) */
+        {0x4ecd4u, 0x1e212000u},     /* fcmp s0, s1 */
+        {0x4ecd8u, 0x5400008au},     /* b.ge main+0x4ece8       (an attempt) */
+        {0x4ecdcu, 0x1e282800u},     /* fadd s0, s0, s8         (else the counter takes the step) */
+        {0x4ece0u, 0xbd000300u},     /* str s0, [x24] */
+        {0x4ed74u, 0x1e38005au},     /* fcvtzs w26, s2          (the saving's whole part) */
+        {0x4ed78u, 0xbd000262u},     /* str s2, [x19] */
+        {0x4ed7cu, 0x3400075au},     /* cbz w26, main+0x4ee64   (nothing to emit) */
+        {0x4ed88u, 0x1e213809u},     /* fsub s9, s0, s1         (an emission keeps the rest) */
+        {0x4edc8u, 0x1e282920u},     /* fadd s0, s9, s8 */
+        {0x4edccu, 0xbd000300u},     /* str s0, [x24] */
+        {0x4ee44u, 0x6d4223e9u},     /* ldp d9, d8, [sp, #0x20] (the epilogue) */
+        {0x4ee64u, 0xb900031fu},     /* str wzr, [x24]          (SITE: an empty attempt clears the counter) */
+        {0x4ee68u, 0x17fffff7u},     /* b main+0x4ee44          (the veneer returns here) */
+    };
+#endif
+    for (size_t i = 0; i < sizeof check / sizeof *check; i++) {
+        uint32_t w; memcpy(&w, m->base + check[i].off, 4);
+        if (w != check[i].original) {
+            fprintf(stderr, "[botw] emitter wait main+%#x: found %08x expected %08x\n", check[i].off, w, check[i].original);
+            runtime_fail("particle emitters by real time require the original emission code");
+        }
+    }
+    const uint32_t veneer[] = {
+        0x1e213800u,   /* fsub s0, s0, s1   (what the counter has over the interval) */
+        0x1e282901u,   /* fadd s1, s8, s8 */
+        0x1e215800u,   /* fmin s0, s0, s1   (two steps at most) */
+        adrp_reg(8, (uintptr_t)m->base + stub + 12, page),
+        0xbd400101u,   /* ldr s1, [x8]      (the measured ratio) */
+        0x1e211901u,   /* fdiv s1, s8, s1   (the step the console would have had) */
+        0x1e213901u,   /* fsub s1, s8, s1   (this frame's step less that one: 0 at 30 fps) */
+        0x1e212800u,   /* fadd s0, s0, s1 */
+        0xbd000300u,   /* str s0, [x24] */
+        branch_to(stub + 36, SITE + 4),
+    };
+    int room = stub + sizeof veneer <= botw_veneer_end(m, stub) && stub >= m->patch_off;
+    for (size_t i = 0; room && i < sizeof veneer; i++) room = !m->base[stub + i];
+    if (!room && botw_in_tail(m, stub)) { fprintf(stderr, "[botw] emitter wait: no free %zu bytes at main+%#llx in the patch area: as shipped\n", sizeof veneer, (unsigned long long)stub); return; }
+    if (!room) runtime_fail("emitter wait veneer padding not empty or past its page");
+    put_words(m, stub, veneer, sizeof veneer / sizeof *veneer, "emitter wait veneer");
+    put_word(m, SITE, branch_to(SITE, stub), "emitter wait");
+    fprintf(stderr, "[botw] particle emitters: an empty attempt waits one console frame of real time, not one rendered frame (veneer +%#llx; TOTK_EMIT_WAIT=0: as shipped)\n",
+            (unsigned long long)stub);
 }
 #ifdef GAME_BOTW160
 /* Pad repeat and hold counts by real time (TOTK_PAD_REPEAT=0: as shipped; botw.md). sead::ControllerBase::
@@ -452,6 +571,7 @@ static void patch_realtime(Module *m) {
     patch_pad_repeat(m, page);
     patch_slink_rate(m, page);
     patch_blend_first_step(m, ((m->text_end + 15) & ~15ULL) + 16);   /* after the sound-link veneer (4 words); the FOV stubs follow at +48 */
+    patch_emit_wait(m, page, ((m->text_end + 15) & ~15ULL) + 0x260);   /* +0x260..+0x288: past the VR (+0x80, +0x120..+0x160) and heap (+0x100, +0x110) veneers */
 }
 #else
 /* Breath of the Wild 1.9.0: the same real-time step at the 1.9.0 sites (found by disassembly; MacNativeGames
@@ -640,6 +760,160 @@ static void patch_sound_frame(Module *m, uint64_t page, uint64_t stub) {
     fprintf(stderr, "[botw] the sound's frame: its floor is 0.5 x the measured frame ratio (veneer +%#llx; TOTK_SOUND_FRAME=0: as shipped)\n",
             (unsigned long long)stub);
 }
+static uint64_t decode_cbnz_w9(uint32_t w, uint64_t at) {
+    int32_t imm19 = (int32_t)((w >> 5) & 0x7ffffu);
+    if (imm19 & (1 << 18)) imm19 -= (1 << 19);
+    return (uint64_t)((int64_t)at + (int64_t)imm19 * 4);
+}
+/* Havok deactivation at the console's 30 fps pace (botw_phys_tick.h; TOTK_PHYS_TICK=0: as shipped; Mac only).
+   Four sites in 1.9.0's Havok simulation:
+     - main+0x0f5e20 (single-threaded world step) and main+0x12644c (multithreaded world step): advance the world's
+       deactivation counter (+0x3ef) only when a 1/30 s console frame completes, and scale the 6 deactivation classes
+       at hkpWorld + 0x314 (+8 multiplier ^ r, +0xc sleep speed x r) every step;
+     - main+0x11f95c (unconstrained islands, x20 = hkpMotion, solver info at [x29 - 0x78]) and main+0x1207cc (constrained
+       islands, x26 = hkpMotion, solver info at [sp + 0x38]): advance each body's deactivation check counter (+0xd) only
+       when its world's current step completed a console frame (read lock-free from data page +0x80). */
+static void patch_phys_tick(Module *m, uint64_t page, uint64_t stub) {
+    const char *e = getenv("TOTK_PHYS_TICK");
+    if (ios_code()) { fprintf(stderr, "[botw] Havok deactivation per rendered frame, as shipped (the Mac fix is not in the iPhone and iPad export)\n"); return; }
+    if (e && !strcmp(e, "0")) { fprintf(stderr, "[botw] Havok deactivation per rendered frame, as shipped (TOTK_PHYS_TICK=0)\n"); return; }
+    enum {
+        WORLD_ST = 0x0f5e20u,
+        WORLD_MT = 0x12644cu,
+        BODY_FREE = 0x11f95cu,
+        BODY_CONSTR = 0x1207ccu,
+    };
+    static const struct { uint32_t off, mask, expected; } check[] = {
+        /* single-threaded world step deactivation counter (main+0x0f5e20) */
+        {0x0f5e20u, 0xffffffffu, 0x394fbd0au},   /* ldrb w10, [x8, #0x3ef] */
+        {0x0f5e24u, 0xffffffffu, 0x11000549u},   /* add  w9, w10, #1 */
+        {0x0f5e28u, 0xffffffffu, 0x1100154au},   /* add  w10, w10, #5 */
+        {0x0f5e2cu, 0xffffffffu, 0x390fbd09u},   /* strb w9, [x8, #0x3ef] */
+        {0x0f5e30u, 0xffffffffu, 0x1200094au},   /* and  w10, w10, #7 */
+        {0x0f5e34u, 0xff00001fu, 0x3500000au},   /* cbnz w10, ... */
+        {0x0f5e58u, 0xffffffffu, 0x12000d29u},   /* and  w9, w9, #0xf */
+        {0x0f5e5cu, 0xff00001fu, 0x35000009u},   /* cbnz w9, <skip> */
+        {0x0f5e70u, 0xffffffffu, 0x390fbd1fu},   /* strb wzr, [x8, #0x3ef] */
+        {0x0f5e74u, 0xffffffffu, 0xd503201fu},   /* nop */
+        /* multithreaded world step deactivation counter (main+0x12644c) */
+        {0x12644cu, 0xffffffffu, 0x394fbd0au},   /* ldrb w10, [x8, #0x3ef] */
+        {0x126450u, 0xffffffffu, 0x11000549u},   /* add  w9, w10, #1 */
+        {0x126454u, 0xffffffffu, 0x1100154au},   /* add  w10, w10, #5 */
+        {0x126458u, 0xffffffffu, 0x390fbd09u},   /* strb w9, [x8, #0x3ef] */
+        {0x12645cu, 0xffffffffu, 0x1200094au},   /* and  w10, w10, #7 */
+        {0x126460u, 0xff00001fu, 0x3500000au},   /* cbnz w10, ... */
+        {0x126484u, 0xffffffffu, 0x12000d29u},   /* and  w9, w9, #0xf */
+        {0x126488u, 0xff00001fu, 0x35000009u},   /* cbnz w9, <skip> */
+        {0x12649cu, 0xffffffffu, 0x390fbd1fu},   /* strb wzr, [x8, #0x3ef] */
+        {0x1264a0u, 0xffffffffu, 0xf9400a60u},   /* ldr  x0, [x19, #0x10] */
+        /* unconstrained body deactivation check counter (main+0x11f95c) */
+        {0x11f95cu, 0xffffffffu, 0x39403688u},   /* ldrb w8, [x20, #0xd] */
+        {0x11f960u, 0xffffffffu, 0x11000508u},   /* add  w8, w8, #1 */
+        {0x11f964u, 0xffffffffu, 0x39003688u},   /* strb w8, [x20, #0xd] */
+        {0x11f968u, 0xffffffffu, 0x12000509u},   /* and  w9, w8, #3 */
+        {0x11f96cu, 0xff00001fu, 0x35000009u},   /* cbnz w9, <skip> */
+        {0x11f970u, 0xffffffffu, 0x12000d09u},   /* and  w9, w8, #0xf */
+        {0x11f974u, 0xff00001fu, 0x34000009u},   /* cbz  w9, ... */
+        {0x11f978u, 0xffffffffu, 0xaa1f03e8u},   /* mov  x8, xzr */
+        /* constrained body deactivation check counter (main+0x1207cc) */
+        {0x1207ccu, 0xffffffffu, 0x39403748u},   /* ldrb w8, [x26, #0xd] */
+        {0x1207d0u, 0xffffffffu, 0x11000508u},   /* add  w8, w8, #1 */
+        {0x1207d4u, 0xffffffffu, 0x39003748u},   /* strb w8, [x26, #0xd] */
+        {0x1207d8u, 0xffffffffu, 0x12000509u},   /* and  w9, w8, #3 */
+        {0x1207dcu, 0xff00001fu, 0x35000009u},   /* cbnz w9, <skip> */
+        {0x1207e0u, 0xffffffffu, 0x12000d09u},   /* and  w9, w8, #0xf */
+        {0x1207e4u, 0xff00001fu, 0x34000009u},   /* cbz  w9, ... */
+        {0x1207e8u, 0xffffffffu, 0xaa1f03e8u},   /* mov  x8, xzr */
+    };
+    for (size_t i = 0; i < sizeof check / sizeof *check; i++) {
+        uint32_t w; memcpy(&w, m->base + check[i].off, 4);
+        if ((w & check[i].mask) != check[i].expected) {
+            fprintf(stderr, "[botw] phys deactivation main+%#x: found %08x expected %08x (mask %08x)\n",
+                    check[i].off, w, check[i].expected, check[i].mask);
+            runtime_fail("Havok deactivation pacing requires the 1.9.0 simulation instructions");
+        }
+    }
+    const uint64_t total = 0x100u;   /* +0x00/+0x30: two 40-byte world veneers; +0x60/+0xb0: two 80-byte body veneers */
+    int room = stub + total <= botw_veneer_end(m, stub) && stub >= m->patch_off;
+    for (size_t i = 0; room && i < total; i++) room = !m->base[stub + i];
+    if (!room && botw_in_tail(m, stub)) { fprintf(stderr, "[botw] Havok deactivation pacing: no free %zu bytes at main+%#llx in the patch area: as shipped\n", (size_t)total, (unsigned long long)stub); return; }
+    if (!room) runtime_fail("phys deactivation veneer padding not empty or past its page");
+    const uint8_t *slot_mem = (const uint8_t *)(uintptr_t)(page + 0x80);   /* BOTW_PHYS_TICK_TABLE */
+    _Static_assert(BOTW_PHYS_TICK_TABLE == 0x80, "data page +0x80 is the Havok deactivation tick table");
+    for (size_t i = 0; i < BOTW_PHYS_WORLDS * sizeof(BotwPhysTickSlot); i++)
+        if (slot_mem[i]) runtime_fail("phys deactivation data-page table not empty");
+
+    g_botw_phys_step_data = frame_step_data;
+    g_botw_phys_table = (BotwPhysTickSlot *)(uintptr_t)(page + 0x80);
+    botw_phys_tick_reset();
+    g_botw_phys_tick_fn = runtime_hle_wrap_named((void *)botw_phys_tick, "botw_phys_tick");
+    const uint64_t tramp = (uintptr_t)botw_phys_tick_trampoline;
+
+    const uint32_t world_sites[2] = {WORLD_ST, WORLD_MT};
+    const uint64_t world_stubs[2] = {stub + 0x00u, stub + 0x30u};
+    for (int s = 0; s < 2; s++) {
+        uint32_t cbnz_w; memcpy(&cbnz_w, m->base + world_sites[s] + 0x3cu, 4);
+        uint64_t skip = decode_cbnz_w9(cbnz_w, world_sites[s] + 0x3cu);
+        const uint64_t v = world_stubs[s];
+        const uint32_t veneer[10] = {
+            0xa9bf7bf0u,                                 /* stp  x16, x30, [sp, #-16]! */
+            0x580000f0u,                                 /* ldr  x16, .+28 */
+            0xd63f0200u,                                 /* blr  x16 */
+            0xa8c17bf0u,                                 /* ldp  x16, x30, [sp], #16 */
+            0x35000049u,                                 /* cbnz w9, .+8 */
+            branch_to(v + 20, skip),                     /* b    <skip> */
+            0x394fbd0au,                                 /* ldrb w10, [x8, #0x3ef] */
+            branch_to(v + 28, world_sites[s] + 4),       /* b    <site + 4> */
+            (uint32_t)tramp,
+            (uint32_t)(tramp >> 32),
+        };
+        put_words(m, v, veneer, 10, "phys deactivation world veneer");
+        put_word(m, world_sites[s], branch_to(world_sites[s], v), "phys deactivation world");
+    }
+
+    const struct { uint32_t site, orig_ldrb; uint64_t v; } body_sites[2] = {
+        {BODY_FREE, 0x39403688u, stub + 0x60u},
+        {BODY_CONSTR, 0x39403748u, stub + 0xb0u},
+    };
+    for (int s = 0; s < 2; s++) {
+        uint32_t cbnz_w; memcpy(&cbnz_w, m->base + body_sites[s].site + 0x10u, 4);
+        uint64_t skip = decode_cbnz_w9(cbnz_w, body_sites[s].site + 0x10u);
+        uint32_t info; memcpy(&info, m->base + body_sites[s].site + 0xc0u, 4);
+        if ((info & 0xffe00c1fu) != 0xf840000du && (info & 0xffc0001fu) != 0xf940000du) {
+            fprintf(stderr, "[botw] phys deactivation main+%#x: unexpected solver-info load %08x\n",
+                    body_sites[s].site + 0xc0u, info);
+            runtime_fail("Havok deactivation pacing requires the 1.9.0 solver-info load");
+        }
+        const uint32_t load_x8 = (info & ~0x1fu) | 8u;   /* ldur/ldr x8, [x29/sp, #...] */
+        const uint64_t v = body_sites[s].v;
+        const uint32_t veneer[20] = {
+            load_x8,                                     /* ldur/ldr x8, [x29/sp, #...] (hkpSolverInfo *) */
+            0xa9bf2feau,                                 /* stp  x10, x11, [sp, #-16]! */
+            adrp_reg(9, (uintptr_t)m->base + v + 8, page),
+            0x91020129u,                                 /* add  x9, x9, #0x80 (BOTW_PHYS_TICK_TABLE) */
+            0x5280010bu,                                 /* mov  w11, #8       (BOTW_PHYS_WORLDS) */
+            0xf940012au,                                 /* loop: ldr x10, [x9] */
+            0xb400016au,                                 /* cbz  x10, run_check (+44) */
+            0xcb08014au,                                 /* sub  x10, x10, x8 */
+            0xb40000aau,                                 /* cbz  x10, found     (+20) */
+            0x91004129u,                                 /* add  x9, x9, #16 */
+            0x5100056bu,                                 /* sub  w11, w11, #1 */
+            0x35ffff4bu,                                 /* cbnz w11, loop      (-24) */
+            0x14000005u,                                 /* b    run_check      (+20) */
+            0xb940092au,                                 /* found: ldr w10, [x9, #8] */
+            0x3500006au,                                 /* cbnz w10, run_check (+12) */
+            0xa8c12feau,                                 /* ldp  x10, x11, [sp], #16 */
+            branch_to(v + 64, skip),                     /* b    <skip> */
+            0xa8c12feau,                                 /* run_check: ldp x10, x11, [sp], #16 */
+            body_sites[s].orig_ldrb,                     /* ldrb w8, [x20/x26, #0xd] */
+            branch_to(v + 76, body_sites[s].site + 4),   /* b    <site + 4> */
+        };
+        put_words(m, v, veneer, 20, "phys deactivation body veneer");
+        put_word(m, body_sites[s].site, branch_to(body_sites[s].site, v), "phys deactivation body");
+    }
+    fprintf(stderr, "[botw] Havok deactivation paced at 30 fps console steps, slow-body damping and sleep speed scaled to the step (veneers +%#llx..+%#llx; TOTK_PHYS_TICK=0: as shipped)\n",
+            (unsigned long long)stub, (unsigned long long)(stub + total));
+}
 static void patch_realtime(Module *m) {
     uint64_t data_off = (m->file_size + 0x3fff) & ~0x3fffULL;
     if (data_off + 0x4000 != m->size || data_off & 0xfff) runtime_fail("real-time frame-step page layout");
@@ -680,6 +954,10 @@ static void patch_realtime(Module *m) {
     patch_arrow_gravity(m, page, ((m->text_end + 15) & ~15ULL) + 104);   /* after the camera blend veneer (+80, 6 words), before the view stubs (+128 ..) and the sensor caves (+0xc8 .. +0x374) */
     if (!vr_labo_enabled()) patch_sound_frame(m, page, ((m->text_end + 15) & ~15ULL) + 144);   /* past the LOD stub (+128, 4 words), in the room of zeldaVR's camera veneer (+128 .. +200) */
     else fprintf(stderr, "[botw] the sound's frame at least a 60 fps frame, as shipped (VR labo: its camera veneer holds the padding the sound veneer needs)\n");
+    /* the text padding is full (sensor caves +0xc8..+0x374): the physics and emitter veneers go to the patch area's tail,
+       after the font typing (+0) and UI capture (+96) stubs */
+    patch_phys_tick(m, page, ((m->file_size + 15) & ~15ULL) + 256);
+    patch_emit_wait(m, page, ((m->file_size + 15) & ~15ULL) + 512);
 }
 #endif
 /* Diagnostics (TOTK_JQ_CHECK=1): random crashes look like one job run twice (two threads in the same skinning job, a list
@@ -2736,6 +3014,18 @@ int runtime_output_mode_set(int mode) {
     }
     fprintf(stderr, "[botw] picture: %s\n", mode == OUTPUT_MODE_NATIVE_5K ? "native 5K" : mode == OUTPUT_MODE_4K_TO_5K_METALFX ? "4K, MetalFX to 5K" : mode == OUTPUT_MODE_NATIVE_4K ? "native 4K" : mode == OUTPUT_MODE_NATIVE ? "native" : mode == OUTPUT_MODE_NATIVE_METALFX ? "native 2K, MetalFX to the window" : mode == OUTPUT_MODE_720P_METALFX ? "720p, MetalFX to the window" : mode == OUTPUT_MODE_720P ? "720p" :
             mode == OUTPUT_MODE_METALFX ? "MetalFX 2K" : "off (1080p)");
+    return 1;
+}
+/* The settings panel's 自适应窗口分辨率 (user 2026-12-08, "画面跟着窗口大小渲染"): the canvas at the window's size (the panel
+   picks a 16:9 w x h that fits the window and the largest canvas of this start), MetalFX off. Docked only, not in VR. */
+int runtime_output_canvas_max(unsigned *w, unsigned *h) { if (g_out_vr || !output_switchable()) return 0; *w = g_out_w; *h = g_out_h; return 1; }
+int runtime_output_canvas_set(unsigned w, unsigned h) {
+    extern void dm_gfx_set_flag(const char *name, int value);
+    if (g_out_vr || !output_switchable() || w < 640 || h < 360 || w > g_out_w || h > g_out_h) return 0;
+    dm_gfx_set_flag("mfx_output", 0); dm_gfx_set_flag("mfx_upscale", 0);
+    out_4k_mfx = 0; dm_gfx_set_flag("mfx_target", 0);
+    if (runtime_output_size_current() != (w | (uint64_t)h << 32)) output_switch(w, h);
+    fprintf(stderr, "[botw] picture: the window's size, %ux%u\n", w, h);
     return 1;
 }
 /* Key 4 (runtime/input.c): ultrawide on / off (TOTK_ASPECT, default 21:9; also 32:9, 3440x1440 or 2.39; TOTK_ASPECT set

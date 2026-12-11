@@ -3,12 +3,13 @@
 
     cd games/ori
     python3.14 scripts/build_ori.py --game <card image or base game> -k <prod.keys> [--update <1.0.1 update.nsp>]
-                                    [--firmware <NCA folder>] [--out <folder>]
+                                    [--firmware <NCA folder> | --shared-fonts <fonts folder>] [--out <folder>]
 
 Steps (a second run reuses every finished one):
   1. code: the 1.0.1 ExeFS (from the card image, which holds the update, or from --update), checked against
      assets/expected-v101.json (hashes only), then every module rewritten for Apple silicon (third_party/d2r)
-  2. data: the RomFS merged with the update, the system shared fonts (from the XCI, or --firmware for an NSP)
+  2. data: the RomFS merged with the update, the system shared fonts (from the XCI, or --firmware / --shared-fonts for an
+     NSP)
   3. runtime: make runtime (the native host, the NVN-on-Metal layer, the shader translator and SPIRV-Cross)
   4. app: "Ori and the Blind Forest.app" next to the game file (or in --out), which carries everything it runs with
 Game data stays in this folder (extracted/, rewritten/, build/: git ignores them) and in the app; never share either.
@@ -23,6 +24,7 @@ TITLE = '010061D00DB74000'
 V = 'v101'
 EXPECTED = json.loads((ORI / 'assets/expected-v101.json').read_text())
 APP_NAME = 'Ori and the Blind Forest'
+BUNDLE_ID = 'org.macnativegames.ori'
 DATA = Path.home() / 'Library/Application Support/MacNativeGames/Ori'
 
 
@@ -82,8 +84,9 @@ def stale_rewrite():
 
 # What the app carries, from this folder: the runtime and its translator tools (found next to the executable,
 # build/..), the rewritten code, the game data, main's ExeFS (TOTK_PCHTXT) and the fonts.
+ROMFS = f'extracted/{V}/romfs'
 APP_PARTS = ('build/ori-native', 'build/shader-service', 'build/spirv-cross/spirv-cross', f'rewritten/{V}',
-             f'extracted/{V}/romfs', f'extracted/{V}/exefs', 'extracted/firmware/shared-fonts')
+             ROMFS, f'extracted/{V}/exefs', 'extracted/firmware/shared-fonts')
 TITLE_ROWS = 1000   # warm-list rows the first frame waits for: the start, the title screen and its menu
 SEED_FILE = re.compile(r'^(?:[0-9a-f]{64}\.variants|[0-9a-f]{64}-[0-9a-f]{12}_b\.(?:metal|json|metallib))$')   # totk_shader_seed.h
 
@@ -151,13 +154,69 @@ def make_shader_libs(seed, cache, out):
     return len(libs)
 
 
-def make_app(app, icon, version):
+def take_fonts(folder):
+    """--shared-fonts: a verified font folder (an earlier build's, or MNG Launcher's open-source fonts) as this build's
+    extracted/firmware/shared-fonts, the six rows scripts/prepare_shared_fonts.py checks; kept when it is the same."""
+    fonts = ORI / 'extracted/firmware/shared-fonts'
+    try:
+        manifest = json.loads((folder / 'manifest.json').read_text())
+        rows = manifest['fonts']
+        ok = manifest.get('status') == 'pass' and [f['type'] for f in rows] == list(range(6)) and all(
+            (folder / f"{f['type']}-{f['name']}.bfttf").stat().st_size == f['bfttf_bytes'] == f['font_bytes'] + 8
+            for f in rows)
+    except (OSError, ValueError, KeyError, TypeError):
+        ok = False
+    if not ok:
+        raise BuildError(f'{folder} is not a verified shared-fonts folder (manifest.json and its six .bfttf files)')
+    if (fonts / 'manifest.json').is_file() and (fonts / 'manifest.json').read_bytes() == (folder / 'manifest.json').read_bytes():
+        return
+    say('2/4 data: taking the system shared fonts from ' + str(folder))
+    shutil.rmtree(fonts, ignore_errors=True)
+    fonts.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(folder, fonts)
+
+
+def update_record(record):
+    """What made the app (--record-repo, --record-work, --record-python; build_app.record_update_source's keys), for MNG
+    Launcher: a rebuild reuses the work folder the app records (games/ori/build.py runs this script in a copy there)."""
+    repo, work, python = record
+    if not work:
+        return {}
+    return {'MNGSourceRepo': str(repo or ORI.parents[1]), 'MNGWorkFolder': str(Path(work).resolve()),
+            'MNGBuildPython': str(python or sys.executable)}
+
+
+def port_app(repo):
+    """The repository's tools/port_app.game_data: the checkout --record-repo names (games/ori/build.py runs this script in
+    a copy in the work folder), else the one this folder is in."""
+    for root in (repo, ORI.parents[1]):
+        if root and (Path(root) / 'tools/port_app/game_data.py').is_file():
+            if str(root) not in sys.path:
+                sys.path.insert(0, str(root))
+            from tools.port_app import game_data
+            return game_data
+    raise BuildError('no tools/port_app beside this folder: run games/ori/build.py, or this script in the checkout')
+
+
+def make_app(app, icon, version, record=(None, None, None)):
     if app.exists():
         shutil.rmtree(app)
     game = app / 'Contents/Resources/game'
     for part in APP_PARTS:
         (game / part).parent.mkdir(parents=True, exist_ok=True)
+        if part == ROMFS:   # all but the image, which goes to its GameData bundle below
+            (game / part).mkdir()
+            for f in sorted((ORI / part).iterdir()):
+                if f.name != 'romfs.bin':
+                    clone(f, game / part / f.name)
+            continue
         clone(ORI / part, game / part)
+    # The RomFS image as Tears of the Kingdom's app carries it (build_app.data_bundle; user 2026-12-09: "统一 以后 不要问我 必须和
+    # 塞尔达 统一！！！"): a bundle of its own, Contents/Helpers/GameData-<version>.bundle, signed once here and kept while the
+    # image is the same, opened through the link romfs/romfs.bin; the app's seal records only the bundle's signature, so a
+    # packaging no longer hashes the image (tools/port_app/game_data.py). Its SHA-256 is its index's, the one
+    # scripts/prepare_romfs_backend.py builds into the runtime.
+    port_app(record[0]).carry(app, ORI / ROMFS, game / ROMFS / 'romfs.bin', version, BUNDLE_ID, ORI, logs=ORI / 'build/logs')
     cache = DATA / 'shader-cache'
     if cache.is_dir():
         shaders, pipelines = make_seed(cache, [DATA / 'profile/pso_user.tsv', cache / 'pso_collected.tsv'], game / 'build/shader-seed')
@@ -165,10 +224,10 @@ def make_app(app, icon, version):
         libs = make_shader_libs(game / 'build/shader-seed', ORI / 'build/shader-libs-cache', game / 'build/shader-libs')
         if libs: say(f'4/4 app: {libs} shaders compiled for the GPU go into the app')
     (app / 'Contents/MacOS').mkdir(parents=True)
-    info = {'CFBundleExecutable': 'game', 'CFBundleIdentifier': 'org.macnativegames.ori', 'CFBundleName': APP_NAME,
+    info = {'CFBundleExecutable': 'game', 'CFBundleIdentifier': BUNDLE_ID, 'CFBundleName': APP_NAME,
             'CFBundleDisplayName': APP_NAME, 'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': version,
             'LSMinimumSystemVersion': '26.0', 'NSHighResolutionCapable': True,
-            'LSApplicationCategoryType': 'public.app-category.action-games'}
+            'LSApplicationCategoryType': 'public.app-category.action-games', **update_record(record)}
     if icon.exists():
         shutil.copy(icon, app / 'Contents/Resources/AppIcon.icns')
         info['CFBundleIconFile'] = 'AppIcon'
@@ -183,7 +242,9 @@ def make_app(app, icon, version):
         f'[ -f {log} ] && mv -f {log} {log.replace(".log", ".previous.log")}',
         f'export TOTK_SLOT_OWNER=user TOTK_PROFILE_DIR={data}/profile TOTK_SHADER_CACHE={data}/shader-cache TOTK_ROMFS_PATCHES=0',
         # nothing is written inside the app: its signature stays sealed, and it runs from a read-only place too
-        f'export TOTK_GAME_SLOT_DIR={data}/game-slot TOTK_SHARED_FONTS="$PWD/extracted/firmware/shared-fonts"',
+        # the RomFS proof too (runtime/romfs.c; Tears of the Kingdom's launcher sets it, shared/app/app_launcher.h): it was
+        # written beside the image, inside the signed app
+        f'export TOTK_GAME_SLOT_DIR={data}/game-slot TOTK_ROMFS_PROOF_DIR={data} TOTK_SHARED_FONTS="$PWD/extracted/firmware/shared-fonts"',
         'export TOTK_GPU_ALLOW_SUBMIT=1 TOTK_GPU_WIDEN=1 TOTK_GPU_BLOCKRT=1 TOTK_GPU_MIDCLEAR=1 TOTK_GPU_BUDGET_MB=8000',
         # Unity renders 1920x1080 docked whatever the window; MetalFX scales it to the window (0 = bilinear)
         'export TOTK_MFX_UPSCALE="${TOTK_MFX_UPSCALE:-1}" TOTK_MFX_OUTPUT="${TOTK_MFX_OUTPUT:-1}"',
@@ -191,8 +252,11 @@ def make_app(app, icon, version):
     launcher = app / 'Contents/MacOS/game'
     launcher.write_text(script)
     launcher.chmod(0o755)
-    say('4/4 app: signing the app (macOS hashes the game data once)')
-    subprocess.run(['codesign', '--force', '--sign', '-', app], check=True, capture_output=True)
+    say('4/4 app: signing the app')
+    # the bundle ID as the designated requirement (build_app.sign_app): macOS keeps the player's "removable volume" answer
+    # across builds, which an ad hoc signature's code hash does not (tests/test_app_signature_requirement.py)
+    subprocess.run(['codesign', '--force', '--sign', '-', f'-r=designated => identifier "{BUNDLE_ID}"', app], check=True,
+                   capture_output=True)
 
 
 def main(argv):
@@ -200,16 +264,21 @@ def main(argv):
     ap.add_argument('--game', type=Path, required=True, help='the card image (XCI, holding 1.0.1) or the base game')
     ap.add_argument('-k', '--keys', type=Path, required=True, help='prod.keys from your own Switch')
     ap.add_argument('--update', type=Path, help='the 1.0.1 update (NSP), when the game file does not hold it')
-    ap.add_argument('--firmware', type=Path, help='unpacked firmware NCA folder for the system fonts (an NSP, or a card without a system update)')
+    fonts = ap.add_mutually_exclusive_group()
+    fonts.add_argument('--firmware', type=Path, help='unpacked firmware NCA folder for the system fonts (an NSP, or a card without a system update)')
+    fonts.add_argument('--shared-fonts', type=Path, help='a verified shared-fonts folder (manifest.json and six .bfttf), in place of --firmware')
     ap.add_argument('--out', type=Path, help='folder for the app (default: next to the game file)')
+    ap.add_argument('--record-repo', type=Path, help=argparse.SUPPRESS)     # games/ori/build.py: the checkout,
+    ap.add_argument('--record-work', type=Path, help=argparse.SUPPRESS)     # the work folder and the build's Python
+    ap.add_argument('--record-python', type=Path, help=argparse.SUPPRESS)   # recorded in Info.plist (update_record)
     a = ap.parse_args(argv)
     game, keys = a.game.expanduser().resolve(), a.keys.expanduser().resolve()
     update = a.update.expanduser().resolve() if a.update else None
     for path in (game, keys, update):
         if path and not path.is_file():
             raise BuildError(f'no such file: {path}')
-    if not a.firmware and game.suffix.lower() != '.xci':
-        raise BuildError('an NSP has no system fonts: give --firmware <unpacked firmware NCA folder>')
+    if not a.firmware and not a.shared_fonts and game.suffix.lower() != '.xci':
+        raise BuildError('an NSP has no system fonts: give --firmware <unpacked firmware NCA folder> or --shared-fonts <a verified font folder>')
     py = venv()
     if Path(sys.prefix).resolve() != (ORI / '.venv').resolve():
         os.execv(py, [str(py), __file__, *argv])   # this script, with the packages
@@ -244,6 +313,8 @@ def main(argv):
         run([py, 'scripts/extract_update_romfs.py', game, source, '--keys', keys, '--hactool', 'tooling/hactool/hactool',
              '--output', romfs], logs / 'extract_romfs.log')
     fonts = ORI / 'extracted/firmware/shared-fonts'
+    if a.shared_fonts:
+        take_fonts(a.shared_fonts.expanduser().resolve())
     if not (fonts / 'manifest.json').exists():
         say('2/4 data: extracting the system shared fonts')
         shutil.rmtree(fonts, ignore_errors=True)
@@ -268,7 +339,7 @@ def main(argv):
 
     app = (a.out.expanduser().resolve() if a.out else game.parent) / f'{APP_NAME}.app'
     say(f'4/4 app: assembling {app}')
-    make_app(app, icon, EXPECTED['version'])
+    make_app(app, icon, EXPECTED['version'], (a.record_repo, a.record_work, a.record_python))
     say(f'done in {(time.time() - t0) / 60:.0f} min: {app}')
 
 

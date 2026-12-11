@@ -96,6 +96,8 @@ class Page(unittest.TestCase):
 
     def test_rows_in_the_order_of_143(self):
         rows = branch(PAGE, 'settings_effect_rows(void) {', '\n}\n')
+        lut = branch(rows, ' NSString *lut=', '#endif')                     # ours, not 1.4.3's: the test below
+        rows = rows.replace(lut, '')
         titles = re.findall(r'settings_text\("[^"]*","([^"]+)"\)|(settings_botw_(?:fov|shadow|dof)_row\(\)|settings_botw_distance_row\([01]\))', rows)
         self.assertEqual([a or b for a, b in titles][1:12],                # [0] is "Not in this version"
                          ['settings_botw_fov_row()', 'settings_botw_distance_row(1)', 'settings_botw_distance_row(0)',
@@ -131,6 +133,16 @@ class Page(unittest.TestCase):
                      'runtime_far_available()&&!runtime_far_scale_locked()){runtime_far_scale_set(1);runtime_setting_remove("graphics-far.txt");}',
                      'runtime_dof_available()){runtime_dof_set(1);runtime_setting_remove("graphics-dof.txt");}'):
             self.assertIn(call, reset)
+
+    def test_the_colour_filter_is_the_first_row(self):
+        # User 2026-12-11: "放在第一行". Both rows (a filter file, none) go before the rows added so far.
+        rows = branch(PAGE, 'settings_effect_rows(void) {', '\n}\n')
+        lut = branch(rows, ' NSString *lut=', '#endif')
+        self.assertIn('Colour filter (color-filter.cube)', lut)
+        self.assertEqual(lut.count('[rows insertObject:'), 2)
+        self.assertEqual(lut.count(' atIndex:0];'), 2)
+        self.assertEqual(rows.count('atIndex:0]'), 2)                       # nothing later is put above it
+        self.assertIn('dm_gfx_lut_set(0);', branch(PAGE, 'static void settings_botw_effects_reset(void) {', '\n}\n'))
 
     def test_the_file_is_143s(self):
         self.assertEqual(PAGE.count('runtime_setting_save("graphics-effects.txt",n?line:"none","effects");'), 1)

@@ -17,9 +17,17 @@
 #include "bananza_display.h"
 #include "pokopia_display.h"
 
+#ifdef GAME_TOTK2
+/* Tears of the Kingdom NS2: the real-time frame step and the high-frame-rate fixes it needs (tk2_patches.h). */
+#include "tk2_patches.h"
+/* What the input file's "framestep" command (shared/runtime/input_file.h) and the present path (hle_nvn.c) call. */
+void runtime_frame_step_pin(double ms) { tk2_frame_step_pin(ms); }
+void runtime_frame_step_update(uint64_t now_ns) { tk2_frame_step_update(now_ns); }
+#else
 /* No frame-step patch: these are what the frontend and the frame lock call. */
 void runtime_frame_step_pin(double ms) { (void)ms; }
 void runtime_frame_step_update(uint64_t now_ns) { (void)now_ns; }
+#endif
 
 #if defined(GAME_DKB) || defined(GAME_POKOPIA)
 static pthread_once_t output_once=PTHREAD_ONCE_INIT;
@@ -69,6 +77,7 @@ static void output_initialize(void) {
 #endif
 }
 #endif
+#ifndef GAME_TOTK2   /* the NS2 Edition's resolution: tk2_canvas.h */
 int runtime_output_res(unsigned *w, unsigned *h) {
 #if defined(GAME_DKB) || defined(GAME_POKOPIA)
     pthread_once(&output_once,output_initialize);
@@ -78,7 +87,9 @@ int runtime_output_res(unsigned *w, unsigned *h) {
     (void)w; (void)h; return 0;
 #endif
 }
+#endif
 int runtime_render_res(unsigned *w, unsigned *h) { (void)w; (void)h; return 0; }   /* no larger scene size for the heaps (romfs.c) */
+#ifndef GAME_TOTK2
 uint64_t runtime_output_res_extra_bytes(void) {
 #ifdef GAME_DKB
     unsigned w,h;
@@ -95,6 +106,7 @@ uint64_t runtime_output_size_current(void) {
     return 1920ull|(1080ull<<32);
 #endif
 }
+#endif
 #if defined(GAME_DKB) || defined(GAME_POKOPIA)
 int runtime_output_size_set(unsigned w,unsigned h) {
     unsigned mw,mh;uint64_t *p=atomic_load(&output_page);
@@ -110,13 +122,22 @@ int runtime_output_size_set(unsigned w,unsigned h) {
 int runtime_output_res_toggle(void) { return 0; }
 int runtime_output_mode_cycle(void) { return 0; }
 int runtime_aspect_toggle(void) { return 0; }
-float runtime_aspect_now(void) { return 0; }
 int runtime_aspect_step(void) { return -1; }   /* the settings panel selects the ratio */
+#ifndef GAME_TOTK2   /* the NS2 Edition's aspect ratio: aspect_patch.h (tk2_patches.h patch_aspect) */
+float runtime_aspect_now(void) { return 0; }
 void runtime_aspect_view(double w, double h) { (void)w; (void)h; }
+#endif
+#ifndef GAME_TOTK2   /* the NS2 Edition's: tk2_canvas.h */
 int runtime_output_modes(void) { return 0; }
 int runtime_output_mode(void) { return OUTPUT_MODE_OFF; }
 int runtime_output_mode_set(int mode) { (void)mode; return 0; }
 int runtime_output_native(int mode, unsigned *w, unsigned *h) { (void)mode; (void)w; (void)h; return 0; }
+/* 自适应窗口分辨率 (runtime.h): no canvas of the window's size for a Switch 2 game; the settings window's call (settings_game.h,
+   compiled for every game but Bananza and Pokopia) finds none and leaves the picture as it is. */
+int runtime_output_canvas_max(unsigned *w, unsigned *h) { (void)w; (void)h; return 0; }
+int runtime_output_canvas_set(unsigned w, unsigned h) { (void)w; (void)h; return 0; }
+#endif
+#ifndef GAME_TOTK2
 int runtime_aspect_set_ratio(float r) {
 #if defined(GAME_DKB) || defined(GAME_POKOPIA)
     if(!isfinite(r)||r<0.5f||r>8)return 0;
@@ -145,6 +166,7 @@ float runtime_aspect_start(void) {
     return 0;
 #endif
 }
+#endif
 
 /* Exclusive loads with acquire (TOTK_EXCL_ACQUIRE=0: as shipped): every plain ldxr / ldxp that opens a real exclusive window
    (a store-exclusive on the same base register within 16 instructions) gets the acquire bit. Why: game_patches_wonder.c. */
@@ -356,6 +378,8 @@ void runtime_game_patches(Module *m) {
     patch_output_parameters(m);
 #elif defined(GAME_POKOPIA)
     patch_pokopia_display(m);
+#elif defined(GAME_TOTK2)
+    tk2_patches(m);
 #endif
     const char *a = getenv("TOTK_EXCL_ACQUIRE");
     if (TARGET_OS_IPHONE || getenv("TOTK_EXPORT_IOS") || !a || strcmp(a, "0")) {

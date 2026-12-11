@@ -157,6 +157,7 @@ class MakefileMinimum(unittest.TestCase):
                          'build/totk-native-botw160', 'build/totk-native-botw190', 'build/totk-native-dkb',
                          'build/totk-native-pkp'],
                 'oot': ['oot-native'], 'acnh': ['acnh-native'], 'eow': ['eow-native'], 'odyssey': ['odyssey-native'],
+                'mk8dx': ['mk8dx-native'],
                 'dread': ['dread-native', 'launcher'], 'tmnt': ['tmnt-native']}
         for game, names in want.items():
             variables, targets = make_database(game)
@@ -207,6 +208,9 @@ def run(cmd, log, cwd=None, env=None, quiet=True):
         if goal == 'runtime':
             work = Path(next(c for c in cmd if c.startswith('WORK=')).split('=', 1)[1])
             _cc(work / 'build/oot-native', env); _cc(work / 'build/pool-sources-list', env)
+        elif goal == 'binaries':
+            work = Path(next(c for c in cmd if c.startswith('WORK=')).split('=', 1)[1])
+            _cc(work / 'build/fefw-native', env); _cc(work / 'build/pool-sources-list', env)
         else:
             _cc(tree / goal, env)
     elif cmd[0] == 'codesign':
@@ -236,6 +240,7 @@ class PrebuiltPrograms(unittest.TestCase):
         self.source = self.tmp / 'source'
         (self.source / 'games/totk').mkdir(parents=True)
         (self.source / 'games/oot').mkdir(parents=True)
+        (self.source / 'games/fefw').mkdir(parents=True)
         (self.source / 'games/totk/runtime').mkdir()
         (self.source / '.mng-source-commit').write_text('0' * 40 + '\n')
         (self.source / 'build_app.py').write_text(FAKE_BUILD_APP)
@@ -392,7 +397,8 @@ class OfflineStoreBuilt(unittest.TestCase):
 
     def test_the_kept_store_on_this_mac_is_launcher_1_1_4s(self):
         """The store the private release tool passes (keep/launcher-release): exactly the record, minos 26.0, NEON."""
-        store = Path('/Volumes/开发/MacNativeGames-artifacts/keep/launcher-release/offline-store')
+        from local_paths import artifact
+        store = artifact('keep/launcher-release/offline-store')   # tests/local_paths.py
         if not store.is_dir():
             self.skipTest('not the release Mac')
         self.assertEqual(self.pack.built_problems(store / 'built'), [])

@@ -57,9 +57,10 @@ class MacApp(unittest.TestCase):
         for path in ('build/p5r-native', 'rewritten/local', 'romfs', 'fonts'):
             self.assertIn(f'"{path}"', launcher)
         for path in ("game / 'build/p5r-native'", "game / 'build/shader-service/totk_xlate'", "game / 'build/spirv-cross/spirv-cross'",
-                     "game / 'rewritten/local'", "game / 'romfs' / name", "(game / 'fonts').mkdir"):
+                     "game / 'rewritten/local'", "game / 'romfs' / name", "(game / 'fonts').mkdir",
+                     "game_data.place(helper, stage, game / 'romfs/romfs.bin')"):   # the image through its GameData bundle
             self.assertIn(path, assemble)
-        self.assertEqual(self.pkg.ROMFS_FILES, ('index.json', 'runtime-index.bin', 'romfs.bin'))
+        self.assertEqual(self.pkg.ROMFS_FILES, ('index.json', 'runtime-index.bin'))
 
     def test_an_unprepared_work_folder_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
@@ -95,7 +96,7 @@ class Safeguards(unittest.TestCase):
     def test_write_tracking_splits_overlapping_pools(self):
         for name in ('nvn_dirty.c', 'nvn_dirty.h'):
             self.assertEqual((NVN / name).resolve(), (ROOT / 'games/totk/third_party/d2r_gfx/gfx/nvn' / name).resolve())
-        self.assertRegex((NVN / 'nvn_dirty.c').read_text(), r'#if defined\(GAME_BOTW\) \|\| defined\(GAME_AOCX\) \|\| defined\(GAME_P5R\)\n#define NVN_DIRTY_SPLIT 1')
+        self.assertRegex((NVN / 'nvn_dirty.c').read_text(), r'#if [^\n]*defined\(GAME_P5R\)[^\n]*\n#define NVN_DIRTY_SPLIT 1')   # more games since (95267e72)
 
 
 if __name__ == '__main__':

@@ -71,7 +71,7 @@ class RecordedWorkFolder(unittest.TestCase):
             build_app.recorded_work_folder(app, 'TOTK_build', volumes=volumes, mounted=lambda folder: False)
 
     def test_a_work_folder_deleted_with_the_folder_it_was_in_is_made_again_when_its_disk_is_connected(self):
-        # 2026-11-25: /Volumes/mac-win/app/build/oot was deleted together with build/ while the disk stayed connected, and
+        # 2026-11-25: a work folder <drive>/app/build/oot was deleted together with build/ while the disk stayed connected, and
         # the Launcher's card said "cannot be updated now ... a disk that is not connected" (user: "为什么不能更新")
         volumes = self.base / 'Volumes'
         (volumes / 'mac-win/app').mkdir(parents=True)
@@ -112,9 +112,14 @@ class UpdatesUseIt(unittest.TestCase):
 
     def test_ocarina_of_time(self):
         source = (ROOT / 'update_runtime.py').read_text()
-        self.assertIn("build_app.recorded_work_folder(app, 'OcarinaOfTime_build')", source)
+        self.assertIn('build_app.recorded_work_folder(app, name)', source)
+        self.assertIn('build_app.recorded_work_folder(app, fallback_work)', source)
+        self.assertIn("'OcarinaOfTime_build'", source)
+        self.assertIn("'FortunesWeave_build'", source)
         oot = (ROOT / 'games/oot/build.py').read_text()
         self.assertNotIn("else app.parent/'OcarinaOfTime_build'", oot)
+        fefw = (ROOT / 'games/fefw/build.py').read_text()
+        self.assertNotIn("else app.parent/'FortunesWeave_build'", fefw)
 
 
 if __name__ == '__main__':

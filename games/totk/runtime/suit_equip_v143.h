@@ -124,8 +124,8 @@ static void suit_equip_install(Module *m) {
     const char *enabled = getenv("TOTK_SUIT_EQUIP");
     if ((enabled && !strcmp(enabled, "0")) || getenv("TOTK_EXPORT_IOS")) return;
     const size_t call = 0x2175174, equip = 0x20a1128;
-    const size_t stub = ((m->text_end + 15) & ~15ULL) + PAD_V143_SUIT;   /* text_padding_v143.h */
-    if (stub + PAD_V143_SUIT_LEN > m->ro_off) { fprintf(stderr, "[totk-mod] suit auto-equip: no veneer space, off\n"); return; }
+    const size_t stub = PAD_V143_BASE(m) + PAD_V143_SUIT;   /* text_padding_v143.h */
+    if (!PAD_V143_TAIL_FITS(m) || stub + PAD_V143_SUIT_LEN > PAD_V143_BASE(m) + PAD_V143_SIZE) { fprintf(stderr, "[totk-mod] suit auto-equip: no veneer space, off\n"); return; }
     uint32_t word, expected = 0x94000000u | ((uint32_t)(((int64_t)equip - (int64_t)call) / 4) & 0x03ffffff);
     memcpy(&word, m->base + call, sizeof word);
     if (word != expected) { fprintf(stderr, "[totk-mod] suit auto-equip: unexpected word at main+%#zx, off\n", call); return; }

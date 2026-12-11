@@ -84,8 +84,8 @@ static int ui_heap_install(Module *m, uint64_t extra) {
             return 0;
         }
     }
-    const uint64_t data = (m->file_size + 0x3fff) & ~0x3fffULL, stub = ((m->file_size + 15) & ~15ULL) + PL_T_UI_HEAP;
-    if (((UH_MOVK >> 5) & 0xffff) + (extra >> 16) > 0xffff || stub < m->patch_off || stub + PL_LEN_UI_HEAP > data - PL_TOP_DRS) {
+    const uint64_t stub = ((m->file_size + 15) & ~15ULL) + PL_T_UI_HEAP;
+    if (((UH_MOVK >> 5) & 0xffff) + (extra >> 16) > 0xffff || stub < m->patch_off || stub + PL_LEN_UI_HEAP > PAD_V143_BASE(m)) {
         fprintf(stderr, "[totk] 1.4.3 UI heap: +%llu KiB does not fit the patch; as shipped\n", (unsigned long long)(extra >> 10));
         return 0;
     }

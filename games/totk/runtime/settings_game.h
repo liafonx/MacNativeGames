@@ -4,7 +4,7 @@
    Display
      overlay              all / FPS + playtime / off               fps_overlay_set_hud_mode (gfx/nvn/fps_overlay.c)
      FPS graph            switch, default on                 fps-graph.txt above the game's folder (both games)
-     frame lock           off / 30 / 40 / 60 / 72 / 90 / 120  nvn_fps_lock_set (gfx/nvn/hle_nvn.c; user 2026-10-25 "锁帧")
+     frame lock           off / 30 / 40 / 45 / 60 / 72 / 90 / 120  nvn_fps_lock_set (gfx/nvn/hle_nvn.c; user 2026-10-25 "锁帧")
                                                              frame lock and frame interpolation exclude each other: picking
                                                              one turns the other off (user 2026-10-25, not to mislead)
      frame interpolation  off / 30+30 / 40+40 / 50+50 /      runtime flag mfx_interp (gfx/nvn/totk_mfx.m)
@@ -118,6 +118,39 @@
 #define SETTINGS_HAS_SHOTS 1
 #define SETTINGS_HAS_VR 1
 #define SETTINGS_HAS_TILT 1   /* tilt mode's two menus on the key bindings page, and no controller button for the panel (gamepad_game.h GAMEPAD_GAME_TILT) */
+#if defined(GAME_TOTK)
+/* Tears of the Kingdom: the 金手指 page (runtime/cheats.c runs Atmosphère cheat files) and the 角色替换 page (user
+   2026-12-04). 下载 fetches this build's file from MyNXCheats, the one public collection with 1.4.3's (277178B7DBA1B6D4,
+   72 cheats; switch-cheats-db has none); GameBanana's game 7617, categories Playable Characters and Models. */
+#define SETTINGS_HAS_CHEATS 1
+#define SETTINGS_CHEATS_SOURCE "https://raw.githubusercontent.com/Arch9SK7/MyNXCheats/main/The%%20Legend%%20Of%%20Zelda%%20Tears%%20Of%%20The%%20Kingdom/0100F2C0115B6000/cheats/%s.txt"
+#define SETTINGS_HAS_CHARACTERS 1
+#if defined(TOTK_GAME_V143) && !TARGET_OS_IPHONE
+#define SETTINGS_HAS_CLARITY 1   /* the 画面清晰度 page (settings_clarity.h; user 2026-12-05) */
+#define SETTINGS_HAS_BLUEPRINTS 1   /* the 蓝图 page (settings_blueprints.h; user 2026-12-05) */
+#define SETTINGS_HAS_MMD 1   /* the 换模型 page (mmd_tab.h; its tab hidden: SETTINGS_SHOW_MMD) */
+#endif
+#define SETTINGS_GAMEBANANA_GAME 7617
+#define SETTINGS_GAMEBANANA_CHARACTERS 36350
+#define SETTINGS_GAMEBANANA_MODELS 22388
+#elif defined(GAME_BOTW)
+/* Breath of the Wild 1.6.0 and 1.9.0: the same two pages (user 2026-12-05: "旷野 也是同样要求"). No public collection
+   with 1.9.0's file serves it without an account but banwe1/Switch1-cheats ("金手指 AI整理/cheats/塞尔达传说旷野之息_美版v<version>_
+   金手指_01007EF00011E000_<build id>.txt", names already in Chinese: 1.9.0 CD57B23FA4BBAD65 41 cheats, 1.6.0 8E9978D50BDD20B4;
+   MyNXCheats has no Breath of the Wild, switch-cheats-db only 1.5.0 / 1.6.0, CheatSlips wants an API token); the path
+   percent-encoded, every % doubled for the format. GameBanana's game 6386 (the Switch one; 5866 is Wii U): Skins > Link
+   (10051) for the characters, the whole of Skins (10047: armor, weapons, horses, enemies) for the models. */
+#define SETTINGS_HAS_CHEATS 1
+#ifdef GAME_BOTW190
+#define SETTINGS_CHEATS_SOURCE "https://raw.githubusercontent.com/banwe1/Switch1-cheats/main/%%E9%%87%%91%%E6%%89%%8B%%E6%%8C%%87%%20AI%%E6%%95%%B4%%E7%%90%%86/cheats/%%E5%%A1%%9E%%E5%%B0%%94%%E8%%BE%%BE%%E4%%BC%%A0%%E8%%AF%%B4%%E6%%97%%B7%%E9%%87%%8E%%E4%%B9%%8B%%E6%%81%%AF_%%E7%%BE%%8E%%E7%%89%%88v1.9.0_%%E9%%87%%91%%E6%%89%%8B%%E6%%8C%%87_01007EF00011E000_%s.txt"
+#else
+#define SETTINGS_CHEATS_SOURCE "https://raw.githubusercontent.com/banwe1/Switch1-cheats/main/%%E9%%87%%91%%E6%%89%%8B%%E6%%8C%%87%%20AI%%E6%%95%%B4%%E7%%90%%86/cheats/%%E5%%A1%%9E%%E5%%B0%%94%%E8%%BE%%BE%%E4%%BC%%A0%%E8%%AF%%B4%%E6%%97%%B7%%E9%%87%%8E%%E4%%B9%%8B%%E6%%81%%AF_%%E7%%BE%%8E%%E7%%89%%88v1.6.0_%%E9%%87%%91%%E6%%89%%8B%%E6%%8C%%87_01007EF00011E000_%s.txt"
+#endif
+#define SETTINGS_HAS_CHARACTERS 1
+#define SETTINGS_GAMEBANANA_GAME 6386
+#define SETTINGS_GAMEBANANA_CHARACTERS 10051
+#define SETTINGS_GAMEBANANA_MODELS 10047
+#endif
 #if defined(TOTK_GAME_V143) || defined(GAME_BOTW190) || defined(GAME_BOTW160)
 #define SETTINGS_HAS_AA_ROWS 1   /* the effects page's quality row follows the method (settings_aa_rebuild, part 2) */
 #endif
@@ -241,9 +274,67 @@ static void settings_window_for(int mode) {
  else if(mode==OUTPUT_MODE_NATIVE_5K||mode==OUTPUT_MODE_4K_TO_5K_METALFX){w=5120;h=2880;}
  else if(mode==OUTPUT_MODE_720P){w=1280;h=720;}
  else if((mode==OUTPUT_MODE_NATIVE||mode==OUTPUT_MODE_NATIVE_SCREEN)&&!runtime_output_native(mode,&w,&h)){w=1920;h=1080;}
+ else if(mode==OUTPUT_MODE_OFF&&!runtime_output_native(mode,&w,&h)){w=1920;h=1080;}   /* the game's own canvas where it has one (tk2_canvas.h) */
  double ratio=runtime_aspect_ratio()>0?runtime_aspect_ratio():(double)w/h;
  settings_window_size(w,h,ratio);
 }
+
+/* 自适应窗口分辨率 (user 2026-12-08: "添加一个新的 可以打开和关闭 叫自适应窗口分辨率", picked "画面跟着窗口大小渲染"; then
+   "有黑边 比例也要自适应"): on, the picture takes the window's shape and size. The aspect ratio is the window's (the game
+   keeps its 16:9 canvas with the camera at that ratio and the present widens it over the window, as the Aspect ratio row
+   does: runtime_aspect_set_ratio), so there are no bars; the canvas is the 16:9 size that covers the window's pixels both
+   ways (no axis upscaled), at most this start's swapchain; MetalFX is off. Resolution and Aspect ratio are greyed. A resize
+   applies once the window has stayed put for half a second (each new canvas makes the game lay out its targets again).
+   Off: the Resolution row's pick and the saved aspect ratio again. graphics-window-res.txt keeps on / off. */
+#if !defined(GAME_DKB) && !defined(GAME_POKOPIA)
+static int settingsWindowRes;
+static int settingsPendingWindowRes;   /* on at start: applied once the output patches are in (settings_restore_ready) */
+static unsigned settingsWindowResGen;
+/* The canvas for a window of pw x ph pixels: 16:9 and a multiple of 32 x 18, as large as the window both ways once the
+   present has widened or narrowed it to the window's shape, at most the swapchain. 0 below 640x360 or before the output
+   patches are in. */
+static int settings_window_res_fit(double pw,double ph,unsigned *w,unsigned *h){
+ unsigned mw=0,mh=0;if(!runtime_output_canvas_max(&mw,&mh)||!mw||!mh||!(pw>=1)||!(ph>=1))return 0;
+ double fh=fmin(fmax(ph,pw*9.0/16),fmin((double)mh,mw*9.0/16));
+ unsigned u=(unsigned)floor(fh/18+1e-3);if(u<20)return 0;
+ *w=u*32;*h=u*18;return 1;
+}
+/* The window's pixels: the drawable (front_sync_drawable), or the content view at the backing scale before it has one. */
+static CGSize settings_window_px(void){
+ if(metalLayer&&metalLayer.drawableSize.width>0)return metalLayer.drawableSize;
+ NSView *v=window.contentView;CGFloat s=window.backingScaleFactor>0?window.backingScaleFactor:1;
+ return v?CGSizeMake(round(v.bounds.size.width*s),round(v.bounds.size.height*s)):CGSizeZero;
+}
+static void settings_window_res_apply(void){
+ if(!settingsWindowRes||!window)return;
+ CGSize px=settings_window_px();unsigned w,h;
+ if(px.width>=1&&px.height>=1&&runtime_aspect_ratio()>0){   /* the window's shape, not saved as the Aspect ratio row's pick */
+  float r=(float)fmin(8,fmax(0.5,px.width/px.height));
+  if(fabsf(runtime_aspect_ratio()-r)>1e-3f)runtime_aspect_set_ratio(r);
+ }
+ if(!settings_window_res_fit(px.width,px.height,&w,&h))return;
+ if(runtime_output_size_current()==((uint64_t)h<<32|w))return;
+ if(runtime_output_canvas_set(w,h))fprintf(stderr,"[totk] settings: 自适应窗口分辨率, canvas %ux%u for the window %.0fx%.0f\n",w,h,px.width,px.height);
+}
+/* frontend.m front_sync_drawable: the window's pixels changed. */
+static void settings_window_res_view(void){
+ if(!settingsWindowRes)return;
+ unsigned g=++settingsWindowResGen;
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,500*NSEC_PER_MSEC),dispatch_get_main_queue(),^{if(g==settingsWindowResGen)settings_window_res_apply();});
+}
+static void settings_window_res_set(int on){
+ settingsWindowRes=on!=0;settingsPendingWindowRes=0;
+ runtime_setting_save("graphics-window-res.txt",settingsWindowRes?"on":"off","window resolution");
+ if(settingsWindowRes){settings_window_res_apply();return;}
+ char word[32];float ratio=16.0f/9;   /* the saved aspect ratio (settings_restore_begin's reading), else the game's own */
+ if(runtime_setting_word("graphics-aspect.txt",word,sizeof word)){char *end;float r=strtof(word,&end);if(end!=word&&isfinite(r)&&r>=0.5f&&r<=8)ratio=r;}
+ if(runtime_aspect_ratio()>0)runtime_aspect_set_ratio(ratio);
+ int v;if(settings_read_int("graphics-output.txt",&v)&&v>=0&&v<=OUTPUT_MODE_LAST&&runtime_output_mode_set(v)){settings_window_for(v);return;}
+ if(runtime_output_mode_set(OUTPUT_MODE_OFF))settings_window_for(OUTPUT_MODE_OFF);   /* no pick saved: 1080p */
+}
+#else
+static void settings_window_res_view(void){}
+#endif
 
 /* Settings live alongside controls.txt. Restore the graphics switches before the guest starts; output and aspect
    patches become available later, so restore those on the main thread when the guest has installed them. */
@@ -341,6 +432,15 @@ static void settings_restore_begin(void) {
 #endif
     (!output||!*output||!strcmp(output,"auto"))&&!getenv("TOTK_MFX_OUTPUT")&&!getenv("TOTK_MFX_UPSCALE")&&
     settings_read_int("graphics-output.txt",&v)&&v<=OUTPUT_MODE_LAST){settingsPendingOutput=v;settingsMfxTarget=settings_mfx_target_read();}
+#if !defined(GAME_DKB) && !defined(GAME_POKOPIA)
+ if(
+#if defined(GAME_BOTW160)
+    !vr_enabled()&&
+#endif
+    (!output||!*output||!strcmp(output,"auto"))&&runtime_setting_word("graphics-window-res.txt",word,sizeof word)&&!strncmp(word,"on",2)){
+  settingsWindowRes=1;settingsPendingWindowRes=1;settingsPendingOutput=-1;settingsPendingAspect=0;   /* the window decides, not the saved picks */
+ }
+#endif
  if(
 #if defined(GAME_BOTW160)
     !vr_enabled()&&
@@ -349,6 +449,9 @@ static void settings_restore_begin(void) {
   char *end;float ratio=strtof(word,&end);while(*end==' '||*end=='\n'||*end=='\r'||*end=='\t')end++;
   if(end!=word&&!*end&&isfinite(ratio)&&ratio>=0.5f&&ratio<=8)settingsPendingAspect=ratio;
  }
+#if !defined(GAME_DKB) && !defined(GAME_POKOPIA)
+ if(settingsWindowRes)settingsPendingAspect=0;   /* 自适应窗口分辨率: the window's shape, not the saved ratio */
+#endif
 }
 #if !defined(GAME_DKB) && !defined(GAME_POKOPIA)
 static void settings_picture_rebuild(void);   /* part 2: the rows made again, the controller kept on its row */
@@ -373,11 +476,20 @@ static void settings_restore_ready(void) {
 #endif
   }
  }
+#if !defined(GAME_DKB) && !defined(GAME_POKOPIA)
+ if(settingsPendingWindowRes&&outputModes){settingsPendingWindowRes=0;settings_window_res_apply();}
+ if(settingsPendingOutput<0&&settingsPendingAspect<=0&&!settingsPendingWindowRes){[settingsRestoreTimer invalidate];settingsRestoreTimer=nil;}
+#else
  if(settingsPendingOutput<0&&settingsPendingAspect<=0){[settingsRestoreTimer invalidate];settingsRestoreTimer=nil;}
+#endif
 }
 static void settings_restore_start(void) {
  settings_restore_begin();
+#if !defined(GAME_DKB) && !defined(GAME_POKOPIA)
+ if(settingsPendingOutput<0&&settingsPendingAspect<=0&&!settingsPendingWindowRes)return;
+#else
  if(settingsPendingOutput<0&&settingsPendingAspect<=0)return;
+#endif
  settingsRestoreTimer=[NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t){(void)t;settings_restore_ready();}];
  [NSRunLoop.mainRunLoop addTimer:settingsRestoreTimer forMode:NSRunLoopCommonModes];
 }
@@ -578,7 +690,7 @@ static TOTKSettingRow *settings_ssao_row(void) {
 /* HDR / EDR (PR #1129, the RenoDX approach; Mac, TOTK 1.4.3 and Breath of the Wild 1.9.0): the switch and the game's brightness (its white in SDR-white
    units). hdr.txt holds on / off / auto (hdr_auto.h); each tone-mapping value its own hdr-<name>.txt (totk_hdr.h lists all thirteen; the
    others, peak (0: the display's headroom), UI white, exposure, ..., are set in their files; the page has no room). Off leaves every shader, pipeline and texture as without HDR (nvn_mtl.m keeps both compose shaders).
-   Frame interpolation shows SDR MetalFX frames, so turning HDR on turns it off (and picking it turns HDR off). */
+   Frame interpolation runs with it: MetalFX then makes HDR frames from the FP16 canvas (totk_mfx.m). */
 static TOTKSettingRow *settings_hdr_choice(int which,NSString *title,const int *milli,int n,NSString *(^text)(int)){
  int (^current)(void)=^int{return (int)lroundf(front_hdr_parameter(which)*1000);};
  NSMutableArray<NSNumber *> *values=[NSMutableArray array];for(int i=0;i<n;i++)[values addObject:@(milli[i])];
@@ -587,11 +699,9 @@ static TOTKSettingRow *settings_hdr_choice(int which,NSString *title,const int *
  return settings_row(title,choices,values,current,^(int v){front_hdr_parameter_save(which,v/1000.0f);});
 }
 static void settings_hdr_rows(NSMutableArray<TOTKSettingRow *> *rows){
- /* Off / Auto / On in this order: a controller stepping from Off reaches Auto without passing On, which turns frame
-    interpolation off. Auto keeps the interpolation choice: it runs wherever Auto leaves HDR off (hdr_auto.h). Picking
-    interpolation while HDR is on (On, or Auto on an HDR screen) turns HDR off, as before. */
+ /* Off / Auto / On in this order: Auto turns HDR on where the window's screen can show it (hdr_auto.h). Neither this row
+    nor frame interpolation changes the other: interpolation makes HDR frames when HDR is on. */
  [rows addObject:settings_row(settings_text("HDR / EDR","HDR / EDR"),@[settings_on_off(0),settings_text("自动（HDR 屏幕上开）","Auto (on an HDR screen)"),settings_on_off(1)],@[@(HDR_CHOICE_OFF),@(HDR_CHOICE_AUTO),@(HDR_CHOICE_ON)],^int{return front_hdr_choice();},^(int v){
-  if(v==HDR_CHOICE_ON&&mfx_requested()!=MFX_OFF){dm_gfx_set_flag("mfx_interp",MFX_OFF);settings_save_frame();}
   runtime_front_hdr_set(v);})];
  static const int white[]={500,750,1000,1500,2000};
  [rows addObject:settings_hdr_choice(TOTK_HDR_GAME_WHITE,settings_text("HDR 游戏亮度","HDR game brightness"),white,5,^NSString *(int v){
@@ -796,7 +906,12 @@ static void settings_picture_rows(NSMutableArray<TOTKSettingRow *> *rows, int mo
  [rows addObject:to];
 }
 #endif
-
+#if SETTINGS_HAS_CLARITY
+#include "settings_clarity.h"   /* the 画面清晰度 page's rows */
+#endif
+#if SETTINGS_HAS_BLUEPRINTS
+#include "settings_blueprints.h"   /* the 蓝图 page's save reading and import (blueprint_tab.h draws the page) */
+#endif
 static NSArray<TOTKSettingRow *> *settings_rows(void) {
  NSMutableArray<TOTKSettingRow *> *rows=[NSMutableArray array];
  /* Display */
@@ -820,8 +935,7 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
  [rows addObject:settings_row(settings_text("补帧（MetalFX）","Frame interpolation (MetalFX)"),
   @[settings_on_off(0),@"30+30",@"40+40",@"50+50",@"60+60",settings_text("不限帧","Unlimited")],
   @[@(MFX_OFF),@(MFX_30),@(MFX_40),@(MFX_50),@(MFX_60),@(MFX_MAX)],
-  ^int{return mfx_requested();},^(int v){dm_gfx_set_flag("mfx_interp",v);if(v!=MFX_OFF)nvn_fps_lock_set(0);settings_save_frame();
-   if(v!=MFX_OFF&&front_hdr_enabled())runtime_front_hdr_set(0);})];   /* interpolated frames are SDR: HDR goes off (PR #1129) */
+  ^int{return mfx_requested();},^(int v){dm_gfx_set_flag("mfx_interp",v);if(v!=MFX_OFF)nvn_fps_lock_set(0);settings_save_frame();})];   /* HDR stays as it is: MetalFX makes HDR frames then */
  /* GPU keep-alive (nvn_mtl.m keepalive_start): short spin kernels hold the GPU clock up between frames. A Mac whose GPU
     keeps its clock with the game's own work gains no frame from it, only heat and power (an M4 Max: ~90 % GPU busy with it,
     ~63 % without, the same frames), so the player can turn it off. */
@@ -835,7 +949,12 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
   OUTPUT_MODE_NATIVE_4K_METALFX,OUTPUT_MODE_NATIVE_6K};   /* the last two: VR only (game_patches_v143.c vr_big_mode) */
  for(unsigned i=0;i<sizeof order/sizeof *order;i++){
   int m=order[i];if(!(modes&1<<m))continue;unsigned nw=0,nh=0;runtime_output_native(m,&nw,&nh);
-  [res addObject:m==OUTPUT_MODE_720P?@"720p":m==OUTPUT_MODE_720P_METALFX?settings_text("720p + MetalFX 放大","720p + MetalFX upscaling"):m==OUTPUT_MODE_OFF?@"1080p":m==OUTPUT_MODE_METALFX?settings_text("1080p + MetalFX 放大","1080p + MetalFX upscaling"):
+  /* OFF / METALFX: 1080p, or the game's own canvas where runtime_output_native gives one (Tears of the Kingdom NS2's
+     2048x1152, tk2_canvas.h) */
+  [res addObject:m==OUTPUT_MODE_720P?@"720p":m==OUTPUT_MODE_720P_METALFX?settings_text("720p + MetalFX 放大","720p + MetalFX upscaling"):
+   m==OUTPUT_MODE_OFF&&nw&&nh?[NSString stringWithFormat:@(TOTK_UI("游戏原尺寸（%u×%u）","The game's own (%u×%u)")),nw,nh]:
+   m==OUTPUT_MODE_METALFX&&nw&&nh?[NSString stringWithFormat:@(TOTK_UI("%u×%u + MetalFX 放大","%u×%u + MetalFX upscaling")),nw,nh]:
+   m==OUTPUT_MODE_OFF?@"1080p":m==OUTPUT_MODE_METALFX?settings_text("1080p + MetalFX 放大","1080p + MetalFX upscaling"):
    m==OUTPUT_MODE_NATIVE_METALFX?settings_text("2K + MetalFX 放大（4K 屏）","2K + MetalFX upscaling (4K screens)"):
    m==OUTPUT_MODE_4K_TO_5K_METALFX?settings_text("4K + MetalFX 放大到 5K","4K + MetalFX to 5K"):
    m==OUTPUT_MODE_NATIVE_5K?settings_text("原生 5K（5120×2880）","Native 5K (5120×2880)"):
@@ -856,7 +975,11 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
  [rows addObject:settings_ns2_resolution_row()];
 #else
  if(res.count<2)[rows addObject:settings_fixed(resolution,@"1080p")];
- else settings_picture_rows(rows,modes,resolution);
+ else{NSUInteger first=rows.count;settings_picture_rows(rows,modes,resolution);   /* Resolution, MetalFX, Upscale to */
+  for(NSUInteger i=first;i<rows.count;i++){if(!rows[i].set)continue;BOOL (^was)(void)=rows[i].enabled;   /* 自适应窗口分辨率 on: the window decides (a fixed row stays greyed) */
+   rows[i].enabled=^BOOL{return !settingsWindowRes&&(!was||was());};}
+  [rows addObject:settings_row(settings_text("自适应窗口分辨率","Resolution follows the window"),nil,nil,
+   ^int{return settingsWindowRes;},^(int v){settings_window_res_set(v);})];}
 #endif
  NSString *aspect=settings_text("画面比例","Aspect ratio");
  if(!(runtime_aspect_ratio()>0))[rows addObject:settings_fixed(aspect,@"16:9")];
@@ -879,7 +1002,11 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
 #else
     runtime_front_resize_aspect(r);char word[32];snprintf(word,sizeof word,"%.8g",r);runtime_setting_save("graphics-aspect.txt",word,"aspect ratio");
 #endif
-   }})];}
+   }})];
+#if !defined(GAME_DKB) && !defined(GAME_POKOPIA)
+  rows.lastObject.enabled=^BOOL{return !settingsWindowRes;};   /* 自适应窗口分辨率 on: the window's shape */
+#endif
+  }
  }
  NSUInteger display=rows.count;
  /* Input */
@@ -949,6 +1076,9 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
     settings_text("右摇杆左右","Right stick left / right")],@[@0,@(TILT_INVERT_ALL),@(TILT_INVERT_LX),@(TILT_INVERT_LY),@(TILT_INVERT_RX)],
   ^int{return runtime_tilt_invert();},^(int v){runtime_tilt_invert_set(v);})];
  for(NSUInteger i=tilt;i<rows.count;i++)rows[i].page=SETTINGS_PAGE_BINDINGS;
+#if SETTINGS_HAS_CLARITY
+ {NSUInteger clarity=rows.count;settings_clarity_rows(rows);for(NSUInteger i=clarity;i<rows.count;i++)rows[i].page=SETTINGS_PAGE_CLARITY;}
+#endif
  if(vr_enabled()){   /* zeldaVR, its own page: the game's render resolution again (the display page's setting), camera, VR settings */
   NSUInteger vr=rows.count;
   if(res.count>=2)[rows addObject:settings_row(settings_text("游戏渲染分辨率","Game render resolution"),res,resModes,
