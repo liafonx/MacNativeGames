@@ -19722,7 +19722,7 @@ static void scene_size_note(__unsafe_unretained NvShader *fs) {   // the compose
     id<MTLTexture> src = (__bridge id<MTLTexture>)tex_fast_lk(tid); if (!src) return;
     uint32_t w = (uint32_t)src.width, h = (uint32_t)src.height;
     uint32_t ow = atomic_exchange(&g_scene_w, w), oh = atomic_exchange(&g_scene_h, h);
-    if (ow != w || oh != h) MLOG("内部分辨率（合成采样的场景）：%ux%u", w, h);
+    if (ow != w || oh != h) MLOG("内部分辨率（合成采样的场景）：%ux%u（帧 %llu）", w, h, (unsigned long long)atomic_load(&g_cur_frame));   // frame: the @-rows of the frame TSV
 }
 #include "totk_finish.h"   // FXAA off and sharpening (the settings panel's effects page)
 #if defined(GAME_BOTW) && !TARGET_OS_IPHONE   // Mac only: the iOS settings have no FXAA / sharpening rows (after PR #1637)

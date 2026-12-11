@@ -83,6 +83,8 @@ class Extraction(unittest.TestCase):
         self.assertIn(0x246eac, found)                  # 1.4.3's cloth veneer site
         self.assertIn(0x585e48, found)                  # render resolution
         self.assertIn(0x628c74, found)                  # ultrawide
+        self.assertIn(0x585e80, found)                  # dynamic resolution levels: the builder call of the mode setup
+        self.assertIn(0xb755a8, found)                  # and its tail call on the controller's constructor path
         self.assertNotIn(0x8f6c60, found)               # game_patches.c is not compiled for 1.4.3
 
     def test_botw190_sites_follow_game_patches_botw_c(self):
