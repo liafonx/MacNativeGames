@@ -497,7 +497,8 @@ class Downloads(unittest.TestCase):
         self.assertTrue(names)
         self.assertLessEqual(set(names), {'cryptography', 'lz4', 'capstone', 'nsz'})
         pins = lambda p: sorted(l.split('#')[0].strip() for l in p.read_text().splitlines() if l.split('#')[0].strip())
-        self.assertEqual(pins(GAME_DIR / 'requirements.txt'), pins(ROOT / 'games/totk/requirements.txt'))
+        totk = [p for p in pins(ROOT / 'games/totk/requirements.txt') if not p.startswith('fonttools==')]   # fonttools: the fork's controller prompts (TOTK and BOTW only)
+        self.assertEqual(pins(GAME_DIR / 'requirements.txt'), totk)
         self.assertIn('unicorn==', (GAME_DIR / 'requirements-dev.txt').read_text())
 
     def test_the_makefile_fetches_nothing(self):

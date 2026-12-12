@@ -445,16 +445,16 @@ static void front_mouse_update(void){   /* main thread; also runtime/gamepad.m's
 #include "fullscreen_start.h"   /* shared/runtime/fullscreen_start.h: --fullscreen, MNG_FULLSCREEN, fullscreen.txt (#2357) */
 /* Once the window is on screen: full screen when the launch argument, MNG_FULLSCREEN or fullscreen.txt asks for it, as
    the menu's Ctrl-Cmd-F (a Steam shortcut can pass --fullscreen but no environment, #2357). */
-static int front_start_fullscreen(void){   /* 1 when one of them chose (full screen or a window), 0 when none did */
+static int frontStartChosen;   /* front_start_fullscreen: one of them chose (full screen or a window) */
+static void front_start_fullscreen(void){
  NSArray<NSString *> *args=NSProcessInfo.processInfo.arguments;
  const char *argv[64];int argc=0;for(NSString *a in args){if(argc==64)break;argv[argc++]=a.UTF8String;}
  char word[16];const char *file=runtime_setting_word("fullscreen.txt",word,sizeof word)?word:NULL;
  const char *from="";int want=mng_fullscreen_requested(argc,argv,getenv("MNG_FULLSCREEN"),file,&from);
- if(want<0)return 0;
- fprintf(stderr,"[totk] start: %s (%s)\n",want?"full screen":"window",from);
+ if(want<0)return;
+ frontStartChosen=1;fprintf(stderr,"[totk] start: %s (%s)\n",want?"full screen":"window",from);
  if(want&&!(window.styleMask&NSWindowStyleMaskFullScreen))
   dispatch_async(dispatch_get_main_queue(),^{if(!(window.styleMask&NSWindowStyleMaskFullScreen))[window toggleFullScreen:nil];});
- return 1;
 }
 /* zeldaVR: the headset's picture on the Mac window (user 2026-10-29: "屏幕 显示 类似vr 那种 两个屏幕"): both eyes side by side,
    the newest image the VR thread handed to the streamer (gfx/nvn/totk_vr.m vr_mirror_copy, an IOSurface, +1), as this
@@ -894,7 +894,8 @@ void runtime_front_run(void(*callback)(void)){
      slot owner, TOTK_ASSUME_FOCUS, TOTK_WINDOW_FLOAT or TOTK_WINDOW_SIZE. TOTK_START_FULLSCREEN=0 keeps the window too.
      Async: the window is on screen before the full-screen animation starts. An explicit choice (--fullscreen,
      MNG_FULLSCREEN, fullscreen.txt; #2357) wins over this default. */
-  if(!front_start_fullscreen()){const char *e=getenv("TOTK_START_FULLSCREEN"),*size=getenv("TOTK_WINDOW_SIZE");
+  front_start_fullscreen();   /* --fullscreen / MNG_FULLSCREEN / fullscreen.txt (#2357) */
+  if(!frontStartChosen){const char *e=getenv("TOTK_START_FULLSCREEN"),*size=getenv("TOTK_WINDOW_SIZE");
    int player=!owner||!*owner||!strcmp(owner,"user");
    if(player&&!assume_focus()&&window.level!=NSFloatingWindowLevel&&!(size&&*size)&&!(e&&!strcmp(e,"0"))){
     fprintf(stderr,"[totk] window: opening in full screen (TOTK_START_FULLSCREEN=0: a window)\n");

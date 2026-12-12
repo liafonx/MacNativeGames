@@ -22062,8 +22062,7 @@ static int texels_gpu_region(const tex_t *t,unsigned level,unsigned layer0,const
     if(cpu_span>UINTPTR_MAX-cp||t->L.size>UINTPTR_MAX-pool)return 0;
     if(cp<pool+t->L.size&&pool<cp+cpu_span)return 0; /* Preserve CPU overlap/order behavior through the old path. */
     void *mb;uint64_t mo=0;id<MTLBuffer> storage;
-    if(texels_pool_buffer()){   /* the pool's own buffer: on TOTK a pool outside the residency set stays out (tex_pool_addr) */
-        if(tex_pool_addr((uint64_t)t->mem,t->L.size,&mb,&mo)<=0)return 0;storage=(__bridge id<MTLBuffer>)mb;}
+    if(texels_pool_buffer()){if(!mtl_addr((uint64_t)t->mem,t->L.size,&mb,&mo))return 0;storage=(__bridge id<MTLBuffer>)mb;}   /* opt-in comparison: the pool's own buffer */
     else{int failed=0;   /* the storage in a pool, as before, but not that pool's buffer */
         if(!mtl_addr_known((uint64_t)t->mem,t->L.size)||!(storage=texels_storage_buffer(t,!to_linear,&mo,&failed))){
             if(failed)atomic_fetch_add(&g_texels_gpu_failures,1);return 0;}}
