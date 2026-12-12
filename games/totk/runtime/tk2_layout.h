@@ -52,6 +52,14 @@ static const tk2_range tk2_layout[] = {
     {"Vert+ atanf", TK2_DATA, ASPECT_ATANF_SLOT, 8}, {"dynamic resolution input", TK2_DATA, TK2_PAGE_DRS, 4},
 };
 
+/* Areas of main the owner's play-only exefs mods take (TOTK_PCHTXT; their site maps are local, beside the mods): no
+   patch of the runtime may put a site in them. tests/test_tk2_patches.c ("layout") checks every site against them. */
+typedef struct { const char *name; uint32_t at, len; } tk2_mod_area;
+static const tk2_mod_area tk2_mod_areas[] = {
+    {"getdemo_once code caves", 0xf38fd4, 0xf5dfd4 - 0xf38fd4}, {"getdemo_once hook", 0x37a954, 4},
+    {"getdemo_once state (.bss)", 0x3c2ffe8, 0x3c30000 - 0x3c2ffe8},
+};
+
 /* The tail rows in order, each ending before the next starts; all 16-byte aligned; the block inside the tail. */
 _Static_assert(TK2_BOUNCE + TK2_LEN_BOUNCE <= TK2_FADE && TK2_FADE + TK2_LEN_FADE <= TK2_CANVAS_OWN &&
                TK2_CANVAS_OWN + TK2_LEN_CANVAS_OWN <= TK2_CANVAS_CHECK && TK2_CANVAS_CHECK + TK2_LEN_CANVAS_CHECK <= TK2_CANVAS_PUBLISH &&

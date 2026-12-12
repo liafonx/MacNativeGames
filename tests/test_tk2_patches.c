@@ -678,6 +678,12 @@ static void check_layout(void) {
         CHECK(r->len && r->at + r->len <= (r->space == TK2_TAIL ? (unsigned)TK2_VENEERS : 0x4000u), "%s runs past its space", r->name);
     }
     CHECK(BLOCK + TK2_VENEERS <= DATA_PAGE, "the block passes the data page on this image");
+    for (unsigned i = 0; i < sizeof tk2_mod_areas / sizeof *tk2_mod_areas; i++)
+        for (unsigned j = 0; j < sizeof SITES / sizeof *SITES; j++) {
+            const tk2_mod_area *a = &tk2_mod_areas[i];
+            CHECK(SITES[j].off + 4 <= a->at || a->at + a->len <= SITES[j].off, "main+%#llx lies in the mods' %s",
+                  (unsigned long long)SITES[j].off, a->name);
+        }
     CHECK((0x44bc000 - 0x44b8ba0) == TK2_TAIL_LEN, "TK2_TAIL_LEN");
 }
 
