@@ -1380,6 +1380,7 @@ static void window_res_probe(void) {
     assert(runtime_output_size_current() == want && !mfxup_output_enabled() && switched(follow));
     [settingsPanel.timer fire]; assert(!row(@"Resolution").control.enabled);   /* greyed: the window decides */
     char word[16]; assert(runtime_setting_word("graphics-window-res.txt", word, sizeof word) && !strncmp(word, "on", 2));
+    assert(settings_mfx_target_read() == mfx_target_pack(3840, 2160));   /* the saved Upscale to target is kept for the switch off */
 
     [window setContentSize:NSMakeSize(960, 540)]; settings_window_res_view(); settings_window_res_view();   /* a drag: one apply */
     assert(runtime_output_size_current() == want);   /* not yet: the window has to stay put */

@@ -244,6 +244,9 @@ static void settings_mfx_target_apply(void) {
 }
 /* graphics-mfx-target.txt: window or one of the fixed sizes; anything else, or no file, the window. */
 static uint32_t settings_mfx_target_read(void) {
+#ifdef GAME_TOTK2
+ return 0;   /* the NS2 Edition's pop-up has no Upscale to row: MetalFX upscales to the window */
+#endif
  char word[32];if(!runtime_setting_word("graphics-mfx-target.txt",word,sizeof word))return 0;
  word[strcspn(word," \t\r\n")]=0;if(!strcmp(word,"window"))return 0;
  unsigned w,h;char tail;
@@ -317,7 +320,8 @@ static void settings_window_res_apply(void){
  }
  if(!settings_window_res_fit(px.width,px.height,&w,&h))return;
  if(runtime_output_size_current()==((uint64_t)h<<32|w)&&settings_mode_plain(runtime_output_mode())==runtime_output_mode())return;   /* a MetalFX mode at that size still turns it off */
- if(runtime_output_canvas_set(w,h)){settings_mfx_target_apply();fprintf(stderr,"[totk] settings: 自适应窗口分辨率, canvas %ux%u for the window %.0fx%.0f\n",w,h,px.width,px.height);}
+ if(runtime_output_canvas_set(w,h)){dm_gfx_set_flag("mfx_target",(int)settings_mfx_target_now(runtime_output_mode()));   /* live only: the saved Upscale to target stays for the switch off */
+  fprintf(stderr,"[totk] settings: 自适应窗口分辨率, canvas %ux%u for the window %.0fx%.0f\n",w,h,px.width,px.height);}
 }
 /* frontend.m front_sync_drawable: the window's pixels changed. */
 static void settings_window_res_view(void){
