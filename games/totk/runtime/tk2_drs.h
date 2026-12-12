@@ -9,8 +9,10 @@
    - TOTK_FIXED_RES unset or 1: the level's scale is held at 1.0, as on 1.4.3: the one move of the scale into the result
      (main+0x6b8b8c, mov w9, w23) becomes a move of 1.0f.
    - TOTK_FIXED_RES=0: the input load (main+0x6b8714, ldr s1, [x9, #0xc]) branches to a veneer that loads budget * r, r =
-     the newest finished frame's Metal GPU busy time / TOTK_DRS_TARGET_MS (hle_nvn.c calls dm_drs_gpu_note every present;
-     0 until the first frame, which keeps full size). x9 and s2 are free there: the next two words set them again.
+     the newest finished frame's GPU cost / TOTK_DRS_TARGET_MS (hle_nvn.c calls dm_drs_gpu_note every present; 0 until the
+     first frame, which keeps full size). The cost counts the idle between the commits of a frame the GPU had queued
+     (nvn_mtl.m mtl_gpu_cost_ms): the busy time leaves out about 2 ms a frame at the play picture, and the controller then
+     took levels whose frames ran 17-18 ms. x9 and s2 are free there: the next two words set them again.
      drs_levels_install then puts 95 to 70 % levels with FSR in place of the game's (drs_levels_v143.h, TOTK_DRS_STEPS).
    The level builder (main+0x6bbc00, 1.4.3's 0x5868c4: pacibsp first) is called from the renderer's mode setup
    (main+0x6bb450, bl) and tail-called by the controller's constructor path (main+0xb72afc, b, after its autibsp); its
@@ -43,8 +45,12 @@ static void tk2_drs_steps_describe(char *out, size_t size) {
         used += (size_t)k;
     }
 }
+static uint8_t *tk2_drs_ctl;
+int dm_drs_level(void);   /* the controller's current level id (ctl+0x134; drs_levels_v143.h), for the frame table */
+int dm_drs_level(void) { const uint8_t *c = tk2_drs_ctl; int32_t v; if (!c) return -1; memcpy(&v, c + 0x134, 4); return v; }
 /* The host side of the levels veneer: after the game's builder, on the game's thread (runtime_hle_wrap_named). */
 static void tk2_drs_levels_built(uint8_t *ctl, uint32_t site) {
+    tk2_drs_ctl = ctl;
     const char *from = site ? "controller start" : "mode setup", *why = "";
     DlNode *list[DL_POOL]; unsigned n; char game[128], now[48];
     if (!dl_walk(ctl, list, &n, &why)) {

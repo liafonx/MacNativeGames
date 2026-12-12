@@ -512,6 +512,10 @@ void mtl_set_frame(uint64_t f);
 void mtl_ub_present(double iv_ms);   // 同进程交替测量（DM_NVN_UB）：出图线程每帧报实际上屏间隔 | Same-process alternating measurement (DM_NVN_UB): the present thread reports the actual present interval every frame
 double mtl_gpu_ms(uint64_t f);
 double mtl_gpu_busy_ms_newest(uint64_t *frame);   // the GPU busy time of the newest finished frame (and its number), or -1 (nvn_mtl.m)
+#ifdef GAME_TOTK2
+double mtl_gpu_cost_ms(uint64_t f);                 // frame f's GPU cost, the idle between commits of a queued frame included (gpu_cost.h), or -1
+double mtl_gpu_cost_ms_newest(uint64_t *frame);     // the newest finished frame's GPU cost, else its busy time, or -1
+#endif
 void mtl_sub_index(const uint64_t *h, int n);   // 提交开始：按回放顺序建写回前瞻索引（nvn_mtl.m） | Start of submission: build the store lookahead index in replay order (nvn_mtl.m)
 void xv_test_counts(int *dc, int *viol);
 int mtl_gpu_span(uint64_t f, uint64_t *t0, uint64_t *t1);   // 该帧最早 GPUStart / 最晚 GPUEnd（mach 绝对时间 ns）；未全部完成或无 GPU 时间返回 0 | The frame's earliest GPUStart / latest GPUEnd (mach absolute time, ns); returns 0 if not all complete or there is no GPU time

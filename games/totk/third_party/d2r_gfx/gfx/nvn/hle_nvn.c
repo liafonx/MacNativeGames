@@ -3327,6 +3327,7 @@ __attribute__((weak)) int dm_drop_active(void) { return 0; }   // drop_recorder.
 extern int mtl_gpu_span(uint64_t f, uint64_t *t0, uint64_t *t1);
 #include "fps_overlay.h"   // hitch_info: every long frame on the corner panel (the graphics unit tests link without it: weak)
 extern void hitch_overlay_note(const hitch_info *h, uint64_t now_ns) __attribute__((weak));
+__attribute__((weak)) int dm_drs_level(void) { return -1; }   // runtime/tk2_drs.h: the dynamic resolution controller's current level id (frame table @drs_level)
 __attribute__((weak)) void dm_drs_gpu_note(double gpu_ms) { (void)gpu_ms; }   // game_patches_v143.c: the GPU time the game's dynamic resolution steers on (TOTK_FIXED_RES=0); elsewhere nothing
 __attribute__((weak)) void dm_longframe_note(const char *what) { LOG("[长帧] %s", what); }   // 缺省（图形单测）；宿主 diag.c 的强定义补上场景上下文并写 perf.txt | Default (graphics unit tests); the strong definition in the host's diag.c adds scene context and writes perf.txt
 extern void mtl_create_ns(uint64_t *lib_ns, uint64_t *pso_ns); extern uint64_t mtl_upload_bytes(void); extern void mtl_pkg_stats(uint64_t *uploads, uint64_t *reuploads);
@@ -3796,6 +3797,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     uint64_t f = g_frame, ps, dr; mtl_stats(&ps, &dr);
     trow(f, "@present_guest_ticks", o->interval);
     trow(f, "@present_effective_ticks", present_ticks(o));
+#ifdef GAME_TOTK2
+    if (frame_rec()) trow(f, "@drs_level", dm_drs_level());   // 0 = the first level below full size; -1 = not known (no level hook: TOTK_DRS_STEPS=0)
+#endif
     if (nvn_real[0] || nvn_real[1]) {   // DM_NVN_PROF：录制期 = 除提交外全部已实现函数耗时；提交期 = QueueSubmitCommands | DM_NVN_PROF: record phase = time of all implemented functions except submit; submit phase = QueueSubmitCommands
         static unsigned isub = ~0u; static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
         if (isub == ~0u) for (isub = 0; isub < NVN_NFUNC && strcmp(nvn_names[isub], "nvnQueueSubmitCommands"); isub++) {}
@@ -3900,10 +3904,18 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     } else atomic_store(&g_nvn_ns, 0);
     g_acq_wait_ns = g_pq_wait_ns = 0;
     PSTEP(PS_STATS);
+#ifdef GAME_TOTK2   /* the frame's GPU cost: the busy time leaves out the idle between commits of a queued frame (nvn_mtl.m mtl_gpu_cost_ms) */
+    if (dm_drs_gpu_note) { double g = mtl_gpu_cost_ms_newest(NULL); if (g > 0) dm_drs_gpu_note(g); }
+#else
     if (dm_drs_gpu_note) { double g = mtl_gpu_busy_ms_newest(NULL); if (g > 0) dm_drs_gpu_note(g); }   // the newest finished frame: the 8-frame-late read below lags too much to steer on
+#endif
     if (f >= 8) { double g = mtl_gpu_ms(f - 8); if (g >= 0) { tpush(3, g);
             if (dm_drop_active && dm_drop_active() == 1) { double gb = g; uint64_t a0, a1; if (mtl_gpu_span(f - 8, &a0, &a1) && a1 > a0 && (a1 - a0) / 1e6 < gb) gb = (a1 - a0) / 1e6; if (gb > 0) dm_drop_gpu(f - 8, gb); }   // busy time: buffers overlap (mtl_gpu_busy_ms_newest)
-            trow(f - 8, "@gpu_ms", g); g_hr[g_hn++ % HRN] = g; }   // GPU 时间滞后 8 帧取（已完成） | GPU time is taken 8 frames late (already completed)
+            trow(f - 8, "@gpu_ms", g); g_hr[g_hn++ % HRN] = g;
+#ifdef GAME_TOTK2
+            if (frame_rec()) { double c = mtl_gpu_cost_ms(f - 8); if (c > 0) trow(f - 8, "@gpu_cost_ms", c); }   // the dynamic resolution steers on this (on the busy time where it is not known)
+#endif
+            }   // GPU 时间滞后 8 帧取（已完成） | GPU time is taken 8 frames late (already completed)
         { lf_rec *r = &g_lf[(f - 8) % LFN];   // 长帧日志（缺省开，DM_LONGFRAME=0 关）：整帧 > 20 ms 或 GPU > 16.7 ms、且明显高于近况，才打一行 | long-frame log (on by default, DM_LONGFRAME=0 turns it off): a line is printed only when the whole frame > 20 ms or GPU > 16.7 ms, and it is clearly above recent conditions
           static int on = -1; if (on < 0) { const char *e = getenv("DM_LONGFRAME"); on = !(e && !strcmp(e, "0")); }
           // 「长」是相对近况说的：稳定跑在 30 帧（菜单 / 无窗口宿主）或持续过载时每帧都 > 20 ms，那不是长帧，不刷屏——要比近 16 帧的滑动均值高出四成才算

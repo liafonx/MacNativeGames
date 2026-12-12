@@ -3565,6 +3565,15 @@ static uint64_t g_up_total_ns;   // 上传累计耗时（与逐帧 @upload_ms �
 // ---------- Per-frame GPU time aggregation ----------
 #define GRING 1024
 static struct { _Atomic uint64_t frame, ns, t0, t1; _Atomic int pending; } g_gpu[GRING];   // t0 / t1：该帧最早 GPUStart / 最晚 GPUEnd（mach 绝对时间 ns） | t0 / t1: the frame's earliest GPUStart / latest GPUEnd (mach absolute time, ns)
+#ifdef GAME_TOTK2
+#include "gpu_cost.h"
+/* Tears of the Kingdom NS2's dynamic resolution (runtime/tk2_drs.h) steers on each frame's GPU cost (gpu_cost.h,
+   mtl_gpu_cost_ms): one record per commit, in commit order; a frame's records lie between its first and last sequence
+   number (g_gpu_s0 / g_gpu_s1). */
+#define CRING 8192
+static struct { _Atomic uint64_t seq, frame, commit, end; } g_crec[CRING];   // commit: CPU clock at commit; end: GPUEnd (mach ns)
+static _Atomic uint64_t g_cseq = 1, g_crec_f[GRING], g_gpu_s0[GRING], g_gpu_s1[GRING];   // g_crec_f: the frame whose first / last sequence number a slot holds
+#endif
 /* g_cur_frame is defined above (conditional rendering) */
 // ---------- 同进程交替测量（DM_NVN_UB，缺省无：不设环境变量时下面只多一次「是否启用」的判断） ----------
 // 真机热态下系统持续调功率 / 频率，分段对比（A 段、B 段各跑一分钟）分不清 <10% 的差；在同一局里按相轮流开关、相邻相配对取差，漂移对消。
@@ -3713,6 +3722,37 @@ static void gpu_tag_done(uint64_t f, double g0, double g1) {
     }
     atomic_fetch_sub(&g_gpu[k].pending, 1);
 }
+/* Tears of the Kingdom NS2's commit records for mtl_gpu_cost_ms (gpu_cost.h); elsewhere these do nothing.
+   gpu_crec_begin goes with gpu_tag_begin and returns the commit's sequence number. gpu_crec_commit stamps the commit just
+   before the Metal commit, after the waits between the tag and the commit (the encode stage's rs_sync of an early split),
+   so a CPU wait while the GPU is idle stays out of the frame's cost. gpu_crec_done stores the GPU end with gpu_tag_done's
+   rule for a usable time and runs before gpu_tag_done: the reader waits for the frame's pending count to reach 0. */
+static inline uint64_t gpu_crec_begin(uint64_t f) {
+#ifdef GAME_TOTK2
+    uint64_t s = atomic_fetch_add(&g_cseq, 1); unsigned r = s % CRING, k = f % GRING;
+    atomic_store(&g_crec[r].seq, 0); atomic_store(&g_crec[r].frame, f); atomic_store(&g_crec[r].end, 0);
+    atomic_store(&g_crec[r].commit, clock_gettime_nsec_np(CLOCK_UPTIME_RAW)); atomic_store(&g_crec[r].seq, s);
+    if (atomic_load(&g_crec_f[k]) != f) { atomic_store(&g_gpu_s0[k], s); atomic_store(&g_gpu_s1[k], s); atomic_store(&g_crec_f[k], f); }
+    else for (uint64_t v = atomic_load(&g_gpu_s1[k]); s > v && !atomic_compare_exchange_weak(&g_gpu_s1[k], &v, s);) {}
+    return s;
+#else
+    (void)f; return 0;
+#endif
+}
+static inline void gpu_crec_commit(uint64_t seq) {
+#ifdef GAME_TOTK2
+    unsigned r = seq % CRING; if (seq && atomic_load(&g_crec[r].seq) == seq) atomic_store(&g_crec[r].commit, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+#else
+    (void)seq;
+#endif
+}
+static inline void gpu_crec_done(uint64_t seq, double g0, double g1) {
+#ifdef GAME_TOTK2
+    unsigned r = seq % CRING; if (seq && g1 - g0 > 0 && g0 > 0 && atomic_load(&g_crec[r].seq) == seq) atomic_store(&g_crec[r].end, (uint64_t)(g1 * 1e9));
+#else
+    (void)seq; (void)g0; (void)g1;
+#endif
+}
 static void gpu_tag_f(id<MTLCommandBuffer> cb, uint64_t f) { gpu_tag_begin(f); [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { gpu_tag_done(f, c.GPUStartTime, c.GPUEndTime); }]; }
 void gpu_tag(id<MTLCommandBuffer> cb) { gpu_tag_f(cb, atomic_load(&g_cur_frame)); }
 double mtl_gpu_ms(uint64_t f) {
@@ -3745,6 +3785,41 @@ double mtl_gpu_busy_ms_newest(uint64_t *frame) {
     }
     return -1;
 }
+#ifdef GAME_TOTK2
+/* Walk frame f's commit records (ring slot k) in commit order with gpu_cost_step; 0 when a record is gone or has no usable
+   time. On return *e is the end of the frame's GPU work. */
+static int gpu_crec_walk(uint64_t f, unsigned k, uint64_t *e, uint64_t *ns) {
+    uint64_t s0 = atomic_load(&g_gpu_s0[k]), s1 = atomic_load(&g_gpu_s1[k]);
+    if (atomic_load(&g_crec_f[k]) != f || !s0 || s1 < s0 || s1 - s0 >= CRING) return 0;
+    for (uint64_t s = s0; s <= s1; s++) {
+        unsigned r = s % CRING;
+        if (atomic_load(&g_crec[r].seq) != s) return 0;
+        if (atomic_load(&g_crec[r].frame) != f) continue;
+        uint64_t x = atomic_load(&g_crec[r].end);
+        if (!x) return 0;
+        gpu_cost_step(e, ns, atomic_load(&g_crec[r].commit), x);
+    }
+    return 1;
+}
+/* Frame f's GPU cost in ms (gpu_cost.h), or -1 when f or f - 1 is not finished, or a record of either is gone or has no
+   usable time. At the play picture the GPU trails the game by about 1.5 frames and idles about 2 ms inside each frame
+   between commits; the busy time leaves that out, so the controller took levels whose frames ran 17-18 ms (55-57 fps at a
+   16.7 ms target). */
+double mtl_gpu_cost_ms(uint64_t f) {
+    unsigned k = f % GRING, p = (f - 1) % GRING; uint64_t e = 0, ns = 0;
+    if (!f || atomic_load(&g_gpu[k].frame) != f || atomic_load(&g_gpu[k].pending) || atomic_load(&g_gpu[p].frame) != f - 1 || atomic_load(&g_gpu[p].pending)) return -1;
+    if (!gpu_crec_walk(f - 1, p, &e, &ns)) return -1;   // e: the end of the previous frame's GPU work
+    ns = 0;
+    return gpu_crec_walk(f, k, &e, &ns) ? ns / 1e6 : -1;
+}
+/* The newest finished frame's GPU cost; its busy time where the cost is not known. */
+double mtl_gpu_cost_ms_newest(uint64_t *frame) {
+    uint64_t f = 0; double g = mtl_gpu_busy_ms_newest(&f), c;
+    if (g > 0 && (c = mtl_gpu_cost_ms(f)) > 0) g = c;
+    if (frame) *frame = f;
+    return g;
+}
+#endif
 /* A GPU that stops answering (a shader that never ends, a hang) ends the game: the second command buffer that fails with a
    timeout / hang error aborts the process, which lets the kernel tear the GPU context down. Left running, the game resubmits
    the same work every frame, WindowServer starves and the Mac kernel-panics through its watchdog (2026-11-07: a translated
@@ -3840,12 +3915,12 @@ static void mtl_sub_split_done(dispatch_semaphore_t completed) {
     fc2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     res_commit();
     fc3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    uint64_t gpu_f = atomic_load(&g_cur_frame), fence_next = g_fence + 1; gpu_tag_begin(gpu_f);
+    uint64_t gpu_f = atomic_load(&g_cur_frame), fence_next = g_fence + 1; gpu_tag_begin(gpu_f); uint64_t gpu_s = gpu_crec_begin(gpu_f);
     NVNGPUErrorTrace *trace = gpu_trace_take(gpu_f, fence_next, (unsigned)g_sub_chunks, @"main-mid");
     NSString *cctx = @(cctx_snap());
     TotkCommitOptions *o = [TotkCommitOptions new];
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
-        gpu_tag_done(gpu_f, f.GPUStartTime, f.GPUEndTime);
+        gpu_crec_done(gpu_s, f.GPUStartTime, f.GPUEndTime); gpu_tag_done(gpu_f, f.GPUStartTime, f.GPUEndTime);
         if (f.error) {
             gpu_error_report(f.error, trace, f.GPUStartTime, f.GPUEndTime, cctx);
             atomic_store(&g_last_commit_error, 1); // Publish only after the evidence is flushed: a waiter may abort immediately.
@@ -3860,6 +3935,7 @@ static void mtl_sub_split_done(dispatch_semaphore_t completed) {
     cb_submit_label(g_cb, gpu_f, "main-mid", fence_next, tlid);
     [g_cb endCommandBuffer];
     uint64_t rds = rdseq_begin(o);   // OOT_GPU_READ_FENCE=2
+    gpu_crec_commit(gpu_s);
     q4_commit(g_cb, o);
     rdseq_end(rds);
     g_cb = next;
@@ -3949,12 +4025,12 @@ uint64_t mtl_sub_commit(void) {
     NSArray<dispatch_block_t> *commit_blocks = [g_commit_blocks copy];
     TotkCommitOptions *o = [TotkCommitOptions new];
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)f; nvn_dirty_read_wait_exempt(1); for (dispatch_block_t block in commit_blocks) block(); }];   // OOT_GPU_READ_FENCE: a completion thread never waits for a GPU reader (its guest writes are the GPU timeline's)
-    uint64_t gpu_f = atomic_load(&g_cur_frame); gpu_tag_begin(gpu_f);
+    uint64_t gpu_f = atomic_load(&g_cur_frame); gpu_tag_begin(gpu_f); uint64_t gpu_s = gpu_crec_begin(gpu_f);
     NSString *cctx = @(cctx_snap());
     NVNGPUErrorTrace *trace = gpu_trace_take(gpu_f, fence, (unsigned)g_sub_chunks, @"main-final");
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> cb) {
         nvn_dirty_read_wait_exempt(1);   // OOT_GPU_READ_FENCE: the semaphore / counter results below are GPU-timeline writes; g_done for this fence moves only after them (rdf1: the wait here stalled every completion 3 s -> GPU watchdog)
-        gpu_tag_done(gpu_f, cb.GPUStartTime, cb.GPUEndTime);
+        gpu_crec_done(gpu_s, cb.GPUStartTime, cb.GPUEndTime); gpu_tag_done(gpu_f, cb.GPUStartTime, cb.GPUEndTime);
         if (cb.error) {
             gpu_error_report(cb.error, trace, cb.GPUStartTime, cb.GPUEndTime, cctx);
             atomic_store(&g_last_commit_error, 1);
@@ -4025,6 +4101,7 @@ uint64_t mtl_sub_commit(void) {
     cb_submit_label(g_cb, gpu_f, "main-final", fence, tlid);
     [g_cb endCommandBuffer];
     uint64_t rds = rdseq_begin(o);   // OOT_GPU_READ_FENCE=2
+    gpu_crec_commit(gpu_s);
     q4_commit(g_cb, o);
     rdseq_end(rds);
     if (nogpu()) g_ev.signaledValue = fence; else [g_q4 signalEvent:g_ev value:fence];
