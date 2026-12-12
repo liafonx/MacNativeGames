@@ -325,18 +325,8 @@ static inline int gamepad_face_by_position(const char *category, const char *ven
    runtime/gamepad.m are Switch-style and always read by position. */
 enum { GAMEPAD_TYPE_AUTO, GAMEPAD_TYPE_XBOX, GAMEPAD_TYPE_PLAYSTATION, GAMEPAD_TYPE_SWITCH, GAMEPAD_TYPE_COUNT };
 
-#ifdef GAME_BOTW
-/* Breath of the Wild only: the keyboard's key caps as an icon style (scripts botw_prompts.py --style keyboard). Not a controller
-   type (the settings panel and controller-type.txt's runtime reader know four), so it stays out of the enum and only
-   gamepad_type_name names it, for app/launcher.m button_icons. */
-#define GAMEPAD_ICON_KEYBOARD 100
-
-#endif
 static inline const char *gamepad_type_name(int type) {
     static const char *const names[GAMEPAD_TYPE_COUNT] = {"auto", "xbox", "playstation", "switch"};
-#ifdef GAME_BOTW
-    if (type == GAMEPAD_ICON_KEYBOARD) return "keyboard";
-#endif
     return type >= 0 && type < GAMEPAD_TYPE_COUNT ? names[type] : "auto";
 }
 
@@ -925,8 +915,18 @@ static inline int gamepad_type_face_by_position(int type, const char *category, 
    runtime/gamepad.m are Switch-style and always read by position. */
 enum { GAMEPAD_TYPE_AUTO, GAMEPAD_TYPE_XBOX, GAMEPAD_TYPE_PLAYSTATION, GAMEPAD_TYPE_SWITCH, GAMEPAD_TYPE_COUNT };
 
+#ifdef GAME_BOTW
+/* Breath of the Wild only: the keyboard's key caps as an icon style (scripts botw_prompts.py --style keyboard). Not a controller
+   type (the settings panel and controller-type.txt's runtime reader know four), so it stays out of the enum and only
+   gamepad_type_name names it, for app/launcher.m button_icons. */
+#define GAMEPAD_ICON_KEYBOARD 100
+
+#endif
 static inline const char *gamepad_type_name(int type) {
     static const char *const names[GAMEPAD_TYPE_COUNT] = {"auto", "xbox", "playstation", "switch"};
+#ifdef GAME_BOTW
+    if (type == GAMEPAD_ICON_KEYBOARD) return "keyboard";
+#endif
     return type >= 0 && type < GAMEPAD_TYPE_COUNT ? names[type] : "auto";
 }
 
