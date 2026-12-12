@@ -19,13 +19,14 @@ enum {   /* the veneer block, from T: start of each veneer */
     TK2_DRS = 1008,                         /* dynamic resolution GPU time (tk2_drs.h) */
     TK2_DRS_LEVELS = 1040,                  /* dynamic resolution levels (tk2_drs.h; an 8-byte literal at +72) */
     TK2_SUIT = 1120,                        /* suit auto-equip's call (tk2_suit.h; an 8-byte literal at +8) */
-    TK2_VENEERS = 1136,                     /* the block */
+    TK2_FOG = 1136,                         /* fog-of-war map's three calls (tk2_fog.h; an 8-byte literal at +8) */
+    TK2_VENEERS = 1152,                     /* the block */
 };
 enum {   /* lengths */
     TK2_LEN_BOUNCE = 4 * TK2_BOUNCE_WORDS, TK2_LEN_FADE = 4 * TK2_FADE_WORDS, TK2_LEN_CANVAS_OWN = 24,
     TK2_LEN_CANVAS_CHECK = 60, TK2_LEN_CANVAS_PUBLISH = 48, TK2_LEN_ASPECT = ASPECT_STUB * TK2_ASPECT_SITES,
     TK2_LEN_ASPECT_VERT = 2 * ASPECT_VSTUB, TK2_LEN_TELESCOPE = 16, TK2_LEN_DRS = 20, TK2_LEN_DRS_LEVELS = 80,
-    TK2_LEN_SUIT = 16,
+    TK2_LEN_SUIT = 16, TK2_LEN_FOG = 16,
 };
 enum {   /* the data page, from D */
     TK2_PAGE_STEP = 0,       /* the frame step: seconds * 30, seconds, seconds * 60 (patch_realtime) */
@@ -44,7 +45,7 @@ static const tk2_range tk2_layout[] = {
     {"canvas publication", TK2_TAIL, TK2_CANVAS_PUBLISH, TK2_LEN_CANVAS_PUBLISH}, {"aspect stubs", TK2_TAIL, TK2_ASPECT, TK2_LEN_ASPECT},
     {"Vert+ stubs", TK2_TAIL, TK2_ASPECT_VERT, TK2_LEN_ASPECT_VERT}, {"telescope", TK2_TAIL, TK2_TELESCOPE, TK2_LEN_TELESCOPE},
     {"dynamic resolution GPU time", TK2_TAIL, TK2_DRS, TK2_LEN_DRS}, {"dynamic resolution levels", TK2_TAIL, TK2_DRS_LEVELS, TK2_LEN_DRS_LEVELS},
-    {"suit auto-equip", TK2_TAIL, TK2_SUIT, TK2_LEN_SUIT},
+    {"suit auto-equip", TK2_TAIL, TK2_SUIT, TK2_LEN_SUIT}, {"fog-of-war map", TK2_TAIL, TK2_FOG, TK2_LEN_FOG},
     {"frame step", TK2_DATA, TK2_PAGE_STEP, 12}, {"canvas request", TK2_DATA, TK2_PAGE_REQUEST, 8},
     {"game's own canvas", TK2_DATA, TK2_PAGE_OWN, 8}, {"aspect ratio", TK2_DATA, ASPECT_DATA_SLOT, 4},
     {"Vert+ factor", TK2_DATA, ASPECT_VERT_SLOT, 4}, {"Vert+ tanf", TK2_DATA, ASPECT_TANF_SLOT, 8},
@@ -57,11 +58,11 @@ _Static_assert(TK2_BOUNCE + TK2_LEN_BOUNCE <= TK2_FADE && TK2_FADE + TK2_LEN_FAD
                TK2_CANVAS_PUBLISH + TK2_LEN_CANVAS_PUBLISH <= TK2_ASPECT && TK2_ASPECT + TK2_LEN_ASPECT <= TK2_ASPECT_VERT &&
                TK2_ASPECT_VERT + TK2_LEN_ASPECT_VERT <= TK2_TELESCOPE && TK2_TELESCOPE + TK2_LEN_TELESCOPE <= TK2_DRS &&
                TK2_DRS + TK2_LEN_DRS <= TK2_DRS_LEVELS && TK2_DRS_LEVELS + TK2_LEN_DRS_LEVELS <= TK2_SUIT &&
-               TK2_SUIT + TK2_LEN_SUIT <= TK2_VENEERS,
+               TK2_SUIT + TK2_LEN_SUIT <= TK2_FOG && TK2_FOG + TK2_LEN_FOG <= TK2_VENEERS,
                "tk2 veneers: two rows overlap");
 _Static_assert(TK2_FADE % 16 == 0 && TK2_CANVAS_OWN % 16 == 0 && TK2_CANVAS_CHECK % 16 == 0 && TK2_CANVAS_PUBLISH % 16 == 0 &&
                TK2_ASPECT % 16 == 0 && TK2_ASPECT_VERT % 16 == 0 && TK2_TELESCOPE % 16 == 0 && TK2_DRS % 16 == 0 &&
-               TK2_DRS_LEVELS % 16 == 0 && TK2_SUIT % 16 == 0 && TK2_VENEERS % 16 == 0, "tk2 veneers: 16-byte aligned");
+               TK2_DRS_LEVELS % 16 == 0 && TK2_SUIT % 16 == 0 && TK2_FOG % 16 == 0 && TK2_VENEERS % 16 == 0, "tk2 veneers: 16-byte aligned");
 _Static_assert(TK2_VENEERS <= TK2_TAIL_LEN, "tk2 veneers: the block passes the verified tail");
 _Static_assert(TK2_PAGE_STEP + 12 <= TK2_PAGE_REQUEST && TK2_PAGE_REQUEST + 8 <= TK2_PAGE_OWN && TK2_PAGE_OWN + 8 <= ASPECT_DATA_SLOT &&
                ASPECT_ATANF_SLOT + 8 <= TK2_PAGE_DRS, "tk2 data page: two slots overlap");

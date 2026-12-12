@@ -36,6 +36,11 @@ compiled without game files against a module image laid out as the NS2 main that
 - Suit auto-equip (tk2_suit.h, 1.4.3's play-only mod): the pouch screen's call of PouchMgr::equip goes through a veneer
   to the host's hook. Checked: the call, the veneer, the first word of every game function the hook calls, and
   TOTK_SUIT_EQUIP=0 leaving all of it as shipped.
+- Fog-of-war map (tk2_fog.h, 1.4.3's play-only mod): the Hero's Path writer, the shrine icon query and the big map's
+  name call go through one veneer to the host's hook, only with a fog table (TOTK_FOG_TABLE; here an empty one) and a Metal
+  side the runtime finds by name (the harness stands one in). Checked: the three calls, the veneer, the Metal side's start
+  with the table, TOTK_FOG_SHRINES=0 patching the Hero's Path call alone, and no table or TOTK_FOG=0 leaving all of it as
+  shipped.
 - TOTK_PCHTXT (pchtxt.h, as on 1.4.3): a line is applied before the patches; a line on a site of tk2_pchtxt_sites.h
   stops the start. That table is kept equal to the rewriter's signed jump tables for this build (scripts/patch_sites.py)
   and every word the patches check (this harness's SITES).
@@ -48,6 +53,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -57,7 +63,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TOTK = ROOT / 'games/totk'
 SWITCHES = ('TOTK_PCHTXT', 'TOTK_REALTIME', 'TOTK_HIGHFPS_FIX', 'TOTK_FADE_FIX', 'TOTK_EXCL_ACQUIRE', 'TOTK_OUTPUT_RES',
             'TOTK_ROMFS_PATCHES_OUT', 'TOTK_ASPECT', 'TOTK_ASPECT_VERT', 'TOTK_TELESCOPE_REALTIME', 'TOTK_FIXED_RES',
-            'TOTK_DRS_TARGET_MS', 'TOTK_DRS_STEPS', 'TOTK_SUIT_EQUIP')
+            'TOTK_DRS_TARGET_MS', 'TOTK_DRS_STEPS', 'TOTK_SUIT_EQUIP', 'TOTK_FOG', 'TOTK_FOG_TABLE', 'TOTK_FOG_SHRINES',
+            'TOTK_FOG_SHRINE_DIM', 'TOTK_FOG_SHRINE_PCT', 'TOTK_FOG_RADIUS', 'TOTK_FOG_DARK', 'TOTK_FOG_LOG', 'TOTK_PROFILE_DIR')
 ASPECT_LINE = ('Tears of the Kingdom NS2 aspect ratio: the settings panel picks 16:9 / 16:10 / 21:9 / 32:9, starts at %s; '
                '4 site(s), vertical view kept below 16:9')
 OVERLAY_SCRIPT = TOTK / 'scripts/make_output_res_overlay.py'
@@ -113,6 +120,32 @@ class Tk2Patches(unittest.TestCase):
         self.assertIn('event-skip sound stop also at an immediate duck release (4 words)', result.stderr)
         self.assertIn('fixed resolution: the dynamic resolution scale is held at 100 %', result.stderr)
         self.assertIn('suit auto-equip hook enabled (main+0x221a160', result.stderr)
+        self.assertIn('fog map off: table user-data/fog-map/totk_fog.bin: missing', result.stderr)
+
+    def fog_table(self, content=None):
+        """A fog table with no tiles, shrines or towers: the 80-byte header and a region map of 255 (no tower) a cell."""
+        cells = 750 * 625
+        header = b'TOTKFOGT' + struct.pack('<I', 1) + struct.pack('<3I', 0, 0, 0) + struct.pack('<4I', 80, 80, 80, 80) + \
+            struct.pack('<2I', 750, 625) + struct.pack('<5I', 0, 0, 0, 0, 0) + struct.pack('<I', 80 + cells) + bytes(8)
+        path = Path(tempfile.mkdtemp(dir=self.directory.name)) / 'totk_fog.bin'
+        path.write_bytes(header + b'\xff' * cells if content is None else content)
+        return str(path)
+
+    def test_fog_map(self):
+        """With a fog table the three calls go to one veneer and the Metal side starts; TOTK_FOG_SHRINES=0 keeps the
+        Hero's Path call only; no table, a bad one or TOTK_FOG=0 leaves the game as shipped."""
+        table = self.fog_table()
+        result = self.assert_passes('fog', TOTK_FOG_TABLE=table)
+        self.assertIn(f'fog map on (NS2 1.4.3, table {table}): reveal radius 60 m, unvisited keeps 30%; shrines on at 65% of a region, '
+                      'tower shares on the big map (TOTK_FOG=0 off); veneer main+0x', result.stderr)
+        result = self.assert_passes('fog-no-shrines', TOTK_FOG_TABLE=table, TOTK_FOG_SHRINES='0')
+        self.assertIn('shrines off at 65% of a region (TOTK_FOG=0 off)', result.stderr)
+        result = self.assert_passes('patch', TOTK_FOG_TABLE=self.fog_table(b'not a table'))
+        self.assertIn('fog map off: table', result.stderr)
+        self.assertIn(': not a fog table', result.stderr)
+        result = self.assert_passes('as-shipped', TOTK_FOG='0', TOTK_FOG_TABLE=table, TOTK_REALTIME='0', TOTK_HIGHFPS_FIX='0',
+                                    TOTK_OUTPUT_RES='0', TOTK_TELESCOPE_REALTIME='0', TOTK_SUIT_EQUIP='0')
+        self.assertIn('fog map off (TOTK_FOG=0)', result.stderr)
 
     def test_dynamic_resolution(self):
         """TOTK_FIXED_RES=0 steers the game's own controller on the host's GPU time, with the 95-70 % levels or, with
@@ -233,9 +266,13 @@ class Tk2Patches(unittest.TestCase):
                               ('telescope-tail-in-use', 'telescope veneer space in use'),
                               ('levels-tail-in-use', 'dynamic resolution levels veneer space in use'),
                               ('mismatch-suit', 'suit auto-equip code differs from verified 1.4.3'),
-                              ('suit-tail-in-use', 'suit auto-equip veneer space in use')):
+                              ('suit-tail-in-use', 'suit auto-equip veneer space in use'),
+                              ('mismatch-fog', 'fog map code differs from verified 1.4.3'),
+                              ('fog-tail-in-use', 'fog map veneer space in use')):
             with self.subTest(mode):
                 env = {'TOTK_FIXED_RES': '0'} if mode in ('mismatch-drs', 'mismatch-levels', 'levels-tail-in-use') else {}
+                if mode in ('mismatch-fog', 'fog-tail-in-use'):
+                    env = {'TOTK_FOG_TABLE': self.fog_table()}   # the mod patches (and checks) only with a table
                 result = self.run_mode(mode, **env)
                 self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
                 self.assertIn(message, result.stdout)

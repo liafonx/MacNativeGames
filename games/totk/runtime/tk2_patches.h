@@ -291,6 +291,7 @@ static void patch_skip_stop(Module *m) {
 
 #include "tk2_drs.h"      /* dynamic resolution on the Mac's GPU time (patch_drs) */
 #include "tk2_suit.h"     /* suit auto-equip, the play-only mod (patch_suit) */
+#include "tk2_fog.h"      /* fog-of-war map, the play-only mod (patch_fog) */
 #include "tk2_canvas.h"   /* the settings panel's resolution (patch_canvas) */
 #include "aspect_patch.h"   /* the settings panel's aspect ratio (patch_aspect) */
 
@@ -328,4 +329,5 @@ static void tk2_patches(Module *m) {
     patch_skip_stop(m);
     patch_drs(m, block);
     patch_suit(m, block);
+    patch_fog(m, block);
 }
