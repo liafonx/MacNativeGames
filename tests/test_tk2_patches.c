@@ -61,6 +61,10 @@ static const struct { uint64_t off; uint32_t original; } SITES[] = {
     /* its levels: the builder's two calls, then the builder, the constructor's pool and the picker's walk */
     {0x6bb450, 0x940001ec}, {0xb72afc, 0x17ed2441}, {0xb72af8, 0xd50323ff}, {0x6bbc00, 0xd503237f}, {0x6bbc04, 0xd101c3ff},
     {0xb72a24, 0x52800117}, {0xb72a74, 0xb9017a97}, {0x6b8a50, 0xf940ae68}, {0x6b8a68, 0xb940114b}, {0x6b8a8c, 0xb9400557},
+    /* suit auto-equip (tk2_suit.h): the pouch screen's call of PouchMgr::equip, then the first words of what the hook calls */
+    {0x221a160, 0x97fc8c24}, {0x213d1f0, 0xd503237f}, {0x213d1f4, 0xa9be7bfd}, {0x2144f28, 0xd503237f}, {0xda30e0, 0xd503237f},
+    {0x54f688, 0x34000563}, {0x3087d0, 0x34000823}, {0x727528, 0xd503237f}, {0x864b40, 0xd503237f}, {0x5923d0, 0xd503237f},
+    {0xa876d4, 0xf900001f}, {0xaeead0, 0x39403008}, {0x880f4, 0x39403008},
 };
 enum { STEP_SITES = 12, BOUNCE_SITES = 3, FADE_SITES = 8, CANVAS_SITES = 11, CANVAS_BRANCHES = 3, ASPECT_SITES = 8,
        ASPECT_BRANCHES = 4, FADE_VENEER = BLOCK + 32, CANVAS_OWN = BLOCK + 112, CANVAS_CHECK = BLOCK + 144,
@@ -68,8 +72,8 @@ enum { STEP_SITES = 12, BOUNCE_SITES = 3, FADE_SITES = 8, CANVAS_SITES = 11, CAN
        ASPECT_RATIO = 56 /* the ratio's float on the data page */ };
 enum { CANVAS_FROM = STEP_SITES + BOUNCE_SITES + FADE_SITES, ASPECT_FROM = CANVAS_FROM + CANVAS_SITES,
        TELESCOPE_FROM = ASPECT_FROM + ASPECT_SITES, SKIP_FROM = TELESCOPE_FROM + 5, DRS_FROM = SKIP_FROM + 6,
-       LEVELS_FROM = DRS_FROM + 9, SITES_END = LEVELS_FROM + 10,
-       TELESCOPE_VENEER = BLOCK + 992, DRS_VENEER = BLOCK + 1008, LEVELS_VENEER = BLOCK + 1040, VENEERS_END = BLOCK + 1120,
+       LEVELS_FROM = DRS_FROM + 9, SUIT_FROM = LEVELS_FROM + 10, SITES_END = SUIT_FROM + 13,
+       TELESCOPE_VENEER = BLOCK + 992, DRS_VENEER = BLOCK + 1008, LEVELS_VENEER = BLOCK + 1040, SUIT_VENEER = BLOCK + 1120, VENEERS_END = BLOCK + 1136,
        DRS_SLOT = 128 /* GPU ms / target on the data page */ };
 /* The levels veneer calls the host through the host-stack thunk (hle_stack.c); here the function itself. */
 void *runtime_hle_wrap_named(void *fn, const char *name) { (void)name; return fn; }
@@ -571,8 +575,8 @@ static void check_skip(void) {
 static void check_drs_fixed(void) {
     CHECK(word_at(0x6b8b8c) == 0x52a7f009, "fixed resolution: main+0x6b8b8c is %#x, not mov w9, #1.0", word_at(0x6b8b8c));
     CHECK(word_at(0x6b8714) == 0xbd400d21, "fixed resolution: the GPU-time input changed");
-    check_unchanged(DRS_FROM + 2, SITES_END, "fixed resolution");
-    CHECK(empty(DRS_VENEER, VENEERS_END), "fixed resolution wrote the dynamic resolution veneers");
+    check_unchanged(DRS_FROM + 2, SUIT_FROM, "fixed resolution");
+    CHECK(empty(DRS_VENEER, SUIT_VENEER), "fixed resolution wrote the dynamic resolution veneers");
 }
 /* TOTK_FIXED_RES=0: the input load branches to a veneer that loads budget [x19+0xc] * (GPU ms / target) from the data page;
    with levels, the builder's two calls go through the levels veneer, which calls the builder and then the host. */
@@ -589,8 +593,8 @@ static void check_drs(int levels) {
     dm_drs_gpu_note(10.0); memcpy(&r, m.base + DATA_PAGE + DRS_SLOT, 4);
     CHECK(near(r, 0.5), "10 ms against TOTK_DRS_TARGET_MS=20: %g, not 0.5", r);
     if (!levels) {
-        check_unchanged(LEVELS_FROM, SITES_END, "TOTK_DRS_STEPS=0");
-        CHECK(empty(LEVELS_VENEER, VENEERS_END), "TOTK_DRS_STEPS=0 wrote the levels veneer");
+        check_unchanged(LEVELS_FROM, SUIT_FROM, "TOTK_DRS_STEPS=0");
+        CHECK(empty(LEVELS_VENEER, SUIT_VENEER), "TOTK_DRS_STEPS=0 wrote the levels veneer");
         return;
     }
     const uint32_t bl = word_at(0x6bb450);
@@ -603,7 +607,23 @@ static void check_drs(int levels) {
     CHECK((call & 0xfc000000u) == 0x94000000u && LEVELS_VENEER + 0x20 + imm * 4 == 0x6bbc00, "levels veneer: bl to the builder");
     uint64_t host; memcpy(&host, m.base + LEVELS_VENEER + 0x48, 8);
     CHECK(host != 0, "levels veneer: no host address");
-    check_unchanged(LEVELS_FROM + 2, SITES_END, "levels");
+    check_unchanged(LEVELS_FROM + 2, SUIT_FROM, "levels");
+}
+/* Suit auto-equip (tk2_suit.h): the pouch screen's call goes to the veneer, which jumps to the host's hook through its
+   literal; the words the hook relies on stay. on = 0: TOTK_SUIT_EQUIP=0 leaves the call and the veneer alone. */
+static void check_suit(int on) {
+    const uint32_t bl = word_at(0x221a160);
+    int64_t imm = bl & 0x3ffffff; if (imm & (1 << 25)) imm -= 1 << 26;
+    if (!on) {
+        check_unchanged(SUIT_FROM, SITES_END, "TOTK_SUIT_EQUIP=0");
+        CHECK(empty(SUIT_VENEER, VENEERS_END), "TOTK_SUIT_EQUIP=0 wrote the suit veneer");
+        return;
+    }
+    CHECK((bl & 0xfc000000u) == 0x94000000u && 0x221a160 + imm * 4 == SUIT_VENEER, "suit call: %#x is not a BL to its veneer", bl);
+    CHECK(word_at(SUIT_VENEER) == 0x58000050 && word_at(SUIT_VENEER + 4) == 0xd61f0200, "suit veneer: ldr x16, #8; br x16");
+    uint64_t hook; memcpy(&hook, m.base + SUIT_VENEER + 8, 8);
+    CHECK(hook != 0, "suit veneer: no hook address");
+    check_unchanged(SUIT_FROM + 1, SITES_END, "suit auto-equip");
 }
 /* The layout table (tk2_layout.h): no two rows of one space overlap, the block fits the verified tail and this image's. */
 static void check_layout(void) {
@@ -651,6 +671,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "mismatch-levels")) memcpy(m.base + 0x6b8a68, &odd, 4);
     if (!strcmp(mode, "telescope-tail-in-use")) m.base[TELESCOPE_VENEER + 4] = 1;
     if (!strcmp(mode, "levels-tail-in-use")) m.base[LEVELS_VENEER + 0x48] = 1;
+    if (!strcmp(mode, "mismatch-suit")) memcpy(m.base + 0x5923d0, &odd, 4);
+    if (!strcmp(mode, "suit-tail-in-use")) m.base[SUIT_VENEER + 12] = 1;
     runtime_game_patches(&m);
 
     if (!strcmp(mode, "pchtxt")) CHECK(word_at(0x100000) == 0xd503201f, "TOTK_PCHTXT's line: main+0x100000 is %#x", word_at(0x100000));
@@ -664,6 +686,7 @@ int main(int argc, char **argv) {
         CHECK(v[0] == 0 && v[1] == 0 && v[2] == 0, "the data page was written");
         check_unchanged(TELESCOPE_FROM, DRS_FROM, "as shipped");
         check_drs_fixed();
+        check_suit(0);
     } else if (!strcmp(mode, "realtime-only")) {
         check_frame_step();
         check_unchanged(STEP_SITES, CANVAS_FROM, "TOTK_HIGHFPS_FIX=0");
@@ -697,6 +720,7 @@ int main(int argc, char **argv) {
         check_drs(!strcmp(mode, "drs"));
         check_telescope();
         check_skip();
+        check_suit(1);
     } else if (!strcmp(mode, "layout")) {
         check_layout();
     } else {
@@ -707,6 +731,7 @@ int main(int argc, char **argv) {
         check_telescope();
         check_skip();
         check_drs_fixed();
+        check_suit(1);
         check_resolution(!strcmp(mode, "overlay"));
         check_aspect(0);
         check_aspect_ratios();

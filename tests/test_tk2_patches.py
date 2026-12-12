@@ -33,6 +33,9 @@ compiled without game files against a module image laid out as the NS2 main that
   Checked: every site and veneer word, the fixed 100 % scale by default, under TOTK_FIXED_RES=0 the GPU time the host
   hands the data page and the 95-70 % levels veneer around the game's level builder, and the layout table of the
   patch-area tail and the data page (no two rows overlap, all within the verified tail).
+- Suit auto-equip (tk2_suit.h, 1.4.3's play-only mod): the pouch screen's call of PouchMgr::equip goes through a veneer
+  to the host's hook. Checked: the call, the veneer, the first word of every game function the hook calls, and
+  TOTK_SUIT_EQUIP=0 leaving all of it as shipped.
 - TOTK_PCHTXT (pchtxt.h, as on 1.4.3): a line is applied before the patches; a line on a site of tk2_pchtxt_sites.h
   stops the start. That table is kept equal to the rewriter's signed jump tables for this build (scripts/patch_sites.py)
   and every word the patches check (this harness's SITES).
@@ -54,7 +57,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TOTK = ROOT / 'games/totk'
 SWITCHES = ('TOTK_PCHTXT', 'TOTK_REALTIME', 'TOTK_HIGHFPS_FIX', 'TOTK_FADE_FIX', 'TOTK_EXCL_ACQUIRE', 'TOTK_OUTPUT_RES',
             'TOTK_ROMFS_PATCHES_OUT', 'TOTK_ASPECT', 'TOTK_ASPECT_VERT', 'TOTK_TELESCOPE_REALTIME', 'TOTK_FIXED_RES',
-            'TOTK_DRS_TARGET_MS', 'TOTK_DRS_STEPS')
+            'TOTK_DRS_TARGET_MS', 'TOTK_DRS_STEPS', 'TOTK_SUIT_EQUIP')
 ASPECT_LINE = ('Tears of the Kingdom NS2 aspect ratio: the settings panel picks 16:9 / 16:10 / 21:9 / 32:9, starts at %s; '
                '4 site(s), vertical view kept below 16:9')
 OVERLAY_SCRIPT = TOTK / 'scripts/make_output_res_overlay.py'
@@ -109,6 +112,7 @@ class Tk2Patches(unittest.TestCase):
         self.assertIn('telescope vertical aim takes the frame ratio (main+0x2470e9c)', result.stderr)
         self.assertIn('event-skip sound stop also at an immediate duck release (4 words)', result.stderr)
         self.assertIn('fixed resolution: the dynamic resolution scale is held at 100 %', result.stderr)
+        self.assertIn('suit auto-equip hook enabled (main+0x221a160', result.stderr)
 
     def test_dynamic_resolution(self):
         """TOTK_FIXED_RES=0 steers the game's own controller on the host's GPU time, with the 95-70 % levels or, with
@@ -203,7 +207,8 @@ class Tk2Patches(unittest.TestCase):
         self.assertEqual(space['extra_kib'](2048, 1152), 0)
 
     def test_the_switches_leave_the_game_as_shipped(self):
-        self.assert_passes('as-shipped', TOTK_REALTIME='0', TOTK_HIGHFPS_FIX='0', TOTK_OUTPUT_RES='0', TOTK_TELESCOPE_REALTIME='0')
+        self.assert_passes('as-shipped', TOTK_REALTIME='0', TOTK_HIGHFPS_FIX='0', TOTK_OUTPUT_RES='0', TOTK_TELESCOPE_REALTIME='0',
+                           TOTK_SUIT_EQUIP='0')
         self.assert_passes('realtime-only', TOTK_HIGHFPS_FIX='0')
         self.assert_passes('no-fade', TOTK_FADE_FIX='0')
         self.assert_passes('no-canvas', TOTK_OUTPUT_RES='0')
@@ -226,7 +231,9 @@ class Tk2Patches(unittest.TestCase):
                               ('mismatch-drs', 'dynamic resolution code differs from verified 1.4.3'),
                               ('mismatch-levels', 'dynamic resolution level code differs from verified 1.4.3'),
                               ('telescope-tail-in-use', 'telescope veneer space in use'),
-                              ('levels-tail-in-use', 'dynamic resolution levels veneer space in use')):
+                              ('levels-tail-in-use', 'dynamic resolution levels veneer space in use'),
+                              ('mismatch-suit', 'suit auto-equip code differs from verified 1.4.3'),
+                              ('suit-tail-in-use', 'suit auto-equip veneer space in use')):
             with self.subTest(mode):
                 env = {'TOTK_FIXED_RES': '0'} if mode in ('mismatch-drs', 'mismatch-levels', 'levels-tail-in-use') else {}
                 result = self.run_mode(mode, **env)
