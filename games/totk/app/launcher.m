@@ -31,8 +31,8 @@
 #include "../third_party/d2r_gfx/gfx/nvn/include/totk_ui_lang.h"
 #include "../third_party/d2r_gfx/gfx/nvn/totk_shader_contrib.h"
 #include "../third_party/d2r_gfx/gfx/nvn/totk_contrib_upload.h"
-#ifdef TOTK_GAME_V143
-#include "settings_txt.h"   /* <data>/settings.txt, TOTK 1.4.3 local build only */
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
+#include "settings_txt.h"   /* <data>/settings.txt, TOTK 1.4.3 (Switch 1 and Switch 2 Edition) local build only */
 #endif
 
 static void show_error(NSString *detail) {
@@ -520,7 +520,7 @@ int runtime_app_launch(int argc, char **argv, char ***boot) {
            TOTK_GAME_SLOT_DIR shares one game slot with another build of the game: one game at a time on the Mac). */
         NSString *(^env_or)(const char *, NSString *) = ^NSString *(const char *name, NSString *fallback) {
             const char *v = getenv(name); return v && *v ? @(v) : fallback; };
-#ifdef TOTK_GAME_V143
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
         /* Local build only: the player's settings, <data>/settings.txt, one TOTK_NAME=value per line (# starts a comment), read at
            each launch. A line here wins over the app's Info.plist environment; a bad line shows an alert instead of a start. */
         { NSString *path = [data stringByAppendingPathComponent:@"settings.txt"];

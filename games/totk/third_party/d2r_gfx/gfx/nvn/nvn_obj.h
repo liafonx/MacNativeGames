@@ -352,7 +352,7 @@ int botw_wb_staged_skip_on(void);   /* TOTK_WB_STAGED_NOWAIT=0 waits for the upl
    rendered (and staged) the listed textures (the game waits for its own sync before invalidating), then, when one of
    them needs a read-back blit (it runs on the queue behind the uploads), for uploads to finish. */
 #define BOTW_WB_IS_STAGED(e) WB_STAGED(e)   /* TOTK_TIMELINE wb_out: a list with a read-back blit */
-#ifdef TOTK_GAME_V143
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
 /* TOTK 1.4.3 (nvn_mtl.m wb_up_wait): the uploads to wait for are those of the listed textures' own
    batches. Every upload command buffer starts with a full queue barrier, so "all uploads" was the whole GPU backlog (about
    4.8 ms a frame at 3456x1944). */

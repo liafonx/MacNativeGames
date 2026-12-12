@@ -1462,7 +1462,7 @@ FRAG_MATH_RELAXED, FRAG_MATH_NOT_FRAGMENT, FRAG_MATH_DEPTH, FRAG_MATH_ULP_STEP =
 
 def frag_math_rule(version):
     """The relaxed-math rule that the libraries of `version` follow, or None: every library compiles with safe math."""
-    return FRAG_MATH_RULE if version == 'v143' else None
+    return FRAG_MATH_RULE if version in ('v143', 'tk2') else None   # TOTK 1.4.3 and its NS2 Edition (the same programs)
 
 
 def _fm_entry(s, kind):
@@ -3462,7 +3462,7 @@ def main_ns2(args, dump):
         say(f'done in {(time.time() - t0) / 60:.0f} min: {out}; unsigned, install with ios/tools/install_device.py')
         return
     step_shader_libs(tree, logs, version=v)
-    step_app(tree, out, logs, version=v, game=v, game_data=args.mac_game_data or 'app')
+    step_app(tree, out, logs, version=v, game=v, button_icons=bool(args.button_icons) and v == 'tk2', game_data=args.mac_game_data or 'app')
     run([LSREGISTER, '-f', out], logs / 'register-app.log')
     say('4/4 app: macOS checks the app once (seconds when this app folder was checked before, a few minutes for a new one)')
     t1 = time.time()

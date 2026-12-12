@@ -41,6 +41,7 @@ class Rule(unittest.TestCase):
 
     def test_only_totk_143_follows_it(self):
         self.assertEqual(build_app.frag_math_rule('v143'), build_app.FRAG_MATH_RULE)
+        self.assertEqual(build_app.frag_math_rule('tk2'), build_app.FRAG_MATH_RULE)   # the NS2 Edition: the same programs
         for version in ('v0', 'v121', 'botw160', 'botw190', 'pkp', 'dkb'):
             self.assertIsNone(build_app.frag_math_rule(version))
             self.assertEqual(build_app.shader_lib_identity('fake 1', version), 'fake 1 -fmetal-math-mode=safe')

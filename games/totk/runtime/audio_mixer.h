@@ -13,8 +13,8 @@
 #define AUDIO_EOS_PLAYS_ON 0
 #endif
 
-/* Volume ramps and depop (audio_mixer.c voice_ramp_mix): Breath of the Wild and Tears of the Kingdom 1.4.3. TOTK_AUDIO_RAMP=0 turns them off. */
-#if defined(GAME_BOTW) || defined(TOTK_GAME_V143)
+/* Volume ramps and depop (audio_mixer.c voice_ramp_mix): Breath of the Wild and Tears of the Kingdom 1.4.3 (Switch 1 and Switch 2 Edition). TOTK_AUDIO_RAMP=0 turns them off. */
+#if defined(GAME_BOTW) || defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
 #define AUDIO_RAMP 1
 #endif
 
