@@ -31,6 +31,8 @@ corpus, rekey = load('ns2_shader_corpus'), load('ns2_rekey')
 _spec = importlib.util.spec_from_file_location('oot_ns2_shader_corpus', ROOT / 'games/oot/scripts/ns2_shader_corpus.py')
 oot_corpus = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(oot_corpus)
 from shader_list import ShaderList  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from game_build import without  # noqa: E402  a file as a game compiles it (unification)
 sys.path.insert(0, str(ROOT))
 import build_app  # noqa: E402
 import update_runtime  # noqa: E402
@@ -97,7 +99,7 @@ class KeyRule(unittest.TestCase):
 
 class KeyRuleName(unittest.TestCase):
     def test_the_runtime_and_the_tools_name_the_same_rule(self):
-        text = (NVN / 'nvn_ctl.h').read_text()
+        text = without(NVN / 'nvn_ctl.h', 'fefw')   # games/totk's and games/oot's rules, not fefw's lines
         rules = dict((g, r) for r, g in re.findall(r'#define NVN2_KEY_RULE "([^"]+)"\s*/\* game: (\w+)', text))
         self.assertEqual(rules, {'totk': corpus.KEY_RULE, 'oot': oot_corpus.KEY_RULE})
         self.assertEqual(update_runtime.runtime_key_rule(), corpus.KEY_RULE)

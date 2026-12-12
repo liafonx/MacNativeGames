@@ -23,6 +23,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tools.port_app import bundle, digests as digests_module, game_data, pipelines, shader_data  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
+from game_build import game_text  # noqa: E402  a game's file as the game compiles it (unification)
 
 DATA = b'romfs image bytes ' * 64
 VERSION = '3.0.3'
@@ -210,12 +212,12 @@ class Pipelines(Temp):
         self.assertTrue((stage / 'Contents/MacOS/pso_manifest.tsv').is_symlink())
 
     def test_the_game_has_a_shader_list_for_the_seed_to_resolve(self):
-        text = (ROOT / 'games/acnh/assets/shader_list.tsv').read_text()
+        text = game_text((ROOT / 'games/acnh/assets/shader_list.tsv'))
         self.assertTrue(text.startswith('# Animal Crossing: New Horizons shader list'))
         self.assertGreater(sum(1 for line in text.splitlines() if line.startswith('R\t')), 400)
 
     def test_the_title_comes_after_the_whole_warm_up(self):
-        text = (ROOT / 'games/acnh/third_party/d2r_gfx/gfx/nvn/nvn_mtl.m').read_text()
+        text = game_text((ROOT / 'games/acnh/third_party/d2r_gfx/gfx/nvn/nvn_mtl.m'))
         start = text.index('\nstatic void warm_start(void) {')
         body = text[start:text.index('\n}\n', start)]
         title = body.index('while (!atomic_load(&g_warm_priority_done)) usleep(2000);')
@@ -331,13 +333,47 @@ class ShaderData(Temp):
         self.assertFalse((game / 'build/shader-seed').exists())
 
     def test_the_runtime_reads_them_through_the_links_it_always_read(self):
-        text = (ROOT / 'games/acnh/scripts/package_native_app.py').read_text()
+        text = game_text((ROOT / 'games/acnh/scripts/package_native_app.py'))
         body = text[text.index('\ndef assemble('):text.index('\ndef main(')]
         self.assertNotIn('bundle.clone_tree(seed', body, 'the seed is no longer loose in the app')
         self.assertIn('os.symlink("../Resources/game/build/shader-libs", macos / "shader-libs")', body,
                       'the runtime looks for the libraries beside its executable path')
         self.assertIn('os.symlink("../Resources/game/build/shader-seed", macos / "shader-seed")', body,
                       'and reads the warm-up list from Contents/MacOS/shader-seed (nvn_mtl.m warm_start)')
+
+
+class PinnedTranslator(unittest.TestCase):
+    """games/acnh/prebuilt/macos-arm64/totk_xlate is a link to games/mvdk's byte-identical translator (unification): the host
+    build follows it inside the repository only, to a regular file of the pinned SHA-256 (2026-12-12: an express update
+    stopped with "missing regular input" on the link)."""
+
+    def test_the_repository_link_names_the_pinned_regular_file(self):
+        host = load('acnh_build_host_translator', 'games/acnh/build_host.py')
+        real = host.pinned_translator()
+        self.assertTrue(real.is_file() and not real.is_symlink())
+        self.assertTrue(real.is_relative_to(ROOT.resolve()))
+        pin = (ROOT / 'games/acnh/prebuilt/macos-arm64/totk_xlate.sha256').read_text().split()[0]
+        self.assertEqual(hashlib.sha256(real.read_bytes()).hexdigest(), pin)
+
+    def test_a_link_out_of_the_repository_or_another_file_is_refused(self):
+        host = load('acnh_build_host_translator2', 'games/acnh/build_host.py')
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t).resolve(); root = t / 'repo'; here = root / 'games/acnh'
+            folder = here / 'prebuilt/macos-arm64'; folder.mkdir(parents=True)
+            body = b'translator bytes'
+            (folder / 'totk_xlate.sha256').write_text(hashlib.sha256(body).hexdigest() + '  totk_xlate\n')
+            (t / 'outside').write_bytes(body)
+            (folder / 'totk_xlate').symlink_to(t / 'outside')
+            with self.assertRaisesRegex(ValueError, 'outside the repository'):
+                host.pinned_translator(here, root)
+            (folder / 'totk_xlate').unlink()
+            other = root / 'games/mvdk/prebuilt/macos-arm64'; other.mkdir(parents=True)
+            (other / 'totk_xlate').write_bytes(b'another translator')
+            (folder / 'totk_xlate').symlink_to('../../../mvdk/prebuilt/macos-arm64/totk_xlate')
+            with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+                host.pinned_translator(here, root)
+            (other / 'totk_xlate').write_bytes(body)
+            self.assertEqual(host.pinned_translator(here, root), (other / 'totk_xlate').resolve())
 
 
 if __name__ == '__main__':

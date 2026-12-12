@@ -97,7 +97,7 @@ int main(void) {
                     (unsigned long long)l.size,(unsigned long long)l.layer_size,(unsigned long long)off1,l.align,l.tileH,l.tileD,
                     (unsigned long long)c->size,(unsigned long long)c->layer,(unsigned long long)c->off1,c->align,c->th,c->td);return 1;}
     }
-    {   /* nvn_swizzle_region == whole-level decode, patch, encode; it writes only inside nvn_swizzle_region_span */
+    {   /* nvn_swizzle_rect_bytes == whole-level decode, patch, encode; it writes only inside nvn_swizzle_region_span */
         static const struct { int target, format; unsigned w, h, depth, levels; } rs[] = {
             {1,0x49,1280,1280,1,7}, {1,0x25,300,77,1,4}, {4,0x42,96,96,3,3}, {2,0x25,64,48,20,3}, {1,0x48,160,160,1,8}};
         uint32_t seed = 12345; unsigned regions = 0;
@@ -122,13 +122,13 @@ int main(void) {
                 for (uint32_t j = 0; j < h; j++) memcpy(lin + ((size_t)z * rows + y + j) * lp + xb, src + (size_t)j * wb, wb);
                 check(!nvn_swizzle(&d, level, layer, lin, lp, a), "region probe encode");
                 uint8_t *before = malloc(l.size); memcpy(before, b, l.size);
-                check(!nvn_swizzle_region(&d, level, layer, xb, y, z, wb, h, src, wb, b), "region write");
+                check(!nvn_swizzle_rect_bytes(&d, level, layer, xb, y, z, wb, h, src, wb, b), "region write");
                 check(!memcmp(a, b, l.size), "region write equals the whole-level path");
                 uint64_t lo, hi; check(!nvn_swizzle_region_span(&d, level, layer, y, z, h, &lo, &hi) && hi <= l.size, "region span");
                 for (uint64_t k = 0; k < l.size; k++) if (before[k] != b[k] && (k < lo || k >= hi)) { fprintf(stderr, "case %u round %u: byte %llu written outside [%llu,%llu)\n", i, round, (unsigned long long)k, (unsigned long long)lo, (unsigned long long)hi); return 1; }
                 free(before); regions++;
             }
-            check(nvn_swizzle_region(&d, 0, 0, 0, 0, 0, 16, 1u << 30, src, 16, b) == -1, "region outside the level is refused");
+            check(nvn_swizzle_rect_bytes(&d, 0, 0, 0, 0, 0, 16, 1u << 30, src, 16, b) == -1, "region outside the level is refused");
             free(a); free(b); free(lin); free(src);
         }
         printf("region writes: %u checked\n", regions);

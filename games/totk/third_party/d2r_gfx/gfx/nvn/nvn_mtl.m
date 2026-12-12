@@ -4510,6 +4510,16 @@ static int vertex_streams_on(void) {
     if(v<0){const char *e=getenv("TOTK_VERTEX_STREAMS");v=!(e && !atoi(e));atomic_store(&g_vertex_streams_on,v);}
     return v;
 }
+/* Absent vertex inputs (absent_inputs_gpu): a float one reads w = 1; TOTK_VERTEX_DEFAULT_W=0, or "flag vertex_default_w 0"
+   in a session, gives w = 0 as before PR #2537. Probe negative 25 (g_absent_int_negative) gives an integer one the float
+   constant. */
+static _Atomic int g_vertex_default_w = -1;
+static int g_absent_int_negative;
+static int vertex_default_w(void) {
+    int v=atomic_load(&g_vertex_default_w);
+    if(v<0){const char *e=getenv("TOTK_VERTEX_DEFAULT_W");v=!(e && !atoi(e));atomic_store(&g_vertex_default_w,v);}
+    return v;
+}
 static _Atomic int g_pkg_final_cache = -1;
 static _Atomic uint64_t g_pkg_final_kept;
 static int reup_offer(id<MTLTexture> old, const reup_key *key);
@@ -4811,6 +4821,7 @@ void dm_gfx_set_flag(const char *name, int v) {
     if (!strcmp(name, "usnap_index")) { atomic_store(&g_usnap_index_on, v != 0); MLOG("[flag] usnap_index = %d", v != 0); return; }
     if (!strcmp(name, "usnap_index_check")) { atomic_store(&g_usnap_index_check, v != 0); MLOG("[flag] usnap_index_check = %d", v != 0); return; }
     if (!strcmp(name, "vertex_streams")) { atomic_store(&g_vertex_streams_on, v != 0); MLOG("[flag] vertex_streams = %d", v != 0); return; }
+    if (!strcmp(name, "vertex_default_w")) { atomic_store(&g_vertex_default_w, v != 0); MLOG("[flag] vertex_default_w = %d (absent float vertex inputs read w = %d)", v != 0, v != 0); return; }
     if (!strcmp(name, "arg_bind_cache")) { atomic_store(&g_arg_bind_cache_on, v != 0); MLOG("[flag] arg_bind_cache = %d", v != 0); return; }
     if (!strcmp(name, "pool_query_cache")) { atomic_store(&g_pool_query_on, v != 0); MLOG("[flag] pool_query_cache = %d", v != 0); return; }
     if (!strcmp(name, "pool_tls")) { (void)pool_tls_on(); atomic_store(&g_pool_tls_on, v != 0); MLOG("[flag] pool_tls = %d", v != 0); return; }
@@ -11816,7 +11827,15 @@ static void nan_trace_bind(id<MTL4RenderCommandEncoder> en) {
 static _Atomic uint64_t g_par_hits, g_par_misses;   // also the box's in-play line (play_base_take, play_overlay_text)
 static NSArray<NSString *> *g_par_fill_lists;   // the first run's pipeline lists for the background fill (warm_fill_archive)
 static NSString *g_warm_after_title;            // warm_start: the memory saver's played list, warmed (kept) after the title
+/* Where this thread builds pipelines: warm_build_rows sets it for the list being warmed, nvn_mesh_ahead.inc for its
+   background builds. PAR_AT_AHEAD: a mesh pipeline built ahead of any draw, with pass states taken from the lists' rows
+   (2026-12-12: the user's box said "现编 97 · 绘制时 没存过 97" with no draw compiling any; a replay without the
+   device's mesh archive: [mesh-ahead] 244 built, the box 174 "at a draw", 0 "[mesh] compiled ... at the draw"). Its
+   lookups are counted on their own and not in the in-play line (par_count). */
+enum { PAR_AT_DRAW, PAR_AT_APP_LIST, PAR_AT_USER_LIST, PAR_AT_AHEAD, PAR_AT_N };
+static __thread int par_at;
 static void par_count(int hit) {
+    if (par_at == PAR_AT_AHEAD) return;   // not built in play: the box's in-play line counts what a draw or the warm-up built
     uint64_t h = hit ? atomic_fetch_add(&g_par_hits, 1) + 1 : atomic_load(&g_par_hits), m = hit ? atomic_load(&g_par_misses) : atomic_fetch_add(&g_par_misses, 1) + 1;
     if ((h + m) % 1000 == 0) MLOG("管线存档：建管线 %llu 次，从存档取 %llu 次，现编 %llu 次", (unsigned long long)(h + m), (unsigned long long)h, (unsigned long long)m);
 }
@@ -11828,12 +11847,10 @@ static void par_count(int hit) {
    under it) or refused (a file holds the key and Metal does not take the descriptor: functions or state differ from the
    archived ones; Metal's own reason is logged). A first start's background fill (par_filling) is not counted; the
    packaging tool's is (mtl_pipeline_archive_tool prints its counts), to compare with the game's. */
-enum { PAR_AT_DRAW, PAR_AT_APP_LIST, PAR_AT_USER_LIST, PAR_AT_N };
 enum { PAR_RENDER, PAR_COMPUTE, PAR_MESH, PAR_KINDS };
-static __thread int par_at;   // where this thread builds pipelines: warm_build_rows sets it for the list being warmed
 static _Atomic int g_par_at_warm = PAR_AT_APP_LIST;   // the list warm_worker is on
 static _Atomic uint64_t g_par_look[PAR_AT_N][PAR_KINDS][3];   // [where][kind][hit, no file, refused]
-static const char *const PAR_AT_NAME[PAR_AT_N] = {"绘制时", "预热 App 自带清单", "预热玩家清单"};
+static const char *const PAR_AT_NAME[PAR_AT_N] = {"绘制时", "预热 App 自带清单", "预热玩家清单", "后台预编"};
 static const char *const PAR_KIND_NAME[PAR_KINDS] = {"渲染", "计算", "网格"};
 static void par_lookup_note(int kind, NSString *key, int had_file, int hit, NSError *why) {
     if (!key || !g_par_on || (atomic_load(&par_filling) && !g_compute_archive_tool)) return;   // a first start's background fill: no
@@ -12236,7 +12253,7 @@ static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvS
             /* Buffer 30 (bind_vertex_streams) holds (0, 0, 0, 1.0f) at offset 0 and zeros from offset 16. A float input that
                the game leaves unbound reads (0, 0, 0, 1), as on the Switch GPU: a Brightbloom stem has no attribute 12, and
                its shader bends each vertex by 1 - .w. Integer inputs and a bound format with no Metal match read zeros. */
-            NSUInteger off = !integer && !(a < 16 && k->attr[a].fmt) ? 0 : 16;
+            NSUInteger off = (integer ? g_absent_int_negative : !(a < 16 && k->attr[a].fmt)) ? 0 : 16;   /* negative 25: integers read the float constant */
             vd.attributes[loc].offset = off; vd.attributes[loc].bufferIndex = 30;
             vd.layouts[30].stride = MAX(vd.layouts[30].stride, off + 16); vd.layouts[30].stepFunction = MTLVertexStepFunctionConstant; vd.layouts[30].stepRate = 0;
             continue;
@@ -20128,6 +20145,19 @@ static void vbuf_log(NvShader *vs, NvShader *fs, const p_draw *dw, const p_draw_
     [seen addObject:line]; logged++;
     MLOG("[vbuf] %s", line.UTF8String);
 }
+/* The constant pso_desc's absent vertex inputs read: those a draw leaves at format 0, which no vertex stream feeds. A float
+   one reads (0, 0, 0, 1) at offset 0, as yuzu and Ryujinx give it (PR #2537: TotK's foliage bends a vertex by 1 - colour.a,
+   and with w = 0 a Brightbloom's stem without colours left its bud, #2535). An integer one reads zeros at offset 16: nothing
+   shows what the Switch gives it, and BotW, Pokopia and OOT read such inputs as indices (BotW's bone index times 48 into its
+   matrices), so it keeps the zeros it always read. vertex_default_w() 0 gives floats (0, 0, 0, 0) as before #2537, with the
+   same pipelines. */
+static uint64_t absent_inputs_gpu(void) {
+    static id<MTLBuffer> b; static uint64_t gpu; static int w = -1;
+    if (!b) { b = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared]; res_add(b); gpu = b.gpuAddress; }
+    int want = vertex_default_w();
+    if (want != w) { ((float *)b.contents)[3] = want ? 1.0f : 0.0f; w = want; }
+    return gpu;
+}
 static void bind_vertex_streams(id<MTL4RenderCommandEncoder> en, NvShader *vs) {
     uint16_t mask=vertex_streams_on()?vertex_stream_mask(vs):UINT16_MAX;
     uint64_t bound=0,omitted=0;
@@ -20143,15 +20173,7 @@ static void bind_vertex_streams(id<MTL4RenderCommandEncoder> en, NvShader *vs) {
         }
     }
     g_vertex_streams_bound+=bound;g_vertex_streams_omitted+=omitted;
-    static id<MTLBuffer> zero;static uint64_t zero_gpu;
-    if(!zero){
-        zero=[g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];res_add(zero);zero_gpu=zero.gpuAddress;
-        // Unbound float vertex inputs read offset 0 (the vertex descriptor in the pipeline build): (0, 0, 0, 1), the Switch
-        // GPU's default. TOTK_VERTEX_DEFAULT_W=0 keeps the old zeros there.
-        const char *e=getenv("TOTK_VERTEX_DEFAULT_W");
-        if(!(e&&!atoi(e))){static const float w1[4]={0,0,0,1};memcpy(zero.contents,w1,sizeof w1);}
-    }
-    enc_r_vbuf(en,30,zero_gpu);
+    enc_r_vbuf(en,30,absent_inputs_gpu());
 }
 static void mfxup_queue_residency(void) {   // the upscaler's own output textures, once they exist
     static int added; if (added) return;
@@ -22238,7 +22260,7 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
    strips of 724x88 or 1024x64 texels, about 60 of them in a burst every minute or so. Each strip decoded the whole level
    into a linear copy, patched it and encoded the whole level back (~7 ms on the calling thread, inside the replay
    section, so the next submit waited for it too), and unprotected every page of the texture: 195 of the 951 long frames
-   of that play log, 5.3 s of their excess. Only the strip's bytes are written now (nvn_swizzle_region, the same
+   of that play log, 5.3 s of their excess. Only the strip's bytes are written now (nvn_swizzle_rect_bytes, the same
    addressing), and only the block rows they lie in are prepared for the host write. 1: written; 0: not handled here
    (linear storage, a rectangle the helper refuses), nothing written; -2: the memory faulted (the write is skipped, as in
    the whole-level path). */
@@ -22259,7 +22281,7 @@ static int texels_write_region(const tex_t *t, unsigned level, unsigned layer0, 
         sigjmp_buf jb, *prev = runtime_fault_guard;
         if (sigsetjmp(jb, 1)) { runtime_fault_guard = prev; guarded_read_fault("WriteTexels 写回排布", t->mem + lo, (size_t)(hi - lo)); return -2; }
         runtime_fault_guard = &jb;
-        int rc = nvn_swizzle_region(&t->d, level, layer, (uint32_t)x0, (uint32_t)y0, zz, (uint32_t)wb, (uint32_t)hb, src + (size_t)z * img, row, t->mem);
+        int rc = nvn_swizzle_rect_bytes(&t->d, level, layer, (uint32_t)x0, (uint32_t)y0, zz, (uint32_t)wb, (uint32_t)hb, src + (size_t)z * img, row, t->mem);
         runtime_fault_guard = prev;
         if (rc) die("WriteTexels: region write refused after its span was accepted");
     }
@@ -23769,7 +23791,7 @@ static void hud_more_lines(uint64_t now) {
         uint64_t miss[PAR_AT_N][3] = {{0}};   // par_lookup_note's counts, every kind (render, compute, mesh) added up
         for (int at = 0; at < PAR_AT_N; at++) for (int k = 0; k < PAR_KINDS; k++) for (int w = 1; w < 3; w++) miss[at][w] += atomic_load(&g_par_look[at][k][w]);
         miss_overlay_text(l, sizeof l, miss[PAR_AT_DRAW][1], miss[PAR_AT_DRAW][2], miss[PAR_AT_APP_LIST][1] + miss[PAR_AT_APP_LIST][2],
-                          miss[PAR_AT_USER_LIST][1] + miss[PAR_AT_USER_LIST][2]);
+                          miss[PAR_AT_USER_LIST][1] + miss[PAR_AT_USER_LIST][2], miss[PAR_AT_AHEAD][1] + miss[PAR_AT_AHEAD][2]);
         hud_line_publish(HUD_MISS, l, now);
 }
 #include "hud_panel.inc"   /* shared: the FPS / shader / load boxes and the corner panel */
@@ -27335,7 +27357,8 @@ int mtl_probe_vertex_input_types(void) {
 
 /* Render through the same descriptor and stream-binding helper as draw_inner.
    Populate every unused stream with poison; change the used color stream; use
-   the descriptor's default-input fallback, (0, 0, 0, 1); compare both modes to expected pixels. */
+   the descriptor's absent-input fallback (a float input reads (0, 0, 0, 1), an integer one zeros);
+   compare both modes to expected pixels. */
 int mtl_probe_vertex_streams(void) {
     mtl_init();int checked=0;
     const size_t size=16384;void *mem=NULL;if(posix_memalign(&mem,size,size)||!mem)MDIE("vertex stream probe memory");
@@ -27344,14 +27367,16 @@ int mtl_probe_vertex_streams(void) {
     float colors[12]={.25,.5,.75,1,.25,.5,.75,1,.25,.5,.75,1};memcpy((uint8_t *)mem+256,colors,sizeof colors);
     float poison[12]={1,0,1,1,1,0,1,1,1,0,1,1};memcpy((uint8_t *)mem+512,poison,sizeof poison);
     NSError *error=nil;
-    NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\nstruct In { float4 p [[attribute(0)]]; float4 c [[attribute(3)]]; }; struct Out { float4 p [[position]]; float4 c; }; vertex Out vs(In i [[stage_in]]) { return {i.p,i.c}; } fragment float4 fs(Out i [[stage_in]]) { return i.c; }\n";
+    NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\nstruct In { float4 p [[attribute(0)]]; float4 c [[attribute(3)]]; uint4 u [[attribute(4)]]; }; struct Out { float4 p [[position]]; float4 c; }; vertex Out vs(In i [[stage_in]]) { return {i.p,any(i.u!=0)?i.c*0.5:i.c}; } fragment float4 fs(Out i [[stage_in]]) { return i.c; }\n";
     id<MTLLibrary> lib=[g_dev newLibraryWithSource:source options:nil error:&error];if(!lib)MDIE("vertex stream probe shader: %s",error.localizedDescription.UTF8String);
     NvShader *vs=[NvShader new],*fs=[NvShader new];vs->fn=[lib newFunctionWithName:@"vs"];fs->fn=[lib newFunctionWithName:@"fs"];
-    vs->rf.route_b=1;vs->rf.nv=2;vs->rf.v[0].loc=0;vs->rf.v[0].nvn=0;vs->rf.v[1].loc=3;vs->rf.v[1].nvn=3;vs->io=fs->io=@{};
+    vs->rf.route_b=1;vs->rf.nv=3;vs->rf.v[0].loc=0;vs->rf.v[0].nvn=0;vs->rf.v[1].loc=3;vs->rf.v[1].nvn=3;vs->io=fs->io=@{};
+    vs->rf.v[2].loc=4;vs->rf.v[2].nvn=4;vs->rf.v[2].ct=NVN_CT_UINT;   // attribute 4 stays at format 0 (S.nattr 4): an absent integer input in every scenario
     MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
     td.storageMode=MTLStorageModePrivate;td.usage=MTLTextureUsageRenderTarget;
     id<MTLTexture> texture=[g_dev newTextureWithDescriptor:td];res_add(texture);id<MTLBuffer> rb=probe_buf(1024);
     op_hdr end={OP_END,8};int saved=atomic_load(&g_vertex_streams_on), saved_arg=atomic_load(&g_arg_bind_cache_on);
+    g_absent_int_negative=getenv("TOTK_PROBE_NEGATIVE") && atoi(getenv("TOTK_PROBE_NEGATIVE"))==25;   // integers read the float constant (PR #2537 alone): any(u) halves the colour
     for(int cache_mode=0;cache_mode<2;cache_mode++)for(int mode=0;mode<2;mode++)for(int scenario=0;scenario<3;scenario++) {
         atomic_store(&g_arg_bind_cache_on,cache_mode);
         g_arg_bind_cache_negative=cache_mode && getenv("TOTK_PROBE_NEGATIVE") && atoi(getenv("TOTK_PROBE_NEGATIVE"))==15;
@@ -27377,7 +27402,7 @@ int mtl_probe_vertex_streams(void) {
         if(cache_mode && !g_arg_bind_cache_negative && g_arg_bind_skips==skips)MDIE("argument binding probe did not skip repeated addresses");checked++;
         enc_r_draw(en,MTLPrimitiveTypeTriangle,0,3);enc_r_end(en);
         enc_b_copy_texture_buffer(blit(),texture,0,0,MTLOriginMake(0,0,0),MTLSizeMake(16,16,1),rb,0,64,1024);mtl_sub_commit();mtl_finish();
-        for(unsigned i=0;i<1024;i++){int expected=scenario==2?(i%4==3?255:0):(int[]){64,128,191,255}[i%4];if(abs((int)((uint8_t *)rb.contents)[i]-expected)>1)MDIE("vertex stream probe GPU mismatch mode%d scenario%d byte%u",mode,scenario,i);checked++;}
+        for(unsigned i=0;i<1024;i++){int w1=vertex_default_w(),got=((uint8_t *)rb.contents)[i],expected=(scenario==2?(int[]){0,0,0,w1?255:0}:(int[]){64,128,191,255})[i%4];if(abs(got-expected)>1)MDIE("vertex stream probe GPU mismatch mode%d scenario%d byte%u: %d, expected %d",mode,scenario,i,got,expected);checked++;}
     }
     /* The two shader stages both use buffer(0), with distinct addresses. Change
        both inside one pass, then start a new encoder using unchanged addresses. */

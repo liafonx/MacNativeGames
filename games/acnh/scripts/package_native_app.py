@@ -81,7 +81,9 @@ def runtime_chain():
 
 def pinned_translator(digests=None):
     """Check the prebuilt shader translator against its pinned SHA-256."""
-    if not TRANSLATOR.is_file() or TRANSLATOR.is_symlink() or not os.access(TRANSLATOR, os.X_OK):
+    # A link to another game's byte-identical copy is fine (2026-12-10: mvdk's): its bytes are checked against the pin
+    # below, and clone() copies the file, not the link, into the app.
+    if not TRANSLATOR.is_file() or not os.access(TRANSLATOR, os.X_OK):
         raise ValueError(f"Missing or non-executable shader translator: {TRANSLATOR}")
     wanted = TRANSLATOR_SHA256.read_text().split()[0]
     translator = identity(TRANSLATOR, digests)

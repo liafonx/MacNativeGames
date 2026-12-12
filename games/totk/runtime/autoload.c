@@ -12,8 +12,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(GAME_FEFW) || defined(GAME_OOT)
+#else
 #include <sys/stat.h>
 #include <time.h>
+#endif
 #include <unistd.h>
 
 enum { AL_OFF, AL_WAIT, AL_PRESSING, AL_DONE };
@@ -37,6 +40,8 @@ __attribute__((constructor)) static void autoload_configure(void) {
     if (getenv("TOTK_INPUT_SCRIPT")) { fprintf(stderr, "[autoload] off: TOTK_INPUT_SCRIPT presses its own keys\n"); return; }
     atomic_store(&g_state, AL_WAIT);
     fprintf(stderr, "[autoload] on: the newest save is loaded once the game finds one (any key you press takes over)\n");
+#if defined(GAME_FEFW) || defined(GAME_OOT)
+#else
 }
 
 /* The one load after 重启游戏 (the 角色替换 page, user 2026-12-04: the mods on, back in the game without a step): the
@@ -55,6 +60,7 @@ int runtime_autoload_marker(const char *path) {
     if (!atomic_compare_exchange_strong(&g_state, &from, AL_WAIT)) return 0;
     fprintf(stderr, "[autoload] after the restart: the newest save is loaded (any key you press takes over)\n");
     return 1;
+#endif
 }
 
 static void stop(int from, const char *why) {

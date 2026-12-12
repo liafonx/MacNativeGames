@@ -233,7 +233,7 @@
       "origin": "games/ssbu/runtime/gpu_path_probe.m",
       "commit": "9fe3fdc1d08ce5e1a64d120f257d79cc2dc7c0ca",
       "source_blob": "919590ee34de60f6c90abc709961e6b00a2b9bc8",
-      "sha256": "99dea1fec0fcd7e0150c8e293e2979031ec9dd9a0921c2c5d6b1b8f9055567ae"
+      "sha256": "4dacaccfdc061bdf3edb38dc5dc9574c9e04d5c4e652fd9bdc849bd6f99ae17e"
     },
     "runtime/hid_feedback.c": {
       "origin": "games/ssbu/runtime/hid_feedback.c",
@@ -365,7 +365,7 @@
       "origin": "games/ssbu/runtime/romfs.c",
       "commit": "9fe3fdc1d08ce5e1a64d120f257d79cc2dc7c0ca",
       "source_blob": "a533f5994db732751bace464b7ff3e1e8643abab",
-      "sha256": "95b1b9b03f4a65a8274816f0b278e0eed6f5e18af776c40018052b65e22129cf"
+      "sha256": "e31958d6912176ab880b77a6ee6a470822b47b3dd8dc17178e4631b16565eca8"
     },
     "runtime/romfs_path.h": {
       "origin": "games/ssbu/runtime/romfs_path.h",
@@ -779,7 +779,7 @@
       "origin": "games/ssbu/third_party/d2r_gfx/gfx/nvn/nvn_mtl.m",
       "commit": "9fe3fdc1d08ce5e1a64d120f257d79cc2dc7c0ca",
       "source_blob": "ac51c930eb93a7818b1f20c016a92752c94d2328",
-      "sha256": "72f8c19deb2130b50907854cab848f23e3627dbb5e8a10902594075698b2e0e6"
+      "sha256": "119c1ec1aa0b0e29f56e0a317ffce1f285c08a1c2f6e82d3b6c0b08517164430"
     },
     "third_party/d2r_gfx/gfx/nvn/nvn_obj.h": {
       "origin": "games/ssbu/third_party/d2r_gfx/gfx/nvn/nvn_obj.h",

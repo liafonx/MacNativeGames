@@ -10,22 +10,26 @@ import re
 import shutil
 import subprocess
 import tempfile
+import sys
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from game_build import game_text  # noqa: E402  a file as a game compiles it (unification)
 
 ROOT = Path(__file__).resolve().parents[1]
 ANCHOR = '// Horizon yield: hand the core to a waiting thread of equal or higher priority'
 
 
 def copies():
-    """Each scheduler source once (the games' links to the shared one are the shared one)."""
-    seen, out = set(), []
+    """(name, text) of every scheduler as it is compiled: each game's runtime/threads.c as that game compiles it (most
+    link the one shared/runtime/threads.c, whose game families sit behind GAME_<X>, so each game sees its own family's
+    yield once), and shared/runtime/threads.c as a game with no branch of its own in it compiles it."""
+    out = []
     for path in [ROOT / 'shared/runtime/threads.c'] + sorted(ROOT.glob('games/*/runtime/threads.c')):
-        real = path.resolve()
-        if real in seen or ANCHOR not in real.read_text(encoding='utf-8'):
-            continue
-        seen.add(real)
-        out.append(path)
+        text = game_text(path)
+        if ANCHOR in text:
+            out.append((path.relative_to(ROOT).as_posix(), text))
     return out
 
 
@@ -59,19 +63,18 @@ int main(int argc, char **argv) {
 
 class YieldTakesTheLockOnlyForAWaiter(unittest.TestCase):
     def test_every_copy_is_checked(self):
-        names = {p.relative_to(ROOT).as_posix() for p in copies()}
+        names = {name for name, _ in copies()}
         self.assertIn('shared/runtime/threads.c', names)
         self.assertIn('games/oot/runtime/threads.c', names)
         self.assertGreaterEqual(len(names), 22, sorted(names))
 
     def test_the_yield_takes_the_lock_behind_the_look(self):
-        for path in copies():
-            with self.subTest(path=path.relative_to(ROOT).as_posix()):
-                text = path.read_text(encoding='utf-8')
+        for name, text in copies():
+            with self.subTest(path=name):
                 self.assertEqual(text.count(ANCHOR), 1)
                 at = text.index(ANCHOR)
                 block = text[text.rindex('\n', 0, at) + 1:text.index('pthread_mutex_unlock(&G);', at)]
-                if path.parts[-3] == 'oot':
+                if name == 'games/oot/runtime/threads.c':
                     self.assertIn('if (!(fast & 1) || __atomic_load_n(&g_core_wait, __ATOMIC_RELAXED)) {', text[at - 400:at])
                     self.assertRegex(text, r'static _Atomic int g_yield_fast = 1;')
                     continue
@@ -84,9 +87,9 @@ class YieldTakesTheLockOnlyForAWaiter(unittest.TestCase):
         if not compiler:
             self.skipTest('A C compiler is required')
         pieces = {}
-        for path in copies():
-            if path.parts[-3] != 'oot':
-                pieces.setdefault(helper(path.read_text(encoding='utf-8')), []).append(path.relative_to(ROOT).as_posix())
+        for name, text in copies():
+            if name != 'games/oot/runtime/threads.c':
+                pieces.setdefault(helper(text), []).append(name)
         self.assertEqual(len(pieces), 1, 'the copies of yield_takes_lock differ: ' + str(list(pieces.values())))
         with tempfile.TemporaryDirectory() as directory:
             source, exe = Path(directory) / 'look.c', Path(directory) / 'look'
@@ -102,11 +105,10 @@ class YieldTakesTheLockOnlyForAWaiter(unittest.TestCase):
             self.assertNotEqual(run.returncode, 0, 'TOTK_YIELD_LOCK=1 did not make every yield take the lock')
 
     def test_the_flag_switches_it_where_the_scheduler_takes_flags(self):
-        for path in copies():
-            text = path.read_text(encoding='utf-8')
+        for name, text in copies():
             if 'int runtime_thread_flag(' not in text:
                 continue
-            with self.subTest(path=path.relative_to(ROOT).as_posix()):
+            with self.subTest(path=name):
                 body = text[text.index('int runtime_thread_flag('):]
                 body = body[:body.index('\n}\n')]
                 self.assertRegex(body, r'if \(!strcmp\(name, "yield_lock"\)\) \{[^}]*__atomic_store_n\(&g_yield_lock, v != 0,')

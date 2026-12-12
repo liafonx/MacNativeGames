@@ -27,6 +27,18 @@ from tools.port_app.digests import Digests  # noqa: E402
 VERIFIED = "build/verified-inputs.json"
 
 
+def pinned_translator(here: Path = HERE, root: Path = ROOT) -> Path:
+    """prebuilt/macos-arm64/totk_xlate, the file it names. Games whose translators are byte-identical keep one file and link
+    to it (here games/mvdk's); the link is followed only inside the repository, and the file it names must be a regular
+    file of the pinned SHA-256 (verified_file), as the unlinked copy had to be (2026-12-12: the link made the host build
+    stop with "missing regular input")."""
+    link = here / "prebuilt/macos-arm64/totk_xlate"
+    real = link.resolve()
+    require(real.is_relative_to(root.resolve()), f"translator outside the repository: {link} -> {real}")
+    verified_file(real, (here / "prebuilt/macos-arm64/totk_xlate.sha256").read_text().split()[0])
+    return real
+
+
 def check_image(image, sha256, digests):
     """The RomFS image is the pinned one: a regular file (not a link) whose SHA-256, read once while it stays the same file
     (digests, a Digests record), is sha256. The 10.4 GB image (3.0.3) was read here at every update, and again by the
@@ -136,8 +148,7 @@ def prepare_host(prepared, work, fonts, fps_mod=None, dlc=None, forget=()):
     check_image(target / "romfs/romfs.bin", expected["romfs_sha256"], digests)
     require(index["romfs_sha256"] == expected["romfs_sha256"], "RomFS index identity mismatch")
     # The runtime starts build/shader-service/totk_xlate (totk_shader_rt.m): the pinned prebuilt translator.
-    translator = HERE / "prebuilt/macos-arm64/totk_xlate"
-    verified_file(translator, (HERE / "prebuilt/macos-arm64/totk_xlate.sha256").read_text().split()[0])
+    translator = pinned_translator()
     work.mkdir(parents=True, exist_ok=True)
     for folder in ("build", "rewritten", "logs"):
         (work / folder).mkdir(exist_ok=True)

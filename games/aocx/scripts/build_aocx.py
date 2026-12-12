@@ -24,7 +24,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parents[1]
+HERE = Path(os.path.abspath(__file__)).parents[1]
 ROOT = HERE.parents[1]
 if str(ROOT) not in sys.path:   # the repository root, after this folder's own modules
     sys.path.append(str(ROOT))

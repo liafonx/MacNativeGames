@@ -5,7 +5,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#if defined(GAME_PSV)
+#define LOG(...) do {fprintf(stderr,"[psv-gfx] " __VA_ARGS__);fputc('\n',stderr);}while(0)
+#else
 #define LOG(...) do {fprintf(stderr,"[totk-gfx] " __VA_ARGS__);fputc('\n',stderr);}while(0)
+#endif
 #define die(...) do {LOG(__VA_ARGS__);exit(2);}while(0)
 typedef struct {const char *name;uint8_t *base;size_t size;} module_t;
 module_t *module_of(const void *p);

@@ -11,8 +11,12 @@ no line in the log. Fire Emblem's copy had it right (1b18f424).
 import shutil
 import subprocess
 import tempfile
+import sys
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from game_build import game_text  # noqa: E402  a file as a game compiles it (unification)
 
 ROOT = Path(__file__).resolve().parents[1]
 SWITCH2 = '#ifdef GAME_NS2\n#define NCORE 6\n'
@@ -20,16 +24,17 @@ HELPER = 'static int create_core_ok(int core)'
 
 
 def copies():
-    """Each scheduler source that gives the Switch 2 six cores, once (the games' links to the shared one are the
-    shared one)."""
+    """(name, text) of each scheduler that gives the Switch 2 six cores, as it is compiled: shared/runtime/threads.c as
+    a game with no branch of its own in it compiles it, then each game's runtime/threads.c as that game compiles it
+    (most link the one shared file, whose game families sit behind GAME_<X>), each distinct text once."""
     seen, out = set(), []
     for path in [ROOT / 'shared/runtime/threads.c'] + sorted(ROOT.glob('games/*/runtime/threads.c')):
-        real = path.resolve()
-        if real in seen:
+        text = game_text(path)
+        if text in seen:
             continue
-        seen.add(real)
-        if SWITCH2 in real.read_text(encoding='utf-8'):
-            out.append(path)
+        seen.add(text)
+        if SWITCH2 in text:
+            out.append((path.relative_to(ROOT).as_posix(), text))
     return out
 
 
@@ -59,14 +64,14 @@ int main(void) {
 
 class ThreadsGoOnEveryCoreOfTheGame(unittest.TestCase):
     def test_every_switch2_copy_is_checked(self):
-        names = {p.relative_to(ROOT).as_posix() for p in copies()}
+        names = {name for name, _ in copies()}
         for name in ('shared/runtime/threads.c', 'games/oot/runtime/threads.c', 'games/fefw/runtime/threads.c'):
             self.assertIn(name, names)
 
     def test_create_thread_bounds_the_core_by_ncore_and_logs_a_refusal(self):
-        for path in copies():
-            with self.subTest(path=path.relative_to(ROOT).as_posix()):
-                check = create_check(path.read_text(encoding='utf-8'))
+        for name, text in copies():
+            with self.subTest(path=name):
+                check = create_check(text)
                 self.assertNotIn('(int)regs[5]>2', check, 'cores 3-5 of the Switch 2 refused')
                 self.assertTrue('!create_core_ok((int)regs[5])' in check or '(int)regs[5]>=NCORE' in check, check)
                 self.assertIn('LOG("CreateThread rejected:', check)
@@ -76,10 +81,9 @@ class ThreadsGoOnEveryCoreOfTheGame(unittest.TestCase):
         if not compiler:
             self.skipTest('A C compiler is required')
         pieces = {}
-        for path in copies():
-            text = path.read_text(encoding='utf-8')
+        for name, text in copies():
             if HELPER in text:
-                pieces.setdefault(helper(text), []).append(path.relative_to(ROOT).as_posix())
+                pieces.setdefault(helper(text), []).append(name)
         self.assertTrue(pieces, 'no copy has create_core_ok')
         self.assertIn('shared/runtime/threads.c', [name for names in pieces.values() for name in names])
         with tempfile.TemporaryDirectory() as directory:

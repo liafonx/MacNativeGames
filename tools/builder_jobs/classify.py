@@ -213,8 +213,18 @@ def _folder(path):
     return None
 
 
+# Each game built from a .nup (tools/nup_title.py BUILT), named in both languages for the note on a .nup of another version
+NUP_NAMES = {'oot': ('Ocarina of Time', '时之笛'), 'fefw': ("Fire Emblem: Fortune's Weave", '火焰纹章：万缕千丝'),
+             'dkb': ('Donkey Kong Bananza', '大金刚 Bananza'),
+             'tk2': ('Tears of the Kingdom, Nintendo Switch 2 Edition', '塞尔达传说 王国之泪 Nintendo Switch 2 Edition')}
+# The Switch 1 games whose Nintendo Switch 2 Edition is built here, from its own .nup: named on a .nup of the Switch 1 game
+SWITCH_2_EDITIONS = {'totk': 'tk2'}
+
+
 def _nup(path, inside):
-    """A .nup by its package table (#2333), never by its extension: Ocarina of Time 2.0.0 and Bananza 3.2.0 are built from one."""
+    """A .nup by its package table (#2333), never by its extension: the games of nup_title.BUILT, each at one version
+    (Ocarina of Time 2.0.0, Bananza 3.2.0, Fortune's Weave 1.1.1, the Nintendo Switch 2 Edition of Tears of the Kingdom
+    1.4.3), are built from one."""
     from tools import nup_title
     try:
         title, versions = nup_title.read(path)
@@ -222,18 +232,24 @@ def _nup(path, inside):
         return Item(str(path), 'ignored', note=t(f'this .nup cannot be read: {e}', f'这个 .nup 读不了：{e}'), inside=inside)
     if nup_title.builds(title, versions):
         return Item(str(path), 'nup', game=repo.game_of_title(title), title=title, inside=inside)
-    if title == repo.OOT_TITLE:
-        have, need = ', '.join(map(nup_title.version_name, versions)), nup_title.version_name(nup_title.OOT_VERSION)
-        note = t(f'this Ocarina of Time .nup is version {have}; the build needs {need}',
-                 f'这个时之笛 .nup 的版本是 {have}，打包需要 {need}')
-    elif title == repo.FEFW_TITLE:
-        have, need = ', '.join(map(nup_title.version_name, versions)), nup_title.version_name(nup_title.FEFW_VERSION, title)
-        note = t(f"this Fire Emblem: Fortune's Weave .nup is version {have}; the build needs {need}",
-                 f'这个火焰纹章：万缕千丝 .nup 的版本是 {have}，打包需要 {need}')
+    if title in nup_title.BUILT:   # a game built from a .nup, of another version: said as such, never "drop its dump
+        # folder", which Bananza's said until 2026-12-11
+        (en, zh), need = NUP_NAMES[repo.game_of_title(title)], nup_title.version_name(nup_title.BUILT[title], title)
+        have = ', '.join(nup_title.version_name(v, title) for v in versions)
+        note = t(f'this {en} .nup is version {have}; the build needs {need}', f'这个{zh} .nup 的版本是 {have}，打包需要 {need}')
     elif game := repo.game_of_title(title):
         name = repo.GAMES.get(game, game)
-        note = t(f'{name} is not built from a .nup: drop its dump folder (base/, updates/)',
-                 f'{name} 不能用 .nup 打包：请放入它的游戏文件夹（base/、updates/）')
+        if title in repo.build_app().NS2:   # Pokopia: from its Switch 2 dump folder only
+            note = t(f'{name} is not built from a .nup: drop its dump folder (base/, updates/)',
+                     f'{name} 不能用 .nup 打包：请放入它的游戏文件夹（base/、updates/）')
+        else:   # a Switch 1 game, from its XCI or NSP: never a dump folder, which this said until 2026-12-11 (of Tears
+            # of the Kingdom 1.4.3 as one base package too, which a player may take for the Switch 2 Edition)
+            have = ', '.join(nup_title.version_name(v, title) for v in versions)
+            note = t(f'this .nup holds {name} {have} for Switch 1, which is built from its XCI or NSP, not from a .nup',
+                     f'这个 .nup 里是 Switch 1 版 {name} {have}，它要用 XCI 或 NSP 打包，不能用 .nup')
+            if edition := SWITCH_2_EDITIONS.get(game):
+                en, zh = NUP_NAMES[edition]
+                note += t(f'; {en} is built from its own .nup', f'；{zh} 要用它自己的 .nup 打包')
     else:
         note = t(f'this .nup is of a game this repository does not build (title ID {title})',
                  f'这个 .nup 的游戏本项目不能打包（游戏编号 {title}）')
@@ -403,7 +419,7 @@ def card_update_ncas(path):
 # The games whose Mac build tools/prebuilt.py covers (build_app.py's runtimes of games/totk/Makefile), so a release's
 # Launcher builds them with no developer tools; Ocarina of Time needs Xcode (oot_needs_metal), which brings them. The
 # others (dread, tmnt, acnh: their own games/<game>/build.py) compile on this Mac.
-PREBUILT_GAMES = {'totk', 'botw', 'dkb', 'pkp', 'oot', 'fefw'}
+PREBUILT_GAMES = {'totk', 'tk2', 'botw', 'dkb', 'pkp', 'oot', 'fefw'}
 
 
 def no_developer_tools():

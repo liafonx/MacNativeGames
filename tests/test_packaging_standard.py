@@ -12,12 +12,14 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
+from game_build import game_text  # noqa: E402  a game's file as the game compiles it (unification)
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def read(*names):
-    return '\n'.join((ROOT / n).read_text(errors='replace') for n in names if (ROOT / n).is_file())
+    return '\n'.join(game_text(ROOT / n) for n in names if (ROOT / n).is_file())
 
 
 @functools.cache

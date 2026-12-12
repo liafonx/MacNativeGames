@@ -8,6 +8,9 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
+from game_build import game_text  # noqa: E402  a game's file as the game compiles it (unification)
 
 ROOT = Path(__file__).resolve().parents[1]
 NVN = ROOT / 'games/totk/third_party/d2r_gfx/gfx/nvn'
@@ -31,7 +34,7 @@ class ArchivePrune(unittest.TestCase):
     def test_every_lookup_and_write_records_its_key(self):
         """Every pipeline the packaging run makes goes through par_archive_for, and a new one through par_write: both
         record the key while rechecking, or its file would be pruned as unlisted."""
-        text = (NVN / 'totk_pipeline_archive.h').read_text()
+        text = game_text((NVN / 'totk_pipeline_archive.h'))
         record = 'if (g_par_recheck) { if (!g_par_used) g_par_used = [NSMutableSet set]; [g_par_used addObject:key]; }'
         for fn in ('static id<MTLBinaryArchive> par_archive_for(id<MTLDevice> dev, NSString *key) {',
                    'static void par_write(id<MTLDevice> dev, NSString *key, id desc) {'):

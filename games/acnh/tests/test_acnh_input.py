@@ -7,6 +7,9 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'tests'))
+from game_build import game_define, game_text  # noqa: E402  the game's own macros, as its Makefile passes (unification)
 
 GAME = Path(__file__).resolve().parents[1]
 RUNTIME = GAME / "runtime"
@@ -26,14 +29,14 @@ WRITTEN = {"W A S D": ["W", "A", "S", "D"], "arrow keys": ["↑", "←", "↓", 
 
 def compile_probe(test, tmp):
     probe = Path(tmp) / "input_probe"
-    build = subprocess.run(["xcrun", "clang", "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{RUNTIME}",
+    build = subprocess.run(["xcrun", "clang", *game_define("acnh"), "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{RUNTIME}",
                             str(GAME / "tests/input_probe.c"), "-o", str(probe)], capture_output=True, text=True)
     test.assertEqual(build.returncode, 0, build.stderr[-2000:])
     return probe
 
 
 def readme_table():
-    lines = (GAME / "README.md").read_text().splitlines()
+    lines = game_text((GAME / "README.md")).splitlines()
     start = lines.index("| Action | Switch | Keys | Mouse |")
     rows = []
     for line in lines[start + 2:]:
@@ -72,16 +75,16 @@ class InputLayoutTests(unittest.TestCase):
 
 class SettingsPanelSourceTests(unittest.TestCase):
     # The panel is shared (runtime/settings_panel.h links shared/runtime/settings_panel.h); this game's rows are its own.
-    panel = (RUNTIME / "settings_game.h").read_text()
+    panel = game_text((RUNTIME / "settings_game.h"))
 
     def test_languages_are_codes_the_runtime_accepts(self):
         table = self.panel[self.panel.index("settings_languages[][2]="):self.panel.index("enum { SETTINGS_LANGUAGES")]
         offered = re.findall(r'\{"([a-zA-Z-]+)","', table)
-        services = (RUNTIME / "services.c").read_text()
+        services = game_text((RUNTIME / "services.c"))
         known = re.search(r"known\[\]=\{([^}]*)\}", services).group(1)
         accepted = re.findall(r'"([a-zA-Z-]+)"', known)
         system = re.findall(r'"([a-zA-Z-]+)"', re.search(r"language_codes\[\] = \{([^}]*)\}",
-                                                          (RUNTIME / "system_services.c").read_text()).group(1))
+                                                          game_text((RUNTIME / "system_services.c"))).group(1))
         self.assertEqual(sorted(offered), sorted(accepted), "the panel offers exactly what services.c reads back")
         self.assertFalse(set(accepted) - set(system), "every language is one the game's settings service lists")
 
@@ -98,13 +101,13 @@ class SettingsPanelSourceTests(unittest.TestCase):
     def test_no_other_game_includes(self):
         # games/acnh is self-contained: its build does not read another game's implementation.
         for path in [RUNTIME / "settings_game.h", RUNTIME / "bindings_diagram.h", RUNTIME / "keyboard_map.h", RUNTIME / "frontend.m"]:
-            for line in path.read_text().splitlines():
+            for line in game_text(path).splitlines():
                 if line.startswith("#include") or line.startswith("#import"):
                     self.assertNotIn("games/", line, f"{path.name}: {line}")
                     self.assertNotIn("../../", line, f"{path.name}: {line}")
 
     def test_scripted_input_keeps_the_fixed_layout(self):
-        source = (RUNTIME / "input.c").read_text()
+        source = game_text((RUNTIME / "input.c"))
         synthetic = source[source.index("void runtime_input_key_synthetic"):source.index("void runtime_input_key(unsigned")]
         self.assertIn("button(code)", synthetic)
         self.assertNotIn("keymap_apply", synthetic)
