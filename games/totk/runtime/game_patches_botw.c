@@ -321,7 +321,7 @@ static void patch_emit_wait(Module *m, uint64_t page, uint64_t stub) {
         0xbd000300u,   /* str s0, [x24] */
         branch_to(stub + 36, SITE + 4),
     };
-    int room = stub + sizeof veneer <= botw_veneer_end(m, stub) && stub >= m->patch_off;
+    int room = stub + sizeof veneer <= botw_veneer_end(m, stub) && (!botw_in_tail(m, stub) || stub >= m->patch_off);   /* the text padding lies below the patch area */
     for (size_t i = 0; room && i < sizeof veneer; i++) room = !m->base[stub + i];
     if (!room && botw_in_tail(m, stub)) { fprintf(stderr, "[botw] emitter wait: no free %zu bytes at main+%#llx in the patch area: as shipped\n", sizeof veneer, (unsigned long long)stub); return; }
     if (!room) runtime_fail("emitter wait veneer padding not empty or past its page");
@@ -834,7 +834,7 @@ static void patch_phys_tick(Module *m, uint64_t page, uint64_t stub) {
         }
     }
     const uint64_t total = 0x100u;   /* +0x00/+0x30: two 40-byte world veneers; +0x60/+0xb0: two 80-byte body veneers */
-    int room = stub + total <= botw_veneer_end(m, stub) && stub >= m->patch_off;
+    int room = stub + total <= botw_veneer_end(m, stub) && (!botw_in_tail(m, stub) || stub >= m->patch_off);   /* the text padding lies below the patch area */
     for (size_t i = 0; room && i < total; i++) room = !m->base[stub + i];
     if (!room && botw_in_tail(m, stub)) { fprintf(stderr, "[botw] Havok deactivation pacing: no free %zu bytes at main+%#llx in the patch area: as shipped\n", (size_t)total, (unsigned long long)stub); return; }
     if (!room) runtime_fail("phys deactivation veneer padding not empty or past its page");

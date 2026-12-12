@@ -1370,7 +1370,7 @@ static void window_res_probe(void) {
     window = probe_window();
     window.contentView = [[TOTKInputView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 720)];
     settings_show(1); assert(settingsOpen);
-    stopped(@"Resolution", @"1080p"); metalfx(YES); window.contentView.frame = NSMakeRect(0, 0, 1280, 720);
+    stopped(@"Resolution", @"1080p"); metalfx(YES); slide(@"Upscale to", @"3840×2160"); window.contentView.frame = NSMakeRect(0, 0, 1280, 720);
     [window setContentSize:NSMakeSize(1280, 720)];
     assert(runtime_output_mode() == OUTPUT_MODE_METALFX && !switched(follow));
     assert(row(@"Resolution").control.enabled);
@@ -1394,6 +1394,7 @@ static void window_res_probe(void) {
 
     flip(follow, NO);
     assert(runtime_output_mode() == OUTPUT_MODE_METALFX && mfxup_output_enabled() && !switched(follow));   /* the saved pick */
+    assert(fakeMfxTarget == mfx_target_pack(3840, 2160)); stopped(@"Upscale to", @"3840×2160");   /* and its Upscale to target */
     assert(fabsf(runtime_aspect_ratio() - 16.0f / 9) < 0.01f);   /* no ratio saved: the game's own 16:9 again */
     [settingsPanel.timer fire]; assert(row(@"Aspect ratio").control.enabled);
     [settingsPanel.timer fire]; assert(row(@"Resolution").control.enabled);
@@ -2514,7 +2515,9 @@ int main(int argc, const char **argv) { @autoreleasepool {
     /* Pages: Display, Input, User and Key bindings; the page shown last opens again. */
     press(18); assert(settingsOpen);
     [settingsPanel selectPage:SETTINGS_PAGE_DISPLAY];
-    assert(settingsPanel.rows.count == 9 && [settingsPanel.rows[0].title isEqualToString:@"Overlay"]);   /* resolution as three rows (render size, MetalFX, upscale to); edge smoothing, AO and anisotropy are on the effects page; the GPU keep-alive switch is on this one */
+    assert(settingsPanel.rows.count == 10 && [settingsPanel.rows[0].title isEqualToString:@"Overlay"]);
+    {NSUInteger up = NSNotFound; for (NSUInteger i = 0; i < settingsPanel.rows.count; i++) if ([settingsPanel.rows[i].title isEqualToString:@"Upscale to"]) up = i;
+     assert(up != NSNotFound && up + 1 < settingsPanel.rows.count && [settingsPanel.rows[up + 1].title isEqualToString:@"Resolution follows the window"]);}   /* the window switch under the three picture rows */   /* resolution as three rows (render size, MetalFX, upscale to); edge smoothing, AO and anisotropy are on the effects page; the GPU keep-alive switch is on this one */
     /* Every page's bottom right: 访问主页 (user 2026-11-11, was the display page's star), after the rows for a controller;
        the version stays clear of it; a result shows for a moment where the version is. */
     NSButton *starButton = settingsPanel.homeButton;

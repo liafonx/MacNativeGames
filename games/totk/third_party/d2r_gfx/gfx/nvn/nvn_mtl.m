@@ -5218,7 +5218,7 @@ static void wb_write_list_body(wb_ent **list, int nl, int force, int ready) {
         if ((!ready && !mt) || bc_unpack(t->d.format, &upf, &ubpp) || t->d.target == 2 || t->d.samples > 1) { if (++g_wb_skip_fmt <= 8) MLOG("【红】GPU 写回内存：不支持的贴图 ser=%llu 格式 %#x 目标 %d", (unsigned long long)t->serial, t->d.format, t->d.target); wb_ent_free(e); continue; }
         unsigned layers = t->L.layers ? t->L.layers : 1; int ok = 1; BOTW_WB_FROM_STAGE(e, ok, layers)
 #ifdef TOTK_GAME_V143
-        g_wb_cur_batch = ready ? 0 : wb_up_batch_of((__bridge id)e->obj);   /* a ready (staged) list has no package */
+        if (!ready) g_wb_cur_batch = wb_up_batch_of((__bridge id)e->obj);   /* only wb_tex_back reads it; a ready (staged) list neither has a package nor calls it */
 #endif
         if (ok == 1 && layers) ok = mt ? wb_tex_back(t, mt, layers) : 0;   // layers 0: written back from the stage (a ready list has no other)
         if (ok == WB_POOL_GONE) { wb_ent_free(e); continue; }   // counted and logged by wb_target_lock
@@ -22062,8 +22062,8 @@ static int texels_gpu_region(const tex_t *t,unsigned level,unsigned layer0,const
     if(cpu_span>UINTPTR_MAX-cp||t->L.size>UINTPTR_MAX-pool)return 0;
     if(cp<pool+t->L.size&&pool<cp+cpu_span)return 0; /* Preserve CPU overlap/order behavior through the old path. */
     void *mb;uint64_t mo=0;id<MTLBuffer> storage;
-    if(tex_pool_addr((uint64_t)t->mem,t->L.size,&mb,&mo)<=0)return 0; /* TOTK: a pool outside the residency set stays out (tex_pool_addr) */
-    if(texels_pool_buffer()){if(!mtl_addr((uint64_t)t->mem,t->L.size,&mb,&mo))return 0;storage=(__bridge id<MTLBuffer>)mb;}
+    if(texels_pool_buffer()){   /* the pool's own buffer: on TOTK a pool outside the residency set stays out (tex_pool_addr) */
+        if(tex_pool_addr((uint64_t)t->mem,t->L.size,&mb,&mo)<=0)return 0;storage=(__bridge id<MTLBuffer>)mb;}
     else{int failed=0;   /* the storage in a pool, as before, but not that pool's buffer */
         if(!mtl_addr_known((uint64_t)t->mem,t->L.size)||!(storage=texels_storage_buffer(t,!to_linear,&mo,&failed))){
             if(failed)atomic_fetch_add(&g_texels_gpu_failures,1);return 0;}}

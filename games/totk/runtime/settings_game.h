@@ -305,6 +305,9 @@ static CGSize settings_window_px(void){
  NSView *v=window.contentView;CGFloat s=window.backingScaleFactor>0?window.backingScaleFactor:1;
  return v?CGSizeMake(round(v.bounds.size.width*s),round(v.bounds.size.height*s)):CGSizeZero;
 }
+#if !defined(GAME_DKB) && !defined(GAME_POKOPIA)
+static void settings_picture_rebuild(void);   /* part 2: the rows made again, the controller kept on its row */
+#endif
 static void settings_window_res_apply(void){
  if(!settingsWindowRes||!window)return;
  CGSize px=settings_window_px();unsigned w,h;
@@ -313,8 +316,8 @@ static void settings_window_res_apply(void){
   if(fabsf(runtime_aspect_ratio()-r)>1e-3f)runtime_aspect_set_ratio(r);
  }
  if(!settings_window_res_fit(px.width,px.height,&w,&h))return;
- if(runtime_output_size_current()==((uint64_t)h<<32|w))return;
- if(runtime_output_canvas_set(w,h))fprintf(stderr,"[totk] settings: 自适应窗口分辨率, canvas %ux%u for the window %.0fx%.0f\n",w,h,px.width,px.height);
+ if(runtime_output_size_current()==((uint64_t)h<<32|w)&&settings_mode_plain(runtime_output_mode())==runtime_output_mode())return;   /* a MetalFX mode at that size still turns it off */
+ if(runtime_output_canvas_set(w,h)){settings_mfx_target_apply();fprintf(stderr,"[totk] settings: 自适应窗口分辨率, canvas %ux%u for the window %.0fx%.0f\n",w,h,px.width,px.height);}
 }
 /* frontend.m front_sync_drawable: the window's pixels changed. */
 static void settings_window_res_view(void){
@@ -329,8 +332,10 @@ static void settings_window_res_set(int on){
  char word[32];float ratio=16.0f/9;   /* the saved aspect ratio (settings_restore_begin's reading), else the game's own */
  if(runtime_setting_word("graphics-aspect.txt",word,sizeof word)){char *end;float r=strtof(word,&end);if(end!=word&&isfinite(r)&&r>=0.5f&&r<=8)ratio=r;}
  if(runtime_aspect_ratio()>0)runtime_aspect_set_ratio(ratio);
- int v;if(settings_read_int("graphics-output.txt",&v)&&v>=0&&v<=OUTPUT_MODE_LAST&&runtime_output_mode_set(v)){settings_window_for(v);return;}
- if(runtime_output_mode_set(OUTPUT_MODE_OFF))settings_window_for(OUTPUT_MODE_OFF);   /* no pick saved: 1080p */
+ int v=OUTPUT_MODE_OFF;   /* no pick saved: 1080p */
+ if(!(settings_read_int("graphics-output.txt",&v)&&v>=0&&v<=OUTPUT_MODE_LAST&&runtime_output_mode_set(v))&&!runtime_output_mode_set(v=OUTPUT_MODE_OFF))return;
+ settings_mfx_wanted_sync();settings_mfx_target_apply();settings_window_for(v);   /* the saved pick with its Upscale to target */
+ dispatch_async(dispatch_get_main_queue(),^{settings_picture_rebuild();});
 }
 #else
 static void settings_window_res_view(void){}
@@ -453,9 +458,6 @@ static void settings_restore_begin(void) {
  if(settingsWindowRes)settingsPendingAspect=0;   /* 自适应窗口分辨率: the window's shape, not the saved ratio */
 #endif
 }
-#if !defined(GAME_DKB) && !defined(GAME_POKOPIA)
-static void settings_picture_rebuild(void);   /* part 2: the rows made again, the controller kept on its row */
-#endif
 static void settings_restore_ready(void) {
  if(settingsPendingAspect>0&&runtime_aspect_ratio()>0){
   float r=settingsPendingAspect;settingsPendingAspect=0;
@@ -864,6 +866,7 @@ static TOTKSettingRow *settings_botw_fov_row(void) {
 #endif
 
 #if !defined(GAME_DKB) && !defined(GAME_POKOPIA)
+#ifndef GAME_TOTK2   /* the NS2 Edition keeps its Resolution pop-up */
 static void settings_picture_set(int mode) {   /* the mode, then the target it allows, then the window */
  settingsPendingOutput=-1;
  if(runtime_output_mode_set(mode)){settings_mfx_target_apply();settings_save_int("graphics-output.txt",mode,"resolution");settings_window_for(mode);}
@@ -905,6 +908,7 @@ static void settings_picture_rows(NSMutableArray<TOTKSettingRow *> *rows, int mo
  to.enabled=^BOOL{int m=runtime_output_mode();return settings_mode_plain(m)!=m;};
  [rows addObject:to];
 }
+#endif
 #endif
 #if SETTINGS_HAS_CLARITY
 #include "settings_clarity.h"   /* the 画面清晰度 page's rows */
@@ -975,7 +979,13 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
  [rows addObject:settings_ns2_resolution_row()];
 #else
  if(res.count<2)[rows addObject:settings_fixed(resolution,@"1080p")];
- else{NSUInteger first=rows.count;settings_picture_rows(rows,modes,resolution);   /* Resolution, MetalFX, Upscale to */
+ else{NSUInteger first=rows.count;
+#ifdef GAME_TOTK2   /* the NS2 Edition: one pop-up that names its own 2048x1152 canvas (each size with or without MetalFX) */
+  [rows addObject:settings_row(resolution,res,resModes,^int{return runtime_output_mode();},
+   ^(int v){settingsPendingOutput=-1;if(runtime_output_mode_set(v)){settings_mfx_target_apply();settings_window_for(v);settings_save_int("graphics-output.txt",v,"resolution");}})];
+#else
+  settings_picture_rows(rows,modes,resolution);   /* Resolution, MetalFX, Upscale to */
+#endif
   for(NSUInteger i=first;i<rows.count;i++){if(!rows[i].set)continue;BOOL (^was)(void)=rows[i].enabled;   /* 自适应窗口分辨率 on: the window decides (a fixed row stays greyed) */
    rows[i].enabled=^BOOL{return !settingsWindowRes&&(!was||was());};}
   [rows addObject:settings_row(settings_text("自适应窗口分辨率","Resolution follows the window"),nil,nil,
