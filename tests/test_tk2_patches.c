@@ -18,6 +18,7 @@
 #include <TargetConditionals.h>
 #include "native_screen.h"   /* the screen size the "Screen size" mode should have on this Mac */
 #include "tk2_layout.h"   /* the layout table the "layout" mode checks */
+#include "tk2_drs_levels.h"   /* the console list the levels hook takes */
 #include "totk_fog_core.h"   /* the fog table's size (TFOG_NCELLS) */
 void dm_drs_gpu_note(double gpu_ms);   /* game_patches_ns2.c (tk2_drs.h): what hle_nvn.c calls every present */
 
@@ -623,6 +624,18 @@ static void check_drs(int levels) {
     uint64_t host; memcpy(&host, m.base + LEVELS_VENEER + 0x48, 8);
     CHECK(host != 0, "levels veneer: no host address");
     check_unchanged(LEVELS_FROM + 2, SUIT_FROM, "levels");
+    /* The host side takes the NS2 console list (as the game builds it in a run) and nothing else. */
+    DlNode node[DL_SHIPPED] = {0}, *list[DL_SHIPPED];
+    const float ns2[DL_SHIPPED] = {0.9f, 0.8f, 0.75f, 0.625f, 0.58f}, c900[DL_SHIPPED] = {1.0f, 0.89778f, 0.8977778f, 0.8f, 0.8f};
+    for (unsigned i = 0; i < DL_SHIPPED; i++) { node[i].scale = ns2[i]; node[i].fsr = 1; node[i].id = (int32_t)i; list[i] = &node[i]; }
+    CHECK(tk2_dl_is_shipped(list, DL_SHIPPED), "the NS2 console list is not taken");
+    CHECK(!tk2_dl_is_shipped(list, DL_SHIPPED - 1), "a list of 4 levels is taken");
+    node[4].scale = 0.59f;
+    CHECK(!tk2_dl_is_shipped(list, DL_SHIPPED), "a 59 %% last level is taken");
+    node[4].scale = 0.58f; node[2].fsr = 0;
+    CHECK(!tk2_dl_is_shipped(list, DL_SHIPPED), "a level without FSR is taken");
+    for (unsigned i = 0; i < DL_SHIPPED; i++) { node[i].scale = c900[i]; node[i].fsr = i == 1 || i == 3; }
+    CHECK(!tk2_dl_is_shipped(list, DL_SHIPPED), "1.4.3's Console_900 is taken");
 }
 /* Suit auto-equip (tk2_suit.h): the pouch screen's call goes to the veneer, which jumps to the host's hook through its
    literal; the words the hook relies on stay. on = 0: TOTK_SUIT_EQUIP=0 leaves the call and the veneer alone. */

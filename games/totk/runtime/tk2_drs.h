@@ -17,7 +17,7 @@
    list, pool and node layout are 1.4.3's (the constructor's 8-node pool at +0x178 and the picker's walk at
    main+0x6b8a50..0x6b8a8c are the same words). */
 #pragma once
-#include "drs_levels_v143.h"
+#include "tk2_drs_levels.h"
 
 enum {
     TK2_DRS_FIXED = 0x6b8b8c, TK2_DRS_INPUT = 0x6b8714,
@@ -57,8 +57,8 @@ static void tk2_drs_levels_built(uint8_t *ctl, uint32_t site) {
         if (k < 0) break;
         used += (size_t)k;
     }
-    if (!dl_is_shipped(list, n)) {
-        fprintf(stderr, "[totk] Tears of the Kingdom NS2 dynamic resolution levels (%s): the game's list %s stays (not Console_900)\n", from, game);
+    if (!tk2_dl_is_shipped(list, n)) {
+        fprintf(stderr, "[totk] Tears of the Kingdom NS2 dynamic resolution levels (%s): the game's list %s stays (not the NS2 console list)\n", from, game);
         return;
     }
     dl_rebuild(ctl, list, tk2_drs_steps, tk2_drs_step_count);
