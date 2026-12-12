@@ -59,9 +59,10 @@ static const struct { uint64_t off; uint32_t original; } SITES[] = {
     /* event-skip sound stop (patch_skip_stop): the four words it changes, then the two state loads */
     {0xcf7c14, 0x7100093f}, {0xcf7c18, 0x54000320}, {0xd7a3b4, 0x7100091f}, {0xd7a3b8, 0x54000261},
     {0xcf7c10, 0xb940b509}, {0xd7a3b0, 0xb940b408},
-    /* dynamic resolution (tk2_drs.h): the scale's move, the GPU-time input, then the words they rely on */
+    /* dynamic resolution (tk2_drs.h): the scale's move, the GPU-time input, the words they rely on, then the up move */
     {0x6b8b8c, 0x2a1703e9}, {0x6b8714, 0xbd400d21}, {0x6b8b90, 0xa94a4ff4}, {0x6b8b94, 0xaa090100},
     {0x6b8718, 0x52a88f49}, {0x6b871c, 0x1e270122}, {0x6b8720, 0x1e222020}, {0x6b8728, 0xbd000a61}, {0x6b8684, 0xbd000e61},
+    {0x6b8d24, 0x2a1403f8},
     /* its levels: the builder's two calls, then the builder, the constructor's pool and the picker's walk */
     {0x6bb450, 0x940001ec}, {0xb72afc, 0x17ed2441}, {0xb72af8, 0xd50323ff}, {0x6bbc00, 0xd503237f}, {0x6bbc04, 0xd101c3ff},
     {0xb72a24, 0x52800117}, {0xb72a74, 0xb9017a97}, {0x6b8a50, 0xf940ae68}, {0x6b8a68, 0xb940114b}, {0x6b8a8c, 0xb9400557},
@@ -81,7 +82,7 @@ enum { STEP_SITES = 12, BOUNCE_SITES = 3, FADE_SITES = 8, CANVAS_SITES = 11, CAN
        ASPECT_RATIO = 56 /* the ratio's float on the data page */ };
 enum { CANVAS_FROM = STEP_SITES + BOUNCE_SITES + FADE_SITES, ASPECT_FROM = CANVAS_FROM + CANVAS_SITES,
        TELESCOPE_FROM = ASPECT_FROM + ASPECT_SITES, SKIP_FROM = TELESCOPE_FROM + 5, DRS_FROM = SKIP_FROM + 6,
-       LEVELS_FROM = DRS_FROM + 9, SUIT_FROM = LEVELS_FROM + 10, FOG_FROM = SUIT_FROM + 13, SITES_END = FOG_FROM + 14,
+       LEVELS_FROM = DRS_FROM + 10, SUIT_FROM = LEVELS_FROM + 10, FOG_FROM = SUIT_FROM + 13, SITES_END = FOG_FROM + 14,
        TELESCOPE_VENEER = BLOCK + 992, DRS_VENEER = BLOCK + 1008, LEVELS_VENEER = BLOCK + 1040, SUIT_VENEER = BLOCK + 1120, FOG_VENEER = BLOCK + 1136, VENEERS_END = BLOCK + 1152,
        DRS_SLOT = 128 /* GPU ms / target on the data page */ };
 /* The levels veneer calls the host through the host-stack thunk (hle_stack.c); here the function itself. */
@@ -599,6 +600,7 @@ static void check_drs_fixed(void) {
 static void check_drs(int levels, double target_ms) {
     unsigned reg = 99;
     CHECK(word_at(0x6b8b8c) == 0x2a1703e9, "TOTK_FIXED_RES=0 changed the scale's move");
+    CHECK(word_at(0x6b8d24) == 0x51000718, "up move: main+0x6b8d24 is %#x, not sub w24, w24, #1", word_at(0x6b8d24));
     CHECK(b_target(0x6b8714) == DRS_VENEER, "GPU-time site: %#x is not a B to its veneer", word_at(0x6b8714));
     CHECK(adrp_page(DRS_VENEER, &reg) == DATA_PAGE && reg == 9, "GPU-time veneer: adrp x9 of the data page");
     CHECK(word_at(DRS_VENEER + 4) == 0xbd408121, "GPU-time veneer: ldr s1, [x9, #128] (%#x)", word_at(DRS_VENEER + 4));

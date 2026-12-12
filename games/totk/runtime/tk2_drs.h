@@ -13,6 +13,9 @@
      first frame, which keeps full size). The cost counts the idle between the commits of a frame the GPU had queued
      (nvn_mtl.m mtl_gpu_cost_ms): the busy time leaves out about 2 ms a frame at the play picture, and the controller then
      took levels whose frames ran 17-18 ms. x9 and s2 are free there: the next two words set them again.
+     When its up hold runs out, the controller commits the picker's level, however many levels up (main+0x6b8d24, mov
+     w24, w20); with 5 % levels a fall in cost can then jump several levels, overshoot and fall back. That word becomes
+     sub w24, w24, #1: one level up at a time (w24 holds the current level there); down moves stay the game's.
      drs_levels_install then puts 95 to 70 % levels with FSR in place of the game's (drs_levels_v143.h, TOTK_DRS_STEPS).
    The level builder (main+0x6bbc00, 1.4.3's 0x5868c4: pacibsp first) is called from the renderer's mode setup
    (main+0x6bb450, bl) and tail-called by the controller's constructor path (main+0xb72afc, b, after its autibsp); its
@@ -22,7 +25,7 @@
 #include "tk2_drs_levels.h"
 
 enum {
-    TK2_DRS_FIXED = 0x6b8b8c, TK2_DRS_INPUT = 0x6b8714,
+    TK2_DRS_FIXED = 0x6b8b8c, TK2_DRS_INPUT = 0x6b8714, TK2_DRS_UP = 0x6b8d24,
     TK2_DRS_BUILDER = 0x6bbc00, TK2_DRS_SETUP = 0x6bb450, TK2_DRS_START = 0xb72afc,
 };
 static _Atomic uint32_t *tk2_drs_input;
@@ -124,6 +127,7 @@ static void patch_drs(Module *m, uint64_t block) {
     const uintptr_t base = (uintptr_t)m->base;
     const Tk2Word words[] = {
         {TK2_DRS_INPUT, 0xbd400d21 /* ldr s1, [x9, #0xc]: the GPU-time input */, tk2_branch(TK2_DRS_INPUT, stub)},
+        {TK2_DRS_UP, 0x2a1403f8 /* mov w24, w20: an up move commits the picker's level */, 0x51000718 /* sub w24, w24, #1: one level up */},
         {0x6b8718, 0x52a88f49 /* mov w9, #1000.0: sets x9 again */, 0x52a88f49},
         {0x6b871c, 0x1e270122 /* fmov s2, w9: sets s2 again */, 0x1e270122},
         {0x6b8720, 0x1e222020 /* fcmp s1, s2 */, 0x1e222020},
@@ -140,9 +144,9 @@ static void patch_drs(Module *m, uint64_t block) {
     };
     tk2_place(m, stub, code, sizeof code, "Tears of the Kingdom NS2: dynamic resolution veneer space in use");
     atomic_store((_Atomic uint32_t *)(void *)(m->base + data + TK2_PAGE_DRS), 0);
-    tk2_write(m, words, 1);
+    tk2_write(m, words, 2);
     tk2_drs_input = (_Atomic uint32_t *)(void *)(m->base + data + TK2_PAGE_DRS);
-    fprintf(stderr, "[totk] Tears of the Kingdom NS2 dynamic resolution steers on the GPU time, target %.1f ms (main+%#x -> veneer main+%#llx)\n",
+    fprintf(stderr, "[totk] Tears of the Kingdom NS2 dynamic resolution steers on the GPU time, target %.1f ms, one level up at a time (main+%#x -> veneer main+%#llx)\n",
             tk2_drs_target_ms, TK2_DRS_INPUT, (unsigned long long)stub);
     tk2_drs_levels_install(m, block);
 }

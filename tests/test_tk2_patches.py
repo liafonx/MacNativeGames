@@ -151,7 +151,7 @@ class Tk2Patches(unittest.TestCase):
         """TOTK_FIXED_RES=0 steers the game's own controller on the host's GPU time, with the 95-70 % levels or, with
         TOTK_DRS_STEPS=0, the game's own; a target outside 5-100 ms falls back to 16.7 ms."""
         result = self.assert_passes('drs', TOTK_FIXED_RES='0', TOTK_DRS_TARGET_MS='20')
-        self.assertIn('dynamic resolution steers on the GPU time, target 20.0 ms', result.stderr)
+        self.assertIn('dynamic resolution steers on the GPU time, target 20.0 ms, one level up at a time', result.stderr)
         self.assertIn('dynamic resolution levels 95, 90, 85, 80, 75, 70 % with FSR in place of the game\'s', result.stderr)
         result = self.assert_passes('drs-game-levels', TOTK_FIXED_RES='0', TOTK_DRS_TARGET_MS='20', TOTK_DRS_STEPS='0')
         self.assertIn('dynamic resolution levels: the game\'s own (TOTK_DRS_STEPS=0)', result.stderr)
