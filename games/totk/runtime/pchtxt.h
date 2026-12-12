@@ -67,7 +67,11 @@ static void pchtxt_apply(Module *m, const char *tag, const PchtxtSite *reserved,
         size_t len = strlen(hex);
         if (!matched) runtime_fail("TOTK_PCHTXT: patches before its @nsobid line");
         if (!shifted) runtime_fail("TOTK_PCHTXT: no @flag offset_shift 0x100 before the first patch line");
-        if (len % 2 || at > m->file_size || len / 2 > m->file_size - at) runtime_fail("TOTK_PCHTXT: a patch line is malformed or outside main");
+        uint64_t limit = m->file_size;
+#ifdef GAME_TOTK2
+        if (m->key_off && m->key_off < limit) limit = m->key_off;   /* the game's own image: not the key page or the patch area */
+#endif
+        if (len % 2 || at > limit || len / 2 > limit - at) runtime_fail("TOTK_PCHTXT: a patch line is malformed or outside main");
         for (size_t i = 0; i < len; i++)
             if (pchtxt_hex_digit(hex[i]) < 0) runtime_fail("TOTK_PCHTXT: a patch line's bytes are not hex digits");
         for (size_t i = 0; i < reserved_count; i++)

@@ -596,7 +596,7 @@ static void check_drs_fixed(void) {
 }
 /* TOTK_FIXED_RES=0: the input load branches to a veneer that loads budget [x19+0xc] * (GPU ms / target) from the data page;
    with levels, the builder's two calls go through the levels veneer, which calls the builder and then the host. */
-static void check_drs(int levels) {
+static void check_drs(int levels, double target_ms) {
     unsigned reg = 99;
     CHECK(word_at(0x6b8b8c) == 0x2a1703e9, "TOTK_FIXED_RES=0 changed the scale's move");
     CHECK(b_target(0x6b8714) == DRS_VENEER, "GPU-time site: %#x is not a B to its veneer", word_at(0x6b8714));
@@ -607,7 +607,7 @@ static void check_drs(int levels) {
     float r; memcpy(&r, m.base + DATA_PAGE + DRS_SLOT, 4);
     CHECK(r == 0, "the GPU-time slot starts at %g, not 0 (full size until the first frame)", r);
     dm_drs_gpu_note(10.0); memcpy(&r, m.base + DATA_PAGE + DRS_SLOT, 4);
-    CHECK(near(r, 0.5), "10 ms against TOTK_DRS_TARGET_MS=20: %g, not 0.5", r);
+    CHECK(near(r, 10.0 / target_ms), "10 ms against a %g ms target: %g, not %g", target_ms, r, 10.0 / target_ms);
     if (!levels) {
         check_unchanged(LEVELS_FROM, SUIT_FROM, "TOTK_DRS_STEPS=0");
         CHECK(empty(LEVELS_VENEER, SUIT_VENEER), "TOTK_DRS_STEPS=0 wrote the levels veneer");
@@ -780,8 +780,8 @@ int main(int argc, char **argv) {
         check_aspect(21.0f / 9);
         CHECK(near(runtime_aspect_start(), 21.0 / 9) && near(runtime_aspect_ratio(), 21.0 / 9) && runtime_aspect_now() == 21.0f / 9,
               "TOTK_ASPECT=21:9: start %g, ratio %g, now %g", runtime_aspect_start(), runtime_aspect_ratio(), runtime_aspect_now());
-    } else if (!strcmp(mode, "drs") || !strcmp(mode, "drs-game-levels")) {
-        check_drs(!strcmp(mode, "drs"));
+    } else if (!strcmp(mode, "drs") || !strcmp(mode, "drs-game-levels") || !strcmp(mode, "drs-fallback")) {
+        check_drs(strcmp(mode, "drs-game-levels") != 0, !strcmp(mode, "drs-fallback") ? 16.7 : 20.0);   /* a target outside 5-100 ms: 16.7 */
         check_telescope();
         check_skip();
         check_suit(1);

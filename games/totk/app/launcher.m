@@ -280,7 +280,7 @@ static NSString *button_icons(NSString *root, NSString *controls, NSString **fol
     NSString *modsFolder = scale > 1 && mods && *mods && strcmp(mods, "0") ? @(mods) : nil;   /* at 1x the set has no table */
     for (NSString *line in [[NSString stringWithContentsOfFile:[modsFolder stringByAppendingPathComponent:@"manifest.tsv"] encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"])
         if ([line hasPrefix:@"System/Resource/ResourceSizeTable.product.srsizetable\t"]) [keyed appendData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-#else
+#elif !defined(GAME_NS2)   /* an NS2 runtime has no HD texture pack (romfs.c) */
     /* The HD texture pack (runtime/romfs.c, TOTK_TEXTURE_PACK=1) replaces the resource size table too: the tool grows the
        pack's table (--texture-pack), and its manifest line keys the set, so pack on, off or changed each get their own set
        (a set made on the pack's table cannot load without the pack). */
@@ -311,7 +311,7 @@ static NSString *button_icons(NSString *root, NSString *controls, NSString **fol
         if ([info[@"tool"] hasSuffix:@"make_button_icons.py"]) [arguments addObject:@"--our-art"];   /* the Breath of the Wild art on the game's own picture boxes */
 #ifdef GAME_BOTW
         if (modsFolder && [info[@"tool"] hasSuffix:@"botw_prompts.py"]) [arguments addObjectsFromArray:@[@"--mods", modsFolder]];
-#else
+#elif !defined(GAME_NS2)
         if (pack) [arguments addObjectsFromArray:@[@"--texture-pack", pack]];
 #endif
         if (layout) [arguments addObjectsFromArray:@[@"--controls", controls]];

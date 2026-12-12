@@ -155,7 +155,7 @@ class Tk2Patches(unittest.TestCase):
         self.assertIn('dynamic resolution levels 95, 90, 85, 80, 75, 70 % with FSR in place of the game\'s', result.stderr)
         result = self.assert_passes('drs-game-levels', TOTK_FIXED_RES='0', TOTK_DRS_TARGET_MS='20', TOTK_DRS_STEPS='0')
         self.assertIn('dynamic resolution levels: the game\'s own (TOTK_DRS_STEPS=0)', result.stderr)
-        result = self.run_mode('drs', TOTK_FIXED_RES='0', TOTK_DRS_TARGET_MS='200')
+        result = self.assert_passes('drs-fallback', TOTK_FIXED_RES='0', TOTK_DRS_TARGET_MS='200')
         self.assertIn('TOTK_DRS_TARGET_MS=200 ignored (5 to 100 ms): target 16.7 ms', result.stderr)
 
     def pchtxt(self, line):
@@ -178,6 +178,15 @@ class Tk2Patches(unittest.TestCase):
                 result = self.run_mode('patch', TOTK_PCHTXT=self.pchtxt(line))
                 self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
                 self.assertIn('a patch line touches a site the app patches or checks itself', result.stdout)
+
+    def test_pchtxt_stops_at_the_key_page(self):
+        """A line may reach the end of .bss (the key page starts there) but not cross into the key page or the patch area."""
+        self.assert_passes('patch', TOTK_PCHTXT=self.pchtxt('03C2FFFC 1F2003D5'))
+        for line in ('03C2FFFC 1F2003D51F2003D5', '03C30000 1F2003D5'):
+            with self.subTest(line):
+                result = self.run_mode('patch', TOTK_PCHTXT=self.pchtxt(line))
+                self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                self.assertIn('a patch line is malformed or outside main', result.stdout)
 
     def test_pchtxt_reserved_table(self):
         """tk2_pchtxt_sites.h holds the rewriter's sites for this build and every word the patches check, nothing else."""

@@ -23195,6 +23195,9 @@ void mtl_shot_at_present(const tex_t *t, const int crop[4]) {   // crop: the pre
         nshot = 0; const char *e = getenv("DM_NVN_SHOT"), *c = e ? strchr(e, ':') : NULL; const char *bf = getenv("DM_NVN_SHOT_FRAME"); by_frame = bf && atoi(bf);
         if (c && by_frame) { shot_path = c + 1; for (const char *q = e; q < c && nshot < 16; q = strchr(q, ',') ? strchr(q, ',') + 1 : c) shots[nshot++] = atol(q); }
     }
+#ifndef GAME_TOTK2
+    crop = NULL;   // only Tears of the Kingdom NS2 shots keep the present's window crop
+#endif
     long cur = (long)atomic_load(&g_cur_frame);
     pthread_mutex_lock(&g_shotq_mu);   // dm_gfx_shot_at requests (game-frame keyed, see there)
     for (int i = 0; i < g_nshotq;) if ((uint64_t)cur >= g_shotq[i].frame) {
@@ -23234,7 +23237,7 @@ static void shot_body(id<MTLTexture> src, const char *path, int screen, const in
         cb_commit(cb); cb_wait(cb);
         read = out;
     }
-#ifdef GAME_NS2
+#ifdef GAME_TOTK2
     /* A Switch 2 game presents a window crop of its swap texture (Tears of the Kingdom NS2: 2048x1152 of 3840x2160, the
        rest never drawn): the shot keeps the cropped picture the present shows. */
     else if (screen && crop && crop[0] >= 0 && crop[1] >= 0 && crop[2] > 0 && crop[3] > 0 &&
