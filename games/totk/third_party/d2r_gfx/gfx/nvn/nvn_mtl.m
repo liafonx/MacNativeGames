@@ -2048,7 +2048,9 @@ static void vread_clear(void) { if (g_vread_nset || g_vread_set_full) g_vread_cl
 /* Tears of the Kingdom NS2 runs the same policy as 1.4.3 (TOTK_DRAW_BARRIERS, the vertex-read order) on top of its guest
    queue ordering (nvn_queue_order.inc, on by default with its replay on the queue-order thread), as Ocarina of Time does:
    the queue order decides when a submission replays, this policy which barriers its passes get as they are encoded. A
-   parked submission resumes in a new command buffer, which takes the full barrier of a new submission. */
+   parked submission resumes in a new command buffer, which takes the full barrier of a new submission. There it is off by
+   default (TOTK_DRAW_BARRIERS=1 or `flag draw_barriers 1` turns it on): at its own render size on Great Sky Island it adds
+   5 passes a frame (109, not 104) and about 0.5 ms of GPU time (10.2, not 9.7 ms), measured both ways in one run. */
 static int oot_bar_allowed(void) {
 #if (defined(GAME_OOT) || defined(TOTK_GAME_V143) || defined(GAME_TOTK2) || defined(GAME_BOTW)) && !TARGET_OS_IPHONE
     return 1;
@@ -2063,6 +2065,9 @@ static void oot_bar_sync(void) {
             const char *e = getenv("OOT_DRAW_BARRIERS"); int initial = oot_bar_allowed() && !(e && !strcmp(e, "0")), expected = -1; /* Mac default on since 2026-11-08; OOT_DRAW_BARRIERS=0 restores full barriers */ 
 #if defined(TOTK_GAME_V143) || defined(GAME_TOTK2) || defined(GAME_BOTW)
             e = getenv("TOTK_DRAW_BARRIERS"); initial = oot_bar_allowed() && !(e && !strcmp(e, "0"));   /* TOTK 1.4.3 (also the NS2 Edition) and Breath of the Wild have their own switch */
+#endif
+#ifdef GAME_TOTK2
+            initial = oot_bar_allowed() && e && !strcmp(e, "1");   /* the NS2 Edition: off unless TOTK_DRAW_BARRIERS=1 */
 #endif
             atomic_compare_exchange_strong(&g_oot_bar_request, &expected, initial);
             requested = atomic_load_explicit(&g_oot_bar_request, memory_order_relaxed);
