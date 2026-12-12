@@ -1462,7 +1462,7 @@ FRAG_MATH_RELAXED, FRAG_MATH_NOT_FRAGMENT, FRAG_MATH_DEPTH, FRAG_MATH_ULP_STEP =
 
 def frag_math_rule(version):
     """The relaxed-math rule that the libraries of `version` follow, or None: every library compiles with safe math."""
-    return FRAG_MATH_RULE if version == 'v143' else None
+    return FRAG_MATH_RULE if version in ('v143', 'tk2') else None   # TOTK 1.4.3 and its NS2 Edition (the same programs)
 
 
 def _fm_entry(s, kind):

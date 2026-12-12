@@ -1692,7 +1692,7 @@ static int usnap_on(void) {
     if (v < 0) { const char *e = getenv("TOTK_UBO_SNAPSHOT"); v = !(e && !strcmp(e, "0")); atomic_store(&g_usnap_on, v); fprintf(stderr, "[dm] [nvn-mtl] uniform 内容按提交时刻快照：%s\n", v ? "开" : "关（读实时内存，旧行为）"); }
     return v;
 }
-#ifdef TOTK_GAME_V143
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
 /* 1.4.3 (local 0020; BOTW uses upstream's encode-time copy sbuf_snap_get instead, PR #2201): read-only storage buffers read the submit-time copy, as uniforms do. The game refills
    its per-frame rings after the submit call returns, so a late GPU read of live memory can show another frame's data. A writable binding still drops the copy
    (usnap_drop). TOTK_SSBO_SNAPSHOT=0 reads live memory as before. */
@@ -2035,7 +2035,7 @@ static int g_vread_set_full;   /* more targets than VREAD_MAX: every pre-raster 
 static int g_vread_ordered;    /* the open game pass began with the full consumer barrier: the set is ordered before its draws */
 static uint64_t g_vread_checks, g_vread_hits, g_vread_splits, g_vread_clears;
 static int vread_on(void) {
-#ifdef TOTK_GAME_V143
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
     static int v = -1;
     if (v < 0) { const char *e = getenv("TOTK_VERTEX_READ_ORDER"); v = !(e && !strcmp(e, "0"));
         if (!v) MLOG("TOTK_VERTEX_READ_ORDER=0：顶点阶段采样前面通道画的贴图时不加开始屏障（测量用，有数据竞争）"); }
@@ -2045,8 +2045,12 @@ static int vread_on(void) {
 #endif
 }
 static void vread_clear(void) { if (g_vread_nset || g_vread_set_full) g_vread_clears++; g_vread_nset = 0; g_vread_set_full = 0; }
+/* Tears of the Kingdom NS2 runs the same policy as 1.4.3 (TOTK_DRAW_BARRIERS, the vertex-read order) on top of its guest
+   queue ordering (nvn_queue_order.inc, on by default with its replay on the queue-order thread), as Ocarina of Time does:
+   the queue order decides when a submission replays, this policy which barriers its passes get as they are encoded. A
+   parked submission resumes in a new command buffer, which takes the full barrier of a new submission. */
 static int oot_bar_allowed(void) {
-#if (defined(GAME_OOT) || defined(TOTK_GAME_V143) || defined(GAME_BOTW)) && !TARGET_OS_IPHONE
+#if (defined(GAME_OOT) || defined(TOTK_GAME_V143) || defined(GAME_TOTK2) || defined(GAME_BOTW)) && !TARGET_OS_IPHONE
     return 1;
 #else
     return 0;
@@ -2057,8 +2061,8 @@ static void oot_bar_sync(void) {
         int requested = atomic_load_explicit(&g_oot_bar_request, memory_order_relaxed);
         if (requested < 0) {
             const char *e = getenv("OOT_DRAW_BARRIERS"); int initial = oot_bar_allowed() && !(e && !strcmp(e, "0")), expected = -1; /* Mac default on since 2026-11-08; OOT_DRAW_BARRIERS=0 restores full barriers */ 
-#if defined(TOTK_GAME_V143) || defined(GAME_BOTW)
-            e = getenv("TOTK_DRAW_BARRIERS"); initial = oot_bar_allowed() && !(e && !strcmp(e, "0"));   /* TOTK 1.4.3 and Breath of the Wild have their own switch */
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2) || defined(GAME_BOTW)
+            e = getenv("TOTK_DRAW_BARRIERS"); initial = oot_bar_allowed() && !(e && !strcmp(e, "0"));   /* TOTK 1.4.3 (also the NS2 Edition) and Breath of the Wild have their own switch */
 #endif
             atomic_compare_exchange_strong(&g_oot_bar_request, &expected, initial);
             requested = atomic_load_explicit(&g_oot_bar_request, memory_order_relaxed);
@@ -4487,7 +4491,7 @@ static void wb_stage_stale_locked(uint64_t k) {
 static _Atomic int g_wb_on = 1;
 static _Atomic int g_wb_fence_small = -1;   // -1: from TOTK_WB_FENCE_SMALL; "flag wb_fence_small 0|1" switches it while the game runs
 static int wb_fence_small_on(void);
-#ifdef TOTK_GAME_V143
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
 static void wb_up_wait(wb_ent **list, int nl);
 static void up_wait_batch(uint64_t id);
 #endif
@@ -4878,7 +4882,7 @@ static void wb_target_end(void *tok) {
     nvn_dirty_gpu_write_end(tok);
     pthread_mutex_unlock(&g_mu);
 }
-#ifdef TOTK_GAME_V143
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
 /* TOTK 1.4.3: the write-back waited for every upload batch in flight (polling), and wb_tex_back's q_cb for them again. Every
    upload command buffer starts with a full queue barrier, so that was the whole GPU backlog, behind the frame's work, with
    the replay lock held and the game's thread blocked (3456x1944: the GPU idled about 4.8 ms of 25.5 ms a frame). The
@@ -4918,7 +4922,7 @@ static int wb_tex_back(const tex_t *t, id<MTLTexture> mt, unsigned layers) {   /
     @autoreleasepool {
     id<MTLBuffer> buf = total ? [g_dev newBufferWithLength:total options:MTLResourceStorageModeShared] : nil;
     if (!buf) return 0;
-#ifdef TOTK_GAME_V143
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
     id<MTLCommandBuffer> cb = wb_q_cb(g_wb_cur_batch); id<MTLBlitCommandEncoder> b = enc_b_begin(cb);
 #else
     id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = enc_b_begin(cb);
@@ -5217,7 +5221,7 @@ static void wb_write_list_body(wb_ent **list, int nl, int force, int ready) {
         }
         if ((!ready && !mt) || bc_unpack(t->d.format, &upf, &ubpp) || t->d.target == 2 || t->d.samples > 1) { if (++g_wb_skip_fmt <= 8) MLOG("【红】GPU 写回内存：不支持的贴图 ser=%llu 格式 %#x 目标 %d", (unsigned long long)t->serial, t->d.format, t->d.target); wb_ent_free(e); continue; }
         unsigned layers = t->L.layers ? t->L.layers : 1; int ok = 1; BOTW_WB_FROM_STAGE(e, ok, layers)
-#ifdef TOTK_GAME_V143
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
         if (!ready) g_wb_cur_batch = wb_up_batch_of((__bridge id)e->obj);   /* only wb_tex_back reads it; a ready (staged) list neither has a package nor calls it */
 #endif
         if (ok == 1 && layers) ok = mt ? wb_tex_back(t, mt, layers) : 0;   // layers 0: written back from the stage (a ready list has no other)
@@ -5751,7 +5755,7 @@ static int up_alloc_free(void) { for (int i = 0; i < g_up_alloc_n; i++) if (!ato
 static pthread_mutex_t g_up_slot_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_up_slot_cv = PTHREAD_COND_INITIALIZER;
 static _Atomic uint64_t g_up_slot_waits, g_up_slot_wait_ns;
 static unsigned g_up_seq;
-#ifdef TOTK_GAME_V143
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
 /* Upload batch ids: up_begin gives each batch the next id and records it in its allocator slot. A batch is in
    flight while its slot is busy and still holds its id; the completion handler clears the slot and signals g_up_slot_cv, and
    a slot taken again by a later batch means the earlier one completed. g_up_cur_id: the batch begun last (open while g_up_cb). */
@@ -6026,7 +6030,7 @@ static void up_begin(void) {
     }
     g_up_cur_slot = (unsigned)slot;
     atomic_store(&g_up_alloc_busy[slot], 1);
-#ifdef TOTK_GAME_V143
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
     g_up_slot_id[slot] = g_up_cur_id = ++g_up_ctr;
 #endif
     [g_up_alloc4[slot] reset];
@@ -6038,7 +6042,7 @@ static void up_begin(void) {
     if (!g_up_texs) g_up_texs = [NSMutableArray array];
     if (!g_up_keep) g_up_keep = [NSMutableArray array];
 }
-#ifdef TOTK_GAME_V143
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
 /* Wait for batch id to complete (submit thread; 0: none). An open batch is committed first. Lost wakeups: the handler clears
    the slot and broadcasts under g_up_slot_mu, and the check below runs under it. Takes no other lock. */
 static void up_wait_batch(uint64_t id) {
@@ -6269,7 +6273,7 @@ static id<MTLTexture> pkg_upload(const tex_t *t, uint64_t *stamp, reup_key *key,
         uint64_t k = ++g_pkg_upload_unreadable;
         if (k <= 4 || k % 1000 == 0) MLOG("【红】贴图的内存已不可读，不上传（ser=%llu %ux%u 格式 %#x 存储 %p+%llu，第 %llu 次）", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, (const void *)t->mem, (unsigned long long)t->L.size, (unsigned long long)k);
     } else { upt_mark(1); r = pkg_upload_(t, stamp, key, pk); }
-#ifdef TOTK_GAME_V143
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
     if (r && pk) pk->up_batch = g_up_cur_id;   // the batch begun last holds this texture's blits (a CPU-path texture too)
 #endif
     clock_gettime(CLOCK_MONOTONIC, &b); uint64_t d_ = (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + b.tv_nsec - a.tv_nsec);
@@ -8783,7 +8787,7 @@ static NSString *msl_fix_depth_gather(NSString *src) {
    math (keeps infs and NaNs, so the NaN guards still work); build_app.py compiles the app's libraries by the same rule.
    Host-made shaders (clears, probes) and every other game stay on totk_precise_opts. */
 #include "nvn_frag_math.h"
-#if defined(TOTK_GAME_V143) && !TARGET_OS_IPHONE
+#if (defined(TOTK_GAME_V143) || defined(GAME_TOTK2)) && !TARGET_OS_IPHONE
 #define TOTK_FRAG_MATH 1
 #else
 #define TOTK_FRAG_MATH 0
@@ -10336,7 +10340,7 @@ static MTLSamplerDescriptor *samp_desc(samp_par p) {   // the game's sampler as 
     if (p.cmp_mode) d.compareFunction = atomic_load(&g_shadow_cmp_off) ? MTLCompareFunctionAlways : (MTLCompareFunction)(p.cmp_func - 1);   // shadows off: dm_gfx_shadow_samplers_off
     d.borderColor = p.border[3] > 0.5f ? (p.border[0] > 0.5f ? MTLSamplerBorderColorOpaqueWhite : MTLSamplerBorderColorOpaqueBlack) : MTLSamplerBorderColorTransparentBlack;
     if (p.reduction > 2) die("sampler reduction filter %u unsupported", p.reduction);
-#ifdef TOTK_GAME_V143
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
     /* The game's own LOD bias (nvnSamplerBuilderSetLodBias), as nxnative passes it: Tears of the Kingdom 1.4.3 sets -1
        on 84 of about 2,090 samplers (DM_NVN_SAMPLOG, prologue cave under Hyrule Castle, 2026-11-11), the rest 0. It adds to
        the temporal mip bias above. Metal takes -16..15.99. */
@@ -23180,7 +23184,7 @@ void dm_gfx_shot_at(long k, const char *path) {
    link / drawable pacing (an asleep or locked display stalls presents; the game keeps running). DM_NVN_SHOT_FRAME=1 with
    DM_NVN_SHOT=frame,...:path. */
 uint32_t g_rt_draws[64]; uint64_t g_rt_draw_ser[64];   // draws into a colour target 0 since its last present (by serial; the [shot] line)
-void mtl_shot_at_present(const tex_t *t) {
+void mtl_shot_at_present(const tex_t *t, const int crop[4]) {   // crop: the present's window crop (x, y, w, h; 0 0 0 0 = none)
     static long shots[16]; static int nshot = -1; static const char *shot_path; static char done[16]; static int by_frame;
     if (nshot < 0) {
         nshot = 0; const char *e = getenv("DM_NVN_SHOT"), *c = e ? strchr(e, ':') : NULL; const char *bf = getenv("DM_NVN_SHOT_FRAME"); by_frame = bf && atoi(bf);
@@ -23190,7 +23194,7 @@ void mtl_shot_at_present(const tex_t *t) {
     pthread_mutex_lock(&g_shotq_mu);   // dm_gfx_shot_at requests (game-frame keyed, see there)
     for (int i = 0; i < g_nshotq;) if ((uint64_t)cur >= g_shotq[i].frame) {
         id<MTLTexture> src = tex_mtl(t);
-        if (src) { mtl_finish_gpu(); shot(src, g_shotq[i].path, 1, NULL); unsigned k = (unsigned)(t->serial & 63);
+        if (src) { mtl_finish_gpu(); shot(src, g_shotq[i].path, 1, crop); unsigned k = (unsigned)(t->serial & 63);
             MLOG("[shot] F%ld %s ser=%llu draws since its last present %u", cur, g_shotq[i].path, (unsigned long long)t->serial, g_rt_draw_ser[k] == t->serial ? g_rt_draws[k] : 0u); } else MLOG("【红】截图：出图纹理不可用，丢弃 %s", g_shotq[i].path);
         g_shotq[i] = g_shotq[--g_nshotq];
     } else i++;
@@ -23199,7 +23203,7 @@ void mtl_shot_at_present(const tex_t *t) {
     if (!nshot) return;
     for (int i = 0; i < nshot; i++) if (!done[i] && cur >= shots[i]) {
         done[i] = 1; id<MTLTexture> src = tex_mtl(t); if (!src) { MLOG("【红】截图：出图纹理不可用"); continue; }
-        char path[1024]; snprintf(path, sizeof path, shot_path, (int)shots[i]); mtl_finish_gpu(); shot(src, path, 1, NULL);
+        char path[1024]; snprintf(path, sizeof path, shot_path, (int)shots[i]); mtl_finish_gpu(); shot(src, path, 1, crop);
     }
 }
 static void shot_body(id<MTLTexture> src, const char *path, int screen, const int crop[4]);
@@ -23225,6 +23229,23 @@ static void shot_body(id<MTLTexture> src, const char *path, int screen, const in
         cb_commit(cb); cb_wait(cb);
         read = out;
     }
+#ifdef GAME_NS2
+    /* A Switch 2 game presents a window crop of its swap texture (Tears of the Kingdom NS2: 2048x1152 of 3840x2160, the
+       rest never drawn): the shot keeps the cropped picture the present shows. */
+    else if (screen && crop && crop[0] >= 0 && crop[1] >= 0 && crop[2] > 0 && crop[3] > 0 &&
+             (uint64_t)crop[0] + crop[2] <= src.width && (uint64_t)crop[1] + crop[3] <= src.height &&
+             ((NSUInteger)crop[2] < src.width || (NSUInteger)crop[3] < src.height)) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:(NSUInteger)crop[2] height:(NSUInteger)crop[3] mipmapped:NO];
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget; d.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> out = [g_dev newTextureWithDescriptor:d];
+        if (!out) { MLOG("【红】截图裁切贴图建不出 %dx%d", crop[2], crop[3]); return; }
+        id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake((NSUInteger)crop[0], (NSUInteger)crop[1], 0) sourceSize:MTLSizeMake((NSUInteger)crop[2], (NSUInteger)crop[3], 1)
+                 toTexture:out destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [b endEncoding]; cb_commit(cb); cb_wait(cb);
+        read = out;
+    }
+#endif
     if (read.pixelFormat == MTLPixelFormatRG11B10Float || read.pixelFormat == MTLPixelFormatRGBA16Float) {   // HDR targets: drawn into BGRA8 as they are (no tone mapping)
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:read.width height:read.height mipmapped:NO];
         d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; d.storageMode = MTLStorageModePrivate;

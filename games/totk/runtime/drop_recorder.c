@@ -1,4 +1,4 @@
-/* TOTK 1.4.3 on the Mac: the fps-drop recorder. On by default; TOTK_DROP_REC=0 turns it off.
+/* TOTK 1.4.3 on the Mac (Switch 1 and Switch 2 Edition): the fps-drop recorder. On by default; TOTK_DROP_REC=0 turns it off.
 
    hle_nvn.c hands over each frame (dm_drop_frame) and its GPU time 8 frames later (dm_drop_gpu); the frame thread only
    copies a record into a ring. A utility-QoS thread wakes each second: it sorts the frames into wall seconds, reads the
@@ -9,7 +9,7 @@
    the heavy test save, the inventory about 525, loading screens under 300).
    games/totk/scripts/drops_report.py reads the file; its test fixture tests/drops_report_fixture.tsv shows every row kind. */
 #include <TargetConditionals.h>
-#if defined(TOTK_GAME_V143) && TARGET_OS_OSX
+#if (defined(TOTK_GAME_V143) || defined(GAME_TOTK2)) && TARGET_OS_OSX
 #include "drop_detect.h"
 #include "../third_party/d2r_gfx/gfx/nvn/drop_hooks.h"
 #include "../third_party/d2r_gfx/gfx/nvn/totk_sysload.h"
