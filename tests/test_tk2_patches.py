@@ -181,7 +181,8 @@ class Tk2Patches(unittest.TestCase):
 
     def test_pchtxt_stops_at_the_key_page(self):
         """A line may reach the end of .bss (the key page starts there) but not cross into the key page or the patch area."""
-        self.assert_passes('patch', TOTK_PCHTXT=self.pchtxt('03C2FFFC 1F2003D5'))
+        result = self.assert_passes('patch', TOTK_PCHTXT=self.pchtxt('03C2FFFC 1F2003D5'))
+        self.assertIn(': 1 patches, 4 bytes in main', result.stderr)
         for line in ('03C2FFFC 1F2003D51F2003D5', '03C30000 1F2003D5'):
             with self.subTest(line):
                 result = self.run_mode('patch', TOTK_PCHTXT=self.pchtxt(line))

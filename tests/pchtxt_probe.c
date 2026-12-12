@@ -25,6 +25,7 @@ int main(void) {
     if (!image) return 2;
     Module m = {0};
     m.name = "main"; m.base = image; m.file_size = m.size = SIZE;
+    m.key_off = SIZE - 0x4000;   /* a key page below the end: only the NS2 Edition bounds lines by it, so the last byte stays writable here */
     patch_pchtxt(&m);
     for (int i = 0; i < 16; i++) printf("%02x", image[0x40 + i]);
     printf("\n");
