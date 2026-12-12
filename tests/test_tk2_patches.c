@@ -5,7 +5,9 @@
    TOTK_HIGHFPS_FIX=0), realtime-only (TOTK_HIGHFPS_FIX=0), no-fade (TOTK_FADE_FIX=0), overlay (the caller names a
    3840x2160 tk2 heap overlay in TOTK_ROMFS_PATCHES_OUT), no-canvas (TOTK_OUTPUT_RES=0), aspect-start (the caller sets
    TOTK_ASPECT=21:9), or a refusal: mismatch-step, mismatch-bounce, mismatch-fade, mismatch-canvas, mismatch-setter,
-   mismatch-aspect, tail-in-use, canvas-tail-in-use, aspect-tail-in-use (and TOTK_ASPECT=wide in any mode). */
+   mismatch-aspect, tail-in-use, canvas-tail-in-use, aspect-tail-in-use (and TOTK_ASPECT=wide in any mode).
+   fog and fog-no-shrines: the caller names a fog table in TOTK_FOG_TABLE (and sets TOTK_FOG_SHRINES=0 for the second);
+   mismatch-fog and fog-tail-in-use: refusals, with a table. */
 #include "runtime.h"
 #include "game_patches.h"
 #include <math.h>
@@ -13,6 +15,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <TargetConditionals.h>
+#include "native_screen.h"   /* the screen size the "Screen size" mode should have on this Mac */
+#include "tk2_layout.h"   /* the layout table the "layout" mode checks */
+#include "tk2_drs_levels.h"   /* the console list the levels hook takes */
+#include "totk_fog_core.h"   /* the fog table's size (TFOG_NCELLS) */
+void dm_drs_gpu_note(double gpu_ms);   /* game_patches_ns2.c (tk2_drs.h): what hle_nvn.c calls every present */
 
 _Noreturn void runtime_fail(const char *message) {
     printf("runtime_fail: %s\n", message);
@@ -46,12 +54,45 @@ static const struct { uint64_t off; uint32_t original; } SITES[] = {
        ratio two words on (str s0, [x<n>, #0xb0]), which stays */
     {0x6e0748, 0xbd414260}, {0xc3d56c, 0xbd406ac0}, {0x2085338, 0x1e211800}, {0x25fd2ac, 0x1e211800},
     {0x6e0750, 0xbd00b280}, {0xc3d574, 0xbd00b2e0}, {0x208533c, 0xbd00b100}, {0x25fd2b0, 0xbd00b100},
+    /* telescope (patch_telescope): the fdiv it branches, then the words it relies on */
+    {0x2470e9c, 0x1e23180e}, {0x2470c78, 0xaa0103f4}, {0x2470e98, 0x1e23bc83}, {0x2470ea0, 0xbd416260}, {0x2470eb4, 0x940001b3},
+    /* event-skip sound stop (patch_skip_stop): the four words it changes, then the two state loads */
+    {0xcf7c14, 0x7100093f}, {0xcf7c18, 0x54000320}, {0xd7a3b4, 0x7100091f}, {0xd7a3b8, 0x54000261},
+    {0xcf7c10, 0xb940b509}, {0xd7a3b0, 0xb940b408},
+    /* dynamic resolution (tk2_drs.h): the scale's move, the GPU-time input, then the words they rely on */
+    {0x6b8b8c, 0x2a1703e9}, {0x6b8714, 0xbd400d21}, {0x6b8b90, 0xa94a4ff4}, {0x6b8b94, 0xaa090100},
+    {0x6b8718, 0x52a88f49}, {0x6b871c, 0x1e270122}, {0x6b8720, 0x1e222020}, {0x6b8728, 0xbd000a61}, {0x6b8684, 0xbd000e61},
+    /* its levels: the builder's two calls, then the builder, the constructor's pool and the picker's walk */
+    {0x6bb450, 0x940001ec}, {0xb72afc, 0x17ed2441}, {0xb72af8, 0xd50323ff}, {0x6bbc00, 0xd503237f}, {0x6bbc04, 0xd101c3ff},
+    {0xb72a24, 0x52800117}, {0xb72a74, 0xb9017a97}, {0x6b8a50, 0xf940ae68}, {0x6b8a68, 0xb940114b}, {0x6b8a8c, 0xb9400557},
+    /* suit auto-equip (tk2_suit.h): the pouch screen's call of PouchMgr::equip, then the first words of what the hook calls */
+    {0x221a160, 0x97fc8c24}, {0x213d1f0, 0xd503237f}, {0x213d1f4, 0xa9be7bfd}, {0x2144f28, 0xd503237f}, {0xda30e0, 0xd503237f},
+    {0x54f688, 0x34000563}, {0x3087d0, 0x34000823}, {0x727528, 0xd503237f}, {0x864b40, 0xd503237f}, {0x5923d0, 0xd503237f},
+    {0xa876d4, 0xf900001f}, {0xaeead0, 0x39403008}, {0x880f4, 0x39403008},
+    /* fog-of-war map (tk2_fog.h): the three calls, then the words the hook relies on and the first words of what it calls */
+    {0xc8ca04, 0x97ce0c77}, {0x2194c68, 0x97888973}, {0x21f90e8, 0x97fe6b34},
+    {0xc8c9fc, 0xd10083a0}, {0xc8ca00, 0x52800021}, {0x2194c64, 0xb9401e83},
+    {0x21f8ffc, 0xf9400bf3}, {0x21f9010, 0xb9430a68}, {0x21f90b8, 0xaa1603e1},
+    {0xfbe0, 0xd503237f}, {0x3b7234, 0xd503237f}, {0x2193db8, 0xf9400828}, {0x688bf0, 0x34000262}, {0x7e1894, 0xd503237f},
 };
 enum { STEP_SITES = 12, BOUNCE_SITES = 3, FADE_SITES = 8, CANVAS_SITES = 11, CANVAS_BRANCHES = 3, ASPECT_SITES = 8,
        ASPECT_BRANCHES = 4, FADE_VENEER = BLOCK + 32, CANVAS_OWN = BLOCK + 112, CANVAS_CHECK = BLOCK + 144,
        CANVAS_PUBLISH = BLOCK + 208, CANVAS_END = BLOCK + 256, ASPECT_STUBS = BLOCK + 256, ASPECT_STUB_BYTES = 32,
        ASPECT_RATIO = 56 /* the ratio's float on the data page */ };
-enum { CANVAS_FROM = STEP_SITES + BOUNCE_SITES + FADE_SITES, ASPECT_FROM = CANVAS_FROM + CANVAS_SITES };
+enum { CANVAS_FROM = STEP_SITES + BOUNCE_SITES + FADE_SITES, ASPECT_FROM = CANVAS_FROM + CANVAS_SITES,
+       TELESCOPE_FROM = ASPECT_FROM + ASPECT_SITES, SKIP_FROM = TELESCOPE_FROM + 5, DRS_FROM = SKIP_FROM + 6,
+       LEVELS_FROM = DRS_FROM + 9, SUIT_FROM = LEVELS_FROM + 10, FOG_FROM = SUIT_FROM + 13, SITES_END = FOG_FROM + 14,
+       TELESCOPE_VENEER = BLOCK + 992, DRS_VENEER = BLOCK + 1008, LEVELS_VENEER = BLOCK + 1040, SUIT_VENEER = BLOCK + 1120, FOG_VENEER = BLOCK + 1136, VENEERS_END = BLOCK + 1152,
+       DRS_SLOT = 128 /* GPU ms / target on the data page */ };
+/* The levels veneer calls the host through the host-stack thunk (hle_stack.c); here the function itself. */
+void *runtime_hle_wrap_named(void *fn, const char *name) { (void)name; return fn; }
+/* The fog map's Metal side and file system, which the runtime looks up by name (tk2_fog.h): stand-ins that count the start. */
+static unsigned fog_gfx_starts;
+static size_t fog_gfx_table_size;
+int totk_fog_gfx_start(const void *table, size_t n, float dark, int log) { (void)table; (void)dark; (void)log; fog_gfx_starts++; fog_gfx_table_size = n; return 1; }
+int totk_fog_gfx_grid(int layer, const uint8_t *grid, int x0, int z0, int x1, int z1) { (void)layer; (void)grid; (void)x0; (void)z0; (void)x1; (void)z1; return 1; }
+const char *runtime_fs_profile_dir(void) { return "/nonexistent/profile"; }
+const char *runtime_fs_save_root(void) { return "/nonexistent/save/user"; }
 
 /* The graphics layer's MetalFX flags (nvn_mtl.m), which the resolution modes set. */
 static int mfx_output_flag, mfx_upscale_flag;
@@ -373,7 +414,14 @@ static void expect_mode(int mode, unsigned own_w, unsigned own_h, const char *wh
    r1-res gave the previous request, 3840x2160); a size the game sets itself later is followed when its own is picked
    and kept underneath a picked size. */
 static void check_resolution(int four_k) {
-    unsigned w = 0, h = 0, mw = 0, mh = 0;
+    unsigned w = 0, h = 0, mw = 0, mh = 0, sw = 0, sh = 0, pw, ph;
+    /* the screen size (as 1.4.3's): 16k x 9k of this Mac's main display, k a multiple of 8 above 120, 320 at most; offered
+       where the heaps hold it and it is not 2K or 4K */
+    native_screen_pixels(&pw, &ph);
+    unsigned k = (pw / 16 < ph / 9 ? pw / 16 : ph / 9) & ~7u;
+    if (k > 320) k = 320;
+    if (k > 120) { sw = 16 * k; sh = 9 * k; }
+    const int screen = sw && sw <= (four_k ? 3840u : 2560u) && sh <= (four_k ? 2160u : 1440u) && sw != 2560 && sw != 3840;
     CHECK(runtime_output_modes() == 0, "modes before the game set its canvas: %#x", runtime_output_modes());
     CHECK(!runtime_output_mode_set(OUTPUT_MODE_NATIVE) && !runtime_output_mode_set(OUTPUT_MODE_OFF), "a mode set before the game set its canvas");
     CHECK(page_u64(32) == 0, "a request before the game set its canvas");
@@ -384,7 +432,8 @@ static void check_resolution(int four_k) {
     CHECK(runtime_output_size_current() == pack(2048, 1152), "current %#llx", (unsigned long long)runtime_output_size_current());
     expect_mode(OUTPUT_MODE_OFF, 2048, 1152, "nothing picked");
     const int want = 1 << OUTPUT_MODE_OFF | 1 << OUTPUT_MODE_METALFX | 1 << OUTPUT_MODE_720P | 1 << OUTPUT_MODE_720P_METALFX |
-                     1 << OUTPUT_MODE_NATIVE | 1 << OUTPUT_MODE_NATIVE_METALFX | (four_k ? 1 << OUTPUT_MODE_NATIVE_4K : 0);
+                     1 << OUTPUT_MODE_NATIVE | 1 << OUTPUT_MODE_NATIVE_METALFX | (four_k ? 1 << OUTPUT_MODE_NATIVE_4K : 0) |
+                     (screen ? 1 << OUTPUT_MODE_NATIVE_SCREEN : 0);
     CHECK(runtime_output_modes() == want, "modes %#x, want %#x", runtime_output_modes(), want);
 
     CHECK(runtime_output_mode_set(OUTPUT_MODE_NATIVE) && page_u64(32) == pack(2560, 1440) && !mfx_output_flag && !mfx_upscale_flag,
@@ -403,6 +452,12 @@ static void check_resolution(int four_k) {
     expect_mode(OUTPUT_MODE_720P, 2048, 1152, "720p");
     CHECK(runtime_output_mode_set(OUTPUT_MODE_NATIVE_4K) == four_k, "4K offered: %d", !four_k);
     if (four_k) { expect_frame(3840, 2160, 1, "4K"); expect_mode(OUTPUT_MODE_NATIVE_4K, 2048, 1152, "4K"); }
+    CHECK(runtime_output_mode_set(OUTPUT_MODE_NATIVE_SCREEN) == screen, "the screen size %ux%u offered: %d", sw, sh, !screen);
+    if (screen) {
+        CHECK(runtime_output_native(OUTPUT_MODE_NATIVE_SCREEN, &w, &h) && w == sw && h == sh && !mfx_output_flag, "the screen size: %ux%u", w, h);
+        expect_frame(sw, sh, 1, "the screen size");
+        expect_mode(OUTPUT_MODE_NATIVE_SCREEN, 2048, 1152, "the screen size");
+    }
     CHECK(runtime_output_mode_set(OUTPUT_MODE_OFF) && page_u64(32) == 1 && !mfx_output_flag && !mfx_upscale_flag, "back to the game's own");
     expect_frame(2048, 1152, 1, "back to the game's own after other sizes (r1-res)");
     expect_mode(OUTPUT_MODE_OFF, 2048, 1152, "back to the game's own");
@@ -489,7 +544,8 @@ static void check_aspect(float want) {
         CHECK(b_target(stub + 28) == (int64_t)(site + 4), "aspect stub %u ends with a B to %#llx", i, (long long)b_target(stub + 28));
     }
     check_unchanged(ASPECT_FROM + ASPECT_BRANCHES, ASPECT_FROM + ASPECT_SITES, "aspect stores");
-    CHECK(empty(ASPECT_STUBS + ASPECT_STUB_BYTES * ASPECT_BRANCHES, DATA_PAGE), "a byte past the aspect stubs");
+    CHECK(empty(ASPECT_STUBS + ASPECT_STUB_BYTES * ASPECT_BRANCHES, TELESCOPE_VENEER), "a byte past the aspect stubs");
+    CHECK(empty(VENEERS_END, DATA_PAGE), "a byte past the veneers");
     CHECK(page_ratio() == want, "aspect ratio on the data page %g, want %g", page_ratio(), want);
 }
 /* The settings panel's ratios (runtime_aspect_set_ratio, settings_game.h), as on 1.4.3: 16:10, 21:9, 32:9 and a window's
@@ -514,8 +570,142 @@ static void check_aspect_ratios(void) {
     CHECK(page_ratio() == 0, "back to 16:9: %g", page_ratio());
 }
 
+/* Telescope (patch_telescope): the fdiv branches to a veneer that multiplies s0 by the ratio [x20+8], runs the fdiv and
+   returns after it. */
+static void check_telescope(void) {
+    CHECK(b_target(0x2470e9c) == TELESCOPE_VENEER, "telescope site: %#x is not a B to its veneer", word_at(0x2470e9c));
+    static const uint32_t body[] = {0xbd400a84, 0x1e240800, 0x1e23180e};
+    for (unsigned i = 0; i < 3; i++) CHECK(word_at(TELESCOPE_VENEER + 4 * i) == body[i], "telescope veneer word %u: %#x", i, word_at(TELESCOPE_VENEER + 4 * i));
+    CHECK(b_target(TELESCOPE_VENEER + 12) == 0x2470ea0, "telescope veneer returns to %#llx", (long long)b_target(TELESCOPE_VENEER + 12));
+    check_unchanged(TELESCOPE_FROM + 1, SKIP_FROM, "telescope");
+}
+/* Event-skip sound stop (patch_skip_stop): both checks take state 2 or 6 (bit 0 clear, bit 1 set) and keep their targets. */
+static void check_skip(void) {
+    int bit;
+    CHECK(cond_target(0xcf7c14, &bit) == 0xcf7c1c && bit == 0 && (word_at(0xcf7c14) >> 24) == 0x37, "BGM stop: bit 0 set skips");
+    CHECK(cond_target(0xcf7c18, &bit) == 0xcf7c7c && bit == 1 && (word_at(0xcf7c18) >> 24) == 0x37, "BGM stop: bit 1 set checks the faders");
+    CHECK(cond_target(0xd7a3b4, &bit) == 0xd7a404 && bit == 0 && (word_at(0xd7a3b4) >> 24) == 0x37, "duck query: bit 0 set returns 0");
+    CHECK(cond_target(0xd7a3b8, &bit) == 0xd7a404 && bit == 1 && (word_at(0xd7a3b8) >> 24) == 0x36, "duck query: bit 1 clear returns 0");
+    check_unchanged(SKIP_FROM + 4, DRS_FROM, "event-skip stop");
+}
+static void check_drs_fixed(void) {
+    CHECK(word_at(0x6b8b8c) == 0x52a7f009, "fixed resolution: main+0x6b8b8c is %#x, not mov w9, #1.0", word_at(0x6b8b8c));
+    CHECK(word_at(0x6b8714) == 0xbd400d21, "fixed resolution: the GPU-time input changed");
+    check_unchanged(DRS_FROM + 2, SUIT_FROM, "fixed resolution");
+    CHECK(empty(DRS_VENEER, SUIT_VENEER), "fixed resolution wrote the dynamic resolution veneers");
+}
+/* TOTK_FIXED_RES=0: the input load branches to a veneer that loads budget [x19+0xc] * (GPU ms / target) from the data page;
+   with levels, the builder's two calls go through the levels veneer, which calls the builder and then the host. */
+static void check_drs(int levels) {
+    unsigned reg = 99;
+    CHECK(word_at(0x6b8b8c) == 0x2a1703e9, "TOTK_FIXED_RES=0 changed the scale's move");
+    CHECK(b_target(0x6b8714) == DRS_VENEER, "GPU-time site: %#x is not a B to its veneer", word_at(0x6b8714));
+    CHECK(adrp_page(DRS_VENEER, &reg) == DATA_PAGE && reg == 9, "GPU-time veneer: adrp x9 of the data page");
+    CHECK(word_at(DRS_VENEER + 4) == 0xbd408121, "GPU-time veneer: ldr s1, [x9, #128] (%#x)", word_at(DRS_VENEER + 4));
+    CHECK(word_at(DRS_VENEER + 8) == 0xbd400e62 && word_at(DRS_VENEER + 12) == 0x1e220821, "GPU-time veneer: budget * ratio");
+    CHECK(b_target(DRS_VENEER + 16) == 0x6b8718, "GPU-time veneer returns to %#llx", (long long)b_target(DRS_VENEER + 16));
+    float r; memcpy(&r, m.base + DATA_PAGE + DRS_SLOT, 4);
+    CHECK(r == 0, "the GPU-time slot starts at %g, not 0 (full size until the first frame)", r);
+    dm_drs_gpu_note(10.0); memcpy(&r, m.base + DATA_PAGE + DRS_SLOT, 4);
+    CHECK(near(r, 0.5), "10 ms against TOTK_DRS_TARGET_MS=20: %g, not 0.5", r);
+    if (!levels) {
+        check_unchanged(LEVELS_FROM, SUIT_FROM, "TOTK_DRS_STEPS=0");
+        CHECK(empty(LEVELS_VENEER, SUIT_VENEER), "TOTK_DRS_STEPS=0 wrote the levels veneer");
+        return;
+    }
+    const uint32_t bl = word_at(0x6bb450);
+    CHECK((bl & 0xfc000000u) == 0x94000000u, "mode setup: the builder's call is no longer a BL (%#x)", bl);
+    int64_t imm = bl & 0x3ffffff; if (imm & (1 << 25)) imm -= 1 << 26;
+    CHECK(0x6bb450 + imm * 4 == LEVELS_VENEER, "mode setup calls %#llx, not the levels veneer", (long long)(0x6bb450 + imm * 4));
+    CHECK(b_target(0xb72afc) == LEVELS_VENEER + 8, "controller start: the tail call goes to %#llx", (long long)b_target(0xb72afc));
+    const uint32_t call = word_at(LEVELS_VENEER + 0x20);
+    imm = call & 0x3ffffff; if (imm & (1 << 25)) imm -= 1 << 26;
+    CHECK((call & 0xfc000000u) == 0x94000000u && LEVELS_VENEER + 0x20 + imm * 4 == 0x6bbc00, "levels veneer: bl to the builder");
+    uint64_t host; memcpy(&host, m.base + LEVELS_VENEER + 0x48, 8);
+    CHECK(host != 0, "levels veneer: no host address");
+    check_unchanged(LEVELS_FROM + 2, SUIT_FROM, "levels");
+    /* The host side takes the NS2 console list (as the game builds it in a run) and nothing else. */
+    DlNode node[DL_SHIPPED] = {0}, *list[DL_SHIPPED];
+    const float ns2[DL_SHIPPED] = {0.9f, 0.8f, 0.75f, 0.625f, 0.58f}, c900[DL_SHIPPED] = {1.0f, 0.89778f, 0.8977778f, 0.8f, 0.8f};
+    for (unsigned i = 0; i < DL_SHIPPED; i++) { node[i].scale = ns2[i]; node[i].fsr = 1; node[i].id = (int32_t)i; list[i] = &node[i]; }
+    CHECK(tk2_dl_is_shipped(list, DL_SHIPPED), "the NS2 console list is not taken");
+    CHECK(!tk2_dl_is_shipped(list, DL_SHIPPED - 1), "a list of 4 levels is taken");
+    node[4].scale = 0.59f;
+    CHECK(!tk2_dl_is_shipped(list, DL_SHIPPED), "a 59 %% last level is taken");
+    node[4].scale = 0.58f; node[2].fsr = 0;
+    CHECK(!tk2_dl_is_shipped(list, DL_SHIPPED), "a level without FSR is taken");
+    for (unsigned i = 0; i < DL_SHIPPED; i++) { node[i].scale = c900[i]; node[i].fsr = i == 1 || i == 3; }
+    CHECK(!tk2_dl_is_shipped(list, DL_SHIPPED), "1.4.3's Console_900 is taken");
+}
+/* Suit auto-equip (tk2_suit.h): the pouch screen's call goes to the veneer, which jumps to the host's hook through its
+   literal; the words the hook relies on stay. on = 0: TOTK_SUIT_EQUIP=0 leaves the call and the veneer alone. */
+static void check_suit(int on) {
+    const uint32_t bl = word_at(0x221a160);
+    int64_t imm = bl & 0x3ffffff; if (imm & (1 << 25)) imm -= 1 << 26;
+    if (!on) {
+        check_unchanged(SUIT_FROM, FOG_FROM, "TOTK_SUIT_EQUIP=0");
+        CHECK(empty(SUIT_VENEER, FOG_VENEER), "TOTK_SUIT_EQUIP=0 wrote the suit veneer");
+        return;
+    }
+    CHECK((bl & 0xfc000000u) == 0x94000000u && 0x221a160 + imm * 4 == SUIT_VENEER, "suit call: %#x is not a BL to its veneer", bl);
+    CHECK(word_at(SUIT_VENEER) == 0x58000050 && word_at(SUIT_VENEER + 4) == 0xd61f0200, "suit veneer: ldr x16, #8; br x16");
+    uint64_t hook; memcpy(&hook, m.base + SUIT_VENEER + 8, 8);
+    CHECK(hook != 0, "suit veneer: no hook address");
+    check_unchanged(SUIT_FROM + 1, FOG_FROM, "suit auto-equip");
+}
+/* Fog-of-war map (tk2_fog.h): the caller gives a table through TOTK_FOG_TABLE. on = 0: no mod (TOTK_FOG=0, or no table in
+   "fog-no-table"), the sites and the veneer as shipped and the Metal side not started. on = 1: the three calls go to the
+   veneer, which jumps to the host's hook through its literal, and the Metal side started once with the table's bytes.
+   on = 2: TOTK_FOG_SHRINES=0, only the Hero's Path call. The words the hook relies on stay in every case. */
+static void check_fog(int on) {
+    check_unchanged(FOG_FROM + 3, SITES_END, "fog map");
+    if (!on) {
+        check_unchanged(FOG_FROM, FOG_FROM + 3, "no fog map");
+        CHECK(empty(FOG_VENEER, VENEERS_END), "no fog map: the veneer was written");
+        CHECK(fog_gfx_starts == 0, "no fog map: the Metal side started");
+        return;
+    }
+    static const uint64_t calls[3] = {0xc8ca04, 0x2194c68, 0x21f90e8};
+    for (unsigned i = 0; i < 3; i++) {
+        const uint32_t bl = word_at(calls[i]);
+        int64_t imm = bl & 0x3ffffff; if (imm & (1 << 25)) imm -= 1 << 26;
+        if (i && on == 2) { CHECK(bl == SITES[FOG_FROM + i].original, "TOTK_FOG_SHRINES=0 changed main+%#llx", (unsigned long long)calls[i]); continue; }
+        CHECK((bl & 0xfc000000u) == 0x94000000u && (int64_t)calls[i] + imm * 4 == FOG_VENEER, "fog call main+%#llx: %#x is not a BL to its veneer", (unsigned long long)calls[i], bl);
+    }
+    CHECK(word_at(FOG_VENEER) == 0x58000050 && word_at(FOG_VENEER + 4) == 0xd61f0200, "fog veneer: ldr x16, #8; br x16");
+    uint64_t hook; memcpy(&hook, m.base + FOG_VENEER + 8, 8);
+    CHECK(hook != 0, "fog veneer: no hook address");
+    CHECK(empty(FOG_VENEER + 16, VENEERS_END), "the fog veneer is longer than its row");
+    CHECK(fog_gfx_starts == 1 && fog_gfx_table_size == 80 + TFOG_NCELLS, "fog map: the Metal side started %u time(s) with %zu bytes", fog_gfx_starts, fog_gfx_table_size);
+}
+/* The layout table (tk2_layout.h): no two rows of one space overlap, the block fits the verified tail and this image's. */
+static void check_layout(void) {
+    const unsigned n = sizeof tk2_layout / sizeof *tk2_layout;
+    for (unsigned i = 0; i < n; i++)
+        for (unsigned j = i + 1; j < n; j++) {
+            const tk2_range *a = &tk2_layout[i], *b = &tk2_layout[j];
+            CHECK(a->space != b->space || a->at + a->len <= b->at || b->at + b->len <= a->at, "%s overlaps %s", a->name, b->name);
+        }
+    for (unsigned i = 0; i < n; i++) {
+        const tk2_range *r = &tk2_layout[i];
+        CHECK(r->len && r->at + r->len <= (r->space == TK2_TAIL ? (unsigned)TK2_VENEERS : 0x4000u), "%s runs past its space", r->name);
+    }
+    CHECK(BLOCK + TK2_VENEERS <= DATA_PAGE, "the block passes the data page on this image");
+    for (unsigned i = 0; i < sizeof tk2_mod_areas / sizeof *tk2_mod_areas; i++)
+        for (unsigned j = 0; j < sizeof SITES / sizeof *SITES; j++) {
+            const tk2_mod_area *a = &tk2_mod_areas[i];
+            CHECK(SITES[j].off + 4 <= a->at || a->at + a->len <= SITES[j].off, "main+%#llx lies in the mods' %s",
+                  (unsigned long long)SITES[j].off, a->name);
+        }
+    CHECK((0x44bc000 - 0x44b8ba0) == TK2_TAIL_LEN, "TK2_TAIL_LEN");
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "patch";
+    if (!strcmp(mode, "sites")) {   /* every word the patches check (tk2_pchtxt_sites.h reserves them for TOTK_PCHTXT) */
+        for (unsigned i = 0; i < sizeof SITES / sizeof *SITES; i++) printf("%#llx\n", (unsigned long long)SITES[i].off);
+        return 0;
+    }
     m.name = "main";
     m.file_size = FILE_SIZE; m.size = DATA_PAGE + 0x4000;
     m.text_end = TEXT_END; m.ro_off = RO_OFF; m.data_off = DATA_OFF; m.key_off = KEY_OFF; m.patch_off = PATCH_OFF;
@@ -533,8 +723,20 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "mismatch-setter")) memcpy(m.base + 0x6104f4, &odd, 4);
     if (!strcmp(mode, "mismatch-aspect")) memcpy(m.base + 0x208533c, &odd, 4);
     if (!strcmp(mode, "aspect-tail-in-use")) m.base[ASPECT_STUBS + 3 * ASPECT_STUB_BYTES + 8] = 1;
+    if (!strcmp(mode, "mismatch-telescope")) memcpy(m.base + 0x2470ea0, &odd, 4);
+    if (!strcmp(mode, "mismatch-skip")) memcpy(m.base + 0xd7a3b0, &odd, 4);
+    if (!strcmp(mode, "mismatch-fixed")) memcpy(m.base + 0x6b8b94, &odd, 4);
+    if (!strcmp(mode, "mismatch-drs")) memcpy(m.base + 0x6b8728, &odd, 4);
+    if (!strcmp(mode, "mismatch-levels")) memcpy(m.base + 0x6b8a68, &odd, 4);
+    if (!strcmp(mode, "telescope-tail-in-use")) m.base[TELESCOPE_VENEER + 4] = 1;
+    if (!strcmp(mode, "levels-tail-in-use")) m.base[LEVELS_VENEER + 0x48] = 1;
+    if (!strcmp(mode, "mismatch-suit")) memcpy(m.base + 0x5923d0, &odd, 4);
+    if (!strcmp(mode, "suit-tail-in-use")) m.base[SUIT_VENEER + 12] = 1;
+    if (!strcmp(mode, "mismatch-fog")) memcpy(m.base + 0x7e1894, &odd, 4);
+    if (!strcmp(mode, "fog-tail-in-use")) m.base[FOG_VENEER + 12] = 1;
     runtime_game_patches(&m);
 
+    if (!strcmp(mode, "pchtxt")) CHECK(word_at(0x100000) == 0xd503201f, "TOTK_PCHTXT's line: main+0x100000 is %#x", word_at(0x100000));
     if (!strcmp(mode, "as-shipped")) {
         /* the aspect stubs stay in, as on 1.4.3: with no ratio picked they keep the game's own value */
         check_unchanged(0, ASPECT_FROM, "as shipped");
@@ -543,9 +745,17 @@ int main(int argc, char **argv) {
         runtime_frame_step_update(1000000000ULL); runtime_frame_step_update(1010000000ULL);
         float v[3]; data_floats(v);
         CHECK(v[0] == 0 && v[1] == 0 && v[2] == 0, "the data page was written");
+        check_unchanged(TELESCOPE_FROM, DRS_FROM, "as shipped");
+        check_drs_fixed();
+        check_suit(0);
+        check_fog(0);
+    } else if (!strcmp(mode, "fog") || !strcmp(mode, "fog-no-shrines")) {
+        check_fog(!strcmp(mode, "fog") ? 1 : 2);
     } else if (!strcmp(mode, "realtime-only")) {
         check_frame_step();
         check_unchanged(STEP_SITES, CANVAS_FROM, "TOTK_HIGHFPS_FIX=0");
+        check_unchanged(SKIP_FROM, DRS_FROM, "TOTK_HIGHFPS_FIX=0");
+        check_telescope();
         CHECK(empty(BLOCK, CANVAS_OWN), "TOTK_HIGHFPS_FIX=0 wrote the high-FPS veneers");
         check_canvas();
         check_aspect(0);
@@ -570,11 +780,23 @@ int main(int argc, char **argv) {
         check_aspect(21.0f / 9);
         CHECK(near(runtime_aspect_start(), 21.0 / 9) && near(runtime_aspect_ratio(), 21.0 / 9) && runtime_aspect_now() == 21.0f / 9,
               "TOTK_ASPECT=21:9: start %g, ratio %g, now %g", runtime_aspect_start(), runtime_aspect_ratio(), runtime_aspect_now());
+    } else if (!strcmp(mode, "drs") || !strcmp(mode, "drs-game-levels")) {
+        check_drs(!strcmp(mode, "drs"));
+        check_telescope();
+        check_skip();
+        check_suit(1);
+    } else if (!strcmp(mode, "layout")) {
+        check_layout();
     } else {
         check_frame_step();
         check_bounce();
         check_fade();
         check_canvas();
+        check_telescope();
+        check_skip();
+        check_drs_fixed();
+        check_suit(1);
+        check_fog(0);   /* no table: the mod is off */
         check_resolution(!strcmp(mode, "overlay"));
         check_aspect(0);
         check_aspect_ratios();

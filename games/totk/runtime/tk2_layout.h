@@ -1,0 +1,76 @@
+/* Tears of the Kingdom NS2 (GAME_TOTK2): where the game patches put their veneers and values. Included by tk2_patches.h.
+   A new patch adds its row here and takes its offset from it; the asserts below and tests/test_tk2_patches.py ("layout")
+   fail when two rows overlap or the block passes the tail.
+   Veneer block: the rewriter's patch-area tail after main, from T = (file_size + 15) & ~15 up to the data page
+   D = (file_size + 0x3fff) & ~0x3fff (tk2_veneer_block checks it on the module it patches). Data page: D + TK2_PAGE_*. */
+#pragma once
+#include <stdint.h>
+#include "aspect_math.h"
+
+enum {   /* the veneer block, from T: start of each veneer */
+    TK2_BOUNCE = 0, TK2_BOUNCE_WORDS = 6,   /* trampoline check (patch_bounce) */
+    TK2_FADE = 32, TK2_FADE_WORDS = 20,     /* fade counters (patch_fade) */
+    TK2_CANVAS_OWN = 112,                   /* the game's own canvas, at its setter (tk2_canvas.h patch_canvas) */
+    TK2_CANVAS_CHECK = 144,                 /* the canvas's "publish?" test */
+    TK2_CANVAS_PUBLISH = 208,               /* the canvas's publication */
+    TK2_ASPECT = 256, TK2_ASPECT_SITES = 4, /* the aspect ratio's stubs (patch_aspect), ASPECT_STUB bytes a site */
+    TK2_ASPECT_VERT = 384,                  /* its Vert+ stubs for the two camera sites (TOTK_ASPECT_VERT=1 only) */
+    TK2_TELESCOPE = 992,                    /* telescope vertical aim (patch_telescope) */
+    TK2_DRS = 1008,                         /* dynamic resolution GPU time (tk2_drs.h) */
+    TK2_DRS_LEVELS = 1040,                  /* dynamic resolution levels (tk2_drs.h; an 8-byte literal at +72) */
+    TK2_SUIT = 1120,                        /* suit auto-equip's call (tk2_suit.h; an 8-byte literal at +8) */
+    TK2_FOG = 1136,                         /* fog-of-war map's three calls (tk2_fog.h; an 8-byte literal at +8) */
+    TK2_VENEERS = 1152,                     /* the block */
+};
+enum {   /* lengths */
+    TK2_LEN_BOUNCE = 4 * TK2_BOUNCE_WORDS, TK2_LEN_FADE = 4 * TK2_FADE_WORDS, TK2_LEN_CANVAS_OWN = 24,
+    TK2_LEN_CANVAS_CHECK = 60, TK2_LEN_CANVAS_PUBLISH = 48, TK2_LEN_ASPECT = ASPECT_STUB * TK2_ASPECT_SITES,
+    TK2_LEN_ASPECT_VERT = 2 * ASPECT_VSTUB, TK2_LEN_TELESCOPE = 16, TK2_LEN_DRS = 20, TK2_LEN_DRS_LEVELS = 80,
+    TK2_LEN_SUIT = 16, TK2_LEN_FOG = 16,
+};
+enum {   /* the data page, from D */
+    TK2_PAGE_STEP = 0,       /* the frame step: seconds * 30, seconds, seconds * 60 (patch_realtime) */
+    TK2_PAGE_REQUEST = 32,   /* the canvas request (tk2_canvas.h) */
+    TK2_PAGE_OWN = 48,       /* the game's own canvas */
+    TK2_PAGE_DRS = 128,      /* dynamic resolution: GPU ms / target (tk2_drs.h) */
+};
+/* The verified tk2 rewrite: D - T = 0x44bc000 - 0x44b8ba0 (rewritten/tk2/main.patched.bin is 0x44b8b9c bytes). */
+#define TK2_TAIL_LEN 0x3460
+
+typedef enum { TK2_TAIL, TK2_DATA } tk2_space;
+typedef struct { const char *name; tk2_space space; uint32_t at, len; } tk2_range;
+static const tk2_range tk2_layout[] = {
+    {"trampoline check", TK2_TAIL, TK2_BOUNCE, TK2_LEN_BOUNCE}, {"fade counters", TK2_TAIL, TK2_FADE, TK2_LEN_FADE},
+    {"canvas setter", TK2_TAIL, TK2_CANVAS_OWN, TK2_LEN_CANVAS_OWN}, {"canvas check", TK2_TAIL, TK2_CANVAS_CHECK, TK2_LEN_CANVAS_CHECK},
+    {"canvas publication", TK2_TAIL, TK2_CANVAS_PUBLISH, TK2_LEN_CANVAS_PUBLISH}, {"aspect stubs", TK2_TAIL, TK2_ASPECT, TK2_LEN_ASPECT},
+    {"Vert+ stubs", TK2_TAIL, TK2_ASPECT_VERT, TK2_LEN_ASPECT_VERT}, {"telescope", TK2_TAIL, TK2_TELESCOPE, TK2_LEN_TELESCOPE},
+    {"dynamic resolution GPU time", TK2_TAIL, TK2_DRS, TK2_LEN_DRS}, {"dynamic resolution levels", TK2_TAIL, TK2_DRS_LEVELS, TK2_LEN_DRS_LEVELS},
+    {"suit auto-equip", TK2_TAIL, TK2_SUIT, TK2_LEN_SUIT}, {"fog-of-war map", TK2_TAIL, TK2_FOG, TK2_LEN_FOG},
+    {"frame step", TK2_DATA, TK2_PAGE_STEP, 12}, {"canvas request", TK2_DATA, TK2_PAGE_REQUEST, 8},
+    {"game's own canvas", TK2_DATA, TK2_PAGE_OWN, 8}, {"aspect ratio", TK2_DATA, ASPECT_DATA_SLOT, 4},
+    {"Vert+ factor", TK2_DATA, ASPECT_VERT_SLOT, 4}, {"Vert+ tanf", TK2_DATA, ASPECT_TANF_SLOT, 8},
+    {"Vert+ atanf", TK2_DATA, ASPECT_ATANF_SLOT, 8}, {"dynamic resolution input", TK2_DATA, TK2_PAGE_DRS, 4},
+};
+
+/* Areas of main the owner's play-only exefs mods take (TOTK_PCHTXT; their site maps are local, beside the mods): no
+   patch of the runtime may put a site in them. tests/test_tk2_patches.c ("layout") checks every site against them. */
+typedef struct { const char *name; uint32_t at, len; } tk2_mod_area;
+static const tk2_mod_area tk2_mod_areas[] = {
+    {"getdemo_once code caves", 0xf38fd4, 0xf5dfd4 - 0xf38fd4}, {"getdemo_once hook", 0x37a954, 4},
+    {"getdemo_once state (.bss)", 0x3c2ffe8, 0x3c30000 - 0x3c2ffe8},
+};
+
+/* The tail rows in order, each ending before the next starts; all 16-byte aligned; the block inside the tail. */
+_Static_assert(TK2_BOUNCE + TK2_LEN_BOUNCE <= TK2_FADE && TK2_FADE + TK2_LEN_FADE <= TK2_CANVAS_OWN &&
+               TK2_CANVAS_OWN + TK2_LEN_CANVAS_OWN <= TK2_CANVAS_CHECK && TK2_CANVAS_CHECK + TK2_LEN_CANVAS_CHECK <= TK2_CANVAS_PUBLISH &&
+               TK2_CANVAS_PUBLISH + TK2_LEN_CANVAS_PUBLISH <= TK2_ASPECT && TK2_ASPECT + TK2_LEN_ASPECT <= TK2_ASPECT_VERT &&
+               TK2_ASPECT_VERT + TK2_LEN_ASPECT_VERT <= TK2_TELESCOPE && TK2_TELESCOPE + TK2_LEN_TELESCOPE <= TK2_DRS &&
+               TK2_DRS + TK2_LEN_DRS <= TK2_DRS_LEVELS && TK2_DRS_LEVELS + TK2_LEN_DRS_LEVELS <= TK2_SUIT &&
+               TK2_SUIT + TK2_LEN_SUIT <= TK2_FOG && TK2_FOG + TK2_LEN_FOG <= TK2_VENEERS,
+               "tk2 veneers: two rows overlap");
+_Static_assert(TK2_FADE % 16 == 0 && TK2_CANVAS_OWN % 16 == 0 && TK2_CANVAS_CHECK % 16 == 0 && TK2_CANVAS_PUBLISH % 16 == 0 &&
+               TK2_ASPECT % 16 == 0 && TK2_ASPECT_VERT % 16 == 0 && TK2_TELESCOPE % 16 == 0 && TK2_DRS % 16 == 0 &&
+               TK2_DRS_LEVELS % 16 == 0 && TK2_SUIT % 16 == 0 && TK2_FOG % 16 == 0 && TK2_VENEERS % 16 == 0, "tk2 veneers: 16-byte aligned");
+_Static_assert(TK2_VENEERS <= TK2_TAIL_LEN, "tk2 veneers: the block passes the verified tail");
+_Static_assert(TK2_PAGE_STEP + 12 <= TK2_PAGE_REQUEST && TK2_PAGE_REQUEST + 8 <= TK2_PAGE_OWN && TK2_PAGE_OWN + 8 <= ASPECT_DATA_SLOT &&
+               ASPECT_ATANF_SLOT + 8 <= TK2_PAGE_DRS, "tk2 data page: two slots overlap");

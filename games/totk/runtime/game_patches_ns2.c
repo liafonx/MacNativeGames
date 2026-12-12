@@ -20,6 +20,10 @@
 #ifdef GAME_TOTK2
 /* Tears of the Kingdom NS2: the real-time frame step and the high-frame-rate fixes it needs (tk2_patches.h). */
 #include "tk2_patches.h"
+/* TOTK_PCHTXT=<file> (pchtxt.h, the reader every game shares): applied before the patches, whose checks of the original
+   words then refuse a file that overlaps them; a line on a site of tk2_pchtxt_sites.h stops the start. */
+#include "pchtxt.h"
+#include "tk2_pchtxt_sites.h"
 /* What the input file's "framestep" command (shared/runtime/input_file.h) and the present path (hle_nvn.c) call. */
 void runtime_frame_step_pin(double ms) { tk2_frame_step_pin(ms); }
 void runtime_frame_step_update(uint64_t now_ns) { tk2_frame_step_update(now_ns); }
@@ -372,8 +376,12 @@ static void patch_pokopia_display(Module *m) {
 
 void runtime_game_patches(Module *m) {
     if (strcmp(m->name, "main")) runtime_fail("game patches expect the main module");
+#ifdef GAME_TOTK2
+    if (!TARGET_OS_IPHONE) pchtxt_apply(m, "totk", tk2_pchtxt_reserved, sizeof tk2_pchtxt_reserved / sizeof *tk2_pchtxt_reserved);
+#else
     if (getenv("TOTK_PCHTXT") || getenv("TOTK_ASPECT"))
         fprintf(stderr, "[totk] %s: TOTK_PCHTXT and TOTK_ASPECT are not supported; ignored\n", GAME_NAME);
+#endif
 #ifdef GAME_DKB
     patch_output_parameters(m);
 #elif defined(GAME_POKOPIA)

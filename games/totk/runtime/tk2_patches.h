@@ -35,20 +35,7 @@
 #error "Tears of the Kingdom NS2 has no iOS build: its patches write code when the game starts"
 #endif
 
-enum {
-    TK2_BOUNCE = 0, TK2_BOUNCE_WORDS = 6,   /* trampoline check (patch_bounce) */
-    TK2_FADE = 32, TK2_FADE_WORDS = 20,     /* fade counters (patch_fade) */
-    TK2_CANVAS_OWN = 112,                   /* the game's own canvas, at its setter (tk2_canvas.h patch_canvas) */
-    TK2_CANVAS_CHECK = 144,                 /* the canvas's "publish?" test */
-    TK2_CANVAS_PUBLISH = 208,               /* the canvas's publication */
-    TK2_ASPECT = 256, TK2_ASPECT_SITES = 4, /* the aspect ratio's stubs (patch_aspect), ASPECT_STUB bytes a site */
-    TK2_ASPECT_VERT = 384,                  /* its Vert+ stubs for the two camera sites (TOTK_ASPECT_VERT=1 only) */
-    TK2_VENEERS = 992,                      /* the block */
-};
-_Static_assert(TK2_BOUNCE + TK2_BOUNCE_WORDS * 4 <= TK2_FADE, "tk2 veneers: the bounce veneer overlaps the fade veneer");
-_Static_assert(TK2_FADE + TK2_FADE_WORDS * 4 <= TK2_CANVAS_OWN, "tk2 veneers: the fade veneer overlaps the canvas veneers");
-_Static_assert(TK2_FADE % 16 == 0 && TK2_CANVAS_OWN % 16 == 0 && TK2_CANVAS_CHECK % 16 == 0 && TK2_CANVAS_PUBLISH % 16 == 0 &&
-               TK2_ASPECT % 16 == 0 && TK2_ASPECT_VERT % 16 == 0 && TK2_VENEERS % 16 == 0, "tk2 veneers: 16-byte aligned");
+#include "tk2_layout.h"   /* where each veneer and value goes */
 
 typedef struct { uint64_t off; uint32_t original, patched; } Tk2Word;
 
@@ -247,12 +234,67 @@ static void patch_fade(Module *m, uint64_t block) {
             (unsigned long long)stub);
 }
 
+/* Telescope vertical aim, as 1.4.3's (game_patches_v143.c patch_telescope): the scope camera's calc (main+0x2470c48,
+   1.4.3's 0x23c08ac, the same 587 words) scales its horizontal step by the frame ratio but not its vertical one, so the
+   vertical aim speeds up with the frame rate. The vertical step ends in fdiv s14, s0, s3 at main+0x2470e9c; the veneer
+   multiplies s0 by the ratio [x20+8] first (mov x20, x1 at main+0x2470c78 holds the calc argument to the epilogue, as on
+   1.4.3), then runs the fdiv. s4 is free: last read by the fcsel before it, clobbered by the bl at main+0x2470eb4.
+   TOTK_TELESCOPE_REALTIME=0: as shipped. */
+static void patch_telescope(Module *m, uint64_t block) {
+    const char *e = getenv("TOTK_TELESCOPE_REALTIME");
+    if (e && !strcmp(e, "0")) {
+        fprintf(stderr, "[totk] Tears of the Kingdom NS2 telescope vertical aim: shipped step (TOTK_TELESCOPE_REALTIME=0)\n");
+        return;
+    }
+    const uint64_t stub = block + TK2_TELESCOPE;
+    const uint32_t code[TK2_LEN_TELESCOPE / 4] = {
+        0xbd400a84,   /* ldr s4, [x20, #8]: the frame ratio */
+        0x1e240800,   /* fmul s0, s0, s4 */
+        0x1e23180e,   /* fdiv s14, s0, s3: replayed */
+        tk2_branch(stub + 12, 0x2470ea0),
+    };
+    const Tk2Word words[] = {
+        {0x2470e9c, 0x1e23180e /* fdiv s14, s0, s3 */, tk2_branch(0x2470e9c, stub)},
+        {0x2470c78, 0xaa0103f4 /* mov x20, x1: the calc argument */, 0xaa0103f4},
+        {0x2470e98, 0x1e23bc83 /* fcsel s3, s4, s3, lt: s4's last read */, 0x1e23bc83},
+        {0x2470ea0, 0xbd416260 /* ldr s0, [x19, #0x160]: where the veneer returns */, 0xbd416260},
+        {0x2470eb4, 0x940001b3 /* bl main+0x2471580 */, 0x940001b3},
+    };
+    tk2_check(m, words, sizeof words / sizeof *words, "Tears of the Kingdom NS2: telescope camera code differs from verified 1.4.3");
+    tk2_place(m, stub, code, sizeof code, "Tears of the Kingdom NS2: telescope veneer space in use");
+    tk2_write(m, words, 1);
+    fprintf(stderr, "[totk] Tears of the Kingdom NS2 telescope vertical aim takes the frame ratio (main+0x2470e9c), veneer main+%#llx\n",
+            (unsigned long long)stub);
+}
+
+/* Event-skip sound stop, as 1.4.3's skip_stop60 (game_patches_v143.c): above 30 fps the event flow can release the
+   event-skip duck at once (state 6) in the frame after its faders reach 0, before a sound update has seen the duck down
+   (state 2), and the music and sounds of a skipped event (a cook) play on. The BGM stop on event skip (main+0xcf7bec) and
+   the duck query of the sound-effect stop (main+0xd7a3b0) are 1.4.3's (0xcfdac0, 0xd5edc0), branch offsets included, so
+   the same four words make both take state 2 or 6 (bit 0 clear, bit 1 set). A state-6 duck has its faders at rest at 0
+   there too; without the release order nothing changes. TOTK_HIGHFPS_FIX=0: as shipped. */
+static void patch_skip_stop(Module *m) {
+    const char *e = getenv("TOTK_HIGHFPS_FIX");
+    if (e && !strcmp(e, "0")) return;
+    const Tk2Word words[] = {
+        {0xcf7c14, 0x7100093f /* cmp w9, #2 */, 0x37000049 /* tbnz w9, #0, 0xcf7c1c: not down */},
+        {0xcf7c18, 0x54000320 /* b.eq 0xcf7c7c */, 0x37080329 /* tbnz w9, #1, 0xcf7c7c: 2 or 6, check the faders */},
+        {0xd7a3b4, 0x7100091f /* cmp w8, #2 */, 0x37000288 /* tbnz w8, #0, 0xd7a404: return 0 */},
+        {0xd7a3b8, 0x54000261 /* b.ne 0xd7a404 */, 0x36080268 /* tbz w8, #1, 0xd7a404 */},
+        {0xcf7c10, 0xb940b509 /* ldr w9, [x8, #0xb4]: the duck's state */, 0xb940b509},
+        {0xd7a3b0, 0xb940b408 /* ldr w8, [x0, #0xb4] */, 0xb940b408},
+    };
+    tk2_check(m, words, sizeof words / sizeof *words, "Tears of the Kingdom NS2: event-skip sound code differs from verified 1.4.3");
+    tk2_write(m, words, 4);
+    fprintf(stderr, "[totk] Tears of the Kingdom NS2 high-FPS fix: event-skip sound stop also at an immediate duck release (4 words)\n");
+}
+
+#include "tk2_drs.h"      /* dynamic resolution on the Mac's GPU time (patch_drs) */
+#include "tk2_suit.h"     /* suit auto-equip, the play-only mod (patch_suit) */
+#include "tk2_fog.h"      /* fog-of-war map, the play-only mod (patch_fog) */
 #include "tk2_canvas.h"   /* the settings panel's resolution (patch_canvas) */
 #include "aspect_patch.h"   /* the settings panel's aspect ratio (patch_aspect) */
 
-_Static_assert(TK2_ASPECT + ASPECT_STUB * TK2_ASPECT_SITES <= TK2_ASPECT_VERT, "tk2 veneers: the aspect stubs overlap the Vert+ stubs");
-_Static_assert(TK2_ASPECT_VERT + ASPECT_VSTUB * 2 <= TK2_VENEERS, "tk2 veneers: the Vert+ stubs run past the block");
-_Static_assert(ASPECT_DATA_SLOT >= TK2_PAGE_OWN + 8, "tk2 data page: the aspect ratio's slots overlap the canvas's");
 
 /* The settings panel's aspect ratio (16:9 / 16:10 / 21:9 / 32:9, and 自适应窗口分辨率's window shape), as 1.4.3's
    (game_patches_v143.c: aspect_patch.h at the same four sites). The camera update and the camera setup hand sead's
@@ -283,4 +325,9 @@ static void tk2_patches(Module *m) {
     patch_fade(m, block);
     patch_canvas(m, block);
     patch_aspect(m, block);
+    patch_telescope(m, block);
+    patch_skip_stop(m);
+    patch_drs(m, block);
+    patch_suit(m, block);
+    patch_fog(m, block);
 }

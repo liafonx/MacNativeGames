@@ -17,7 +17,8 @@ compiled without game files against a module image laid out as the NS2 main that
   publishes and crops to each picked size once, back to its own size after other sizes (run r1-res had read the
   previous request back as the game's own), a size the game sets later followed or kept under a pick, and the scaled
   output (flags bit 4) left to the game. The modes the panel gets: nothing before the game set its canvas, then its own
-  2048x1152, 720p and 2K (with MetalFX as on 1.4.3), and 4K only with the 3840x2160 heap overlay build_app.py makes (the
+  2048x1152, 720p and 2K (with MetalFX as on 1.4.3), the screen size (as 1.4.3's: the main display's largest 16:9 size,
+  where the heaps hold it and it is neither 2K nor 4K), and 4K only with the 3840x2160 heap overlay build_app.py makes (the
   game's own heaps crashed above 2560x1440; with the overlay its 4K canvas ran, run i4-canvas), whose extra_kib grows
   the application pool.
 - The settings panel's aspect ratio (aspect_patch.h through tk2_patches.h patch_aspect, as on 1.4.3; same user question,
@@ -27,6 +28,22 @@ compiled without game files against a module image laid out as the NS2 main that
   branch back), the store after each site kept, the panel's ratios (16:10, 21:9, 32:9, a window's shape) on the data
   page and 16:9 as 0, out-of-range ratios refused, the canvas's slots beside it untouched, and TOTK_ASPECT=21:9 as the
   starting ratio. The stubs stay in with every switch off, as on 1.4.3: with no ratio they keep the game's own value.
+- The telescope's vertical aim, the event-skip sound stop and the dynamic resolution: 1.4.3's patches at the NS2
+  Edition's own sites (the same instructions around each, the controller's budget table and level list as 1.4.3's).
+  Checked: every site and veneer word, the fixed 100 % scale by default, under TOTK_FIXED_RES=0 the GPU time the host
+  hands the data page and the 95-70 % levels veneer around the game's level builder, and the layout table of the
+  patch-area tail and the data page (no two rows overlap, all within the verified tail).
+- Suit auto-equip (tk2_suit.h, 1.4.3's play-only mod): the pouch screen's call of PouchMgr::equip goes through a veneer
+  to the host's hook. Checked: the call, the veneer, the first word of every game function the hook calls, and
+  TOTK_SUIT_EQUIP=0 leaving all of it as shipped.
+- Fog-of-war map (tk2_fog.h, 1.4.3's play-only mod): the Hero's Path writer, the shrine icon query and the big map's
+  name call go through one veneer to the host's hook, only with a fog table (TOTK_FOG_TABLE; here an empty one) and a Metal
+  side the runtime finds by name (the harness stands one in). Checked: the three calls, the veneer, the Metal side's start
+  with the table, TOTK_FOG_SHRINES=0 patching the Hero's Path call alone, and no table or TOTK_FOG=0 leaving all of it as
+  shipped.
+- TOTK_PCHTXT (pchtxt.h, as on 1.4.3): a line is applied before the patches; a line on a site of tk2_pchtxt_sites.h
+  stops the start. That table is kept equal to the rewriter's signed jump tables for this build (scripts/patch_sites.py)
+  and every word the patches check (this harness's SITES).
 - TOTK_REALTIME=0, TOTK_HIGHFPS_FIX=0, TOTK_FADE_FIX=0 and TOTK_OUTPUT_RES=0 leave what they cover as shipped; a module
   whose code differs, or whose veneer space is in use, is refused."""
 from pathlib import Path
@@ -34,7 +51,9 @@ import ast
 import json
 import math
 import os
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -42,8 +61,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 TOTK = ROOT / 'games/totk'
-SWITCHES = ('TOTK_REALTIME', 'TOTK_HIGHFPS_FIX', 'TOTK_FADE_FIX', 'TOTK_EXCL_ACQUIRE', 'TOTK_OUTPUT_RES',
-            'TOTK_ROMFS_PATCHES_OUT', 'TOTK_ASPECT', 'TOTK_ASPECT_VERT')
+SWITCHES = ('TOTK_PCHTXT', 'TOTK_REALTIME', 'TOTK_HIGHFPS_FIX', 'TOTK_FADE_FIX', 'TOTK_EXCL_ACQUIRE', 'TOTK_OUTPUT_RES',
+            'TOTK_ROMFS_PATCHES_OUT', 'TOTK_ASPECT', 'TOTK_ASPECT_VERT', 'TOTK_TELESCOPE_REALTIME', 'TOTK_FIXED_RES',
+            'TOTK_DRS_TARGET_MS', 'TOTK_DRS_STEPS', 'TOTK_SUIT_EQUIP', 'TOTK_FOG', 'TOTK_FOG_TABLE', 'TOTK_FOG_SHRINES',
+            'TOTK_FOG_SHRINE_DIM', 'TOTK_FOG_SHRINE_PCT', 'TOTK_FOG_RADIUS', 'TOTK_FOG_DARK', 'TOTK_FOG_LOG', 'TOTK_PROFILE_DIR')
 ASPECT_LINE = ('Tears of the Kingdom NS2 aspect ratio: the settings panel picks 16:9 / 16:10 / 21:9 / 32:9, starts at %s; '
                '4 site(s), vertical view kept below 16:9')
 OVERLAY_SCRIPT = TOTK / 'scripts/make_output_res_overlay.py'
@@ -64,7 +85,7 @@ class Tk2Patches(unittest.TestCase):
              '-DGAME_TOTK2=1', '-DGAME_NS2=1', '-I' + str(TOTK / 'runtime'),
              '-I' + str(TOTK / 'third_party/d2r_gfx/gfx/nvn/include'),
              str(ROOT / 'tests/test_tk2_patches.c'), str(TOTK / 'runtime/game_patches_ns2.c'),
-             '-o', str(cls.executable)],
+             '-framework', 'CoreGraphics', '-framework', 'CoreFoundation', '-o', str(cls.executable)],
             capture_output=True, text=True)
         if build.returncode:
             cls.directory.cleanup()
@@ -95,6 +116,88 @@ class Tk2Patches(unittest.TestCase):
         self.assertIn('resolution: up to 2560x1440 (the game\'s own heaps; no 3840x2160 heap overlay in this app)', result.stderr)
         self.assertIn('canvas: the settings panel picks it up to 2560x1440', result.stderr)
         self.assertIn(ASPECT_LINE % '16:9', result.stderr)
+        self.assertIn('telescope vertical aim takes the frame ratio (main+0x2470e9c)', result.stderr)
+        self.assertIn('event-skip sound stop also at an immediate duck release (4 words)', result.stderr)
+        self.assertIn('fixed resolution: the dynamic resolution scale is held at 100 %', result.stderr)
+        self.assertIn('suit auto-equip hook enabled (main+0x221a160', result.stderr)
+        self.assertIn('fog map off: table user-data/fog-map/totk_fog.bin: missing', result.stderr)
+
+    def fog_table(self, content=None):
+        """A fog table with no tiles, shrines or towers: the 80-byte header and a region map of 255 (no tower) a cell."""
+        cells = 750 * 625
+        header = b'TOTKFOGT' + struct.pack('<I', 1) + struct.pack('<3I', 0, 0, 0) + struct.pack('<4I', 80, 80, 80, 80) + \
+            struct.pack('<2I', 750, 625) + struct.pack('<5I', 0, 0, 0, 0, 0) + struct.pack('<I', 80 + cells) + bytes(8)
+        path = Path(tempfile.mkdtemp(dir=self.directory.name)) / 'totk_fog.bin'
+        path.write_bytes(header + b'\xff' * cells if content is None else content)
+        return str(path)
+
+    def test_fog_map(self):
+        """With a fog table the three calls go to one veneer and the Metal side starts; TOTK_FOG_SHRINES=0 keeps the
+        Hero's Path call only; no table, a bad one or TOTK_FOG=0 leaves the game as shipped."""
+        table = self.fog_table()
+        result = self.assert_passes('fog', TOTK_FOG_TABLE=table)
+        self.assertIn(f'fog map on (NS2 1.4.3, table {table}): reveal radius 60 m, unvisited keeps 30%; shrines on at 65% of a region, '
+                      'tower shares on the big map (TOTK_FOG=0 off); veneer main+0x', result.stderr)
+        result = self.assert_passes('fog-no-shrines', TOTK_FOG_TABLE=table, TOTK_FOG_SHRINES='0')
+        self.assertIn('shrines off at 65% of a region (TOTK_FOG=0 off)', result.stderr)
+        result = self.assert_passes('patch', TOTK_FOG_TABLE=self.fog_table(b'not a table'))
+        self.assertIn('fog map off: table', result.stderr)
+        self.assertIn(': not a fog table', result.stderr)
+        result = self.assert_passes('as-shipped', TOTK_FOG='0', TOTK_FOG_TABLE=table, TOTK_REALTIME='0', TOTK_HIGHFPS_FIX='0',
+                                    TOTK_OUTPUT_RES='0', TOTK_TELESCOPE_REALTIME='0', TOTK_SUIT_EQUIP='0')
+        self.assertIn('fog map off (TOTK_FOG=0)', result.stderr)
+
+    def test_dynamic_resolution(self):
+        """TOTK_FIXED_RES=0 steers the game's own controller on the host's GPU time, with the 95-70 % levels or, with
+        TOTK_DRS_STEPS=0, the game's own; a target outside 5-100 ms falls back to 16.7 ms."""
+        result = self.assert_passes('drs', TOTK_FIXED_RES='0', TOTK_DRS_TARGET_MS='20')
+        self.assertIn('dynamic resolution steers on the GPU time, target 20.0 ms', result.stderr)
+        self.assertIn('dynamic resolution levels 95, 90, 85, 80, 75, 70 % with FSR in place of the game\'s', result.stderr)
+        result = self.assert_passes('drs-game-levels', TOTK_FIXED_RES='0', TOTK_DRS_TARGET_MS='20', TOTK_DRS_STEPS='0')
+        self.assertIn('dynamic resolution levels: the game\'s own (TOTK_DRS_STEPS=0)', result.stderr)
+        result = self.run_mode('drs', TOTK_FIXED_RES='0', TOTK_DRS_TARGET_MS='200')
+        self.assertIn('TOTK_DRS_TARGET_MS=200 ignored (5 to 100 ms): target 16.7 ms', result.stderr)
+
+    def pchtxt(self, line):
+        """A TOTK_PCHTXT file of one line for the build ID the harness's folder names (extracted/tk2/exefs/main.build-id)."""
+        build_id = '0123456789ABCDEF0123456789ABCDEF01234567'
+        exefs = Path(self.directory.name) / 'extracted/tk2/exefs'
+        exefs.mkdir(parents=True, exist_ok=True)
+        (exefs / 'main.build-id').write_text(build_id + '\n')
+        path = Path(tempfile.mkdtemp(dir=self.directory.name)) / 'mod.pchtxt'
+        path.write_text(f'@nsobid-{build_id}\n@flag offset_shift 0x100\n@enabled\n{line}\n@stop\n')
+        return str(path)
+
+    def test_pchtxt(self):
+        """A TOTK_PCHTXT line goes in before the patches; one on a checked word or the rewriter's jump table stops the start."""
+        result = self.assert_passes('pchtxt', TOTK_PCHTXT=self.pchtxt('00100000 1F2003D5'))
+        self.assertIn('TOTK_PCHTXT', result.stderr)
+        self.assertIn(': 1 patches, 4 bytes in main', result.stderr)
+        for line in ('02470E9C 1F2003D5', '0005E928 1F2003D5'):
+            with self.subTest(line):
+                result = self.run_mode('patch', TOTK_PCHTXT=self.pchtxt(line))
+                self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+                self.assertIn('a patch line touches a site the app patches or checks itself', result.stdout)
+
+    def test_pchtxt_reserved_table(self):
+        """tk2_pchtxt_sites.h holds the rewriter's sites for this build and every word the patches check, nothing else."""
+        sys.path.insert(0, str(TOTK / 'scripts'))
+        try:
+            import patch_sites
+        finally:
+            sys.path.pop(0)
+        build_id = '6fc84352f8ff29908d3e708f11be183a'
+        rewriter = {(s.offset, s.size) for s in patch_sites.rewriter_sites(build_id) + patch_sites.signed_table_sites(build_id)}
+        checked = {(int(line, 16), 4) for line in self.run_mode('sites').stdout.split()}
+        self.assertTrue(rewriter and checked)
+        header = (TOTK / 'runtime/tk2_pchtxt_sites.h').read_text()
+        table = {(int(a, 16), int(b, 16)) for a, b in re.findall(r'\{(0x[0-9a-f]+), (0x[0-9a-f]+)\}', header)}
+        want = rewriter | checked
+        self.assertEqual(table, want, 'tk2_pchtxt_sites.h should hold:\n' +
+                         '\n'.join(f'    {{0x{o:x}, 0x{z:x}}},' for o, z in sorted(want)))
+
+    def test_the_layout_table(self):
+        self.assert_passes('layout')
 
     def test_aspect_ratio_from_the_start(self):
         """TOTK_ASPECT=21:9 starts on that ratio (the panel then offers it too); a malformed one stops the start."""
@@ -137,7 +240,8 @@ class Tk2Patches(unittest.TestCase):
         self.assertEqual(space['extra_kib'](2048, 1152), 0)
 
     def test_the_switches_leave_the_game_as_shipped(self):
-        self.assert_passes('as-shipped', TOTK_REALTIME='0', TOTK_HIGHFPS_FIX='0', TOTK_OUTPUT_RES='0')
+        self.assert_passes('as-shipped', TOTK_REALTIME='0', TOTK_HIGHFPS_FIX='0', TOTK_OUTPUT_RES='0', TOTK_TELESCOPE_REALTIME='0',
+                           TOTK_SUIT_EQUIP='0')
         self.assert_passes('realtime-only', TOTK_HIGHFPS_FIX='0')
         self.assert_passes('no-fade', TOTK_FADE_FIX='0')
         self.assert_passes('no-canvas', TOTK_OUTPUT_RES='0')
@@ -153,9 +257,23 @@ class Tk2Patches(unittest.TestCase):
                               ('mismatch-aspect', 'aspect-ratio code differs from verified 1.4.3'),
                               ('tail-in-use', 'fade veneer space in use'),
                               ('canvas-tail-in-use', 'canvas veneer space in use'),
-                              ('aspect-tail-in-use', 'aspect patch: text padding in use')):
+                              ('aspect-tail-in-use', 'aspect patch: text padding in use'),
+                              ('mismatch-telescope', 'telescope camera code differs from verified 1.4.3'),
+                              ('mismatch-skip', 'event-skip sound code differs from verified 1.4.3'),
+                              ('mismatch-fixed', 'dynamic resolution code differs from verified 1.4.3'),
+                              ('mismatch-drs', 'dynamic resolution code differs from verified 1.4.3'),
+                              ('mismatch-levels', 'dynamic resolution level code differs from verified 1.4.3'),
+                              ('telescope-tail-in-use', 'telescope veneer space in use'),
+                              ('levels-tail-in-use', 'dynamic resolution levels veneer space in use'),
+                              ('mismatch-suit', 'suit auto-equip code differs from verified 1.4.3'),
+                              ('suit-tail-in-use', 'suit auto-equip veneer space in use'),
+                              ('mismatch-fog', 'fog map code differs from verified 1.4.3'),
+                              ('fog-tail-in-use', 'fog map veneer space in use')):
             with self.subTest(mode):
-                result = self.run_mode(mode)
+                env = {'TOTK_FIXED_RES': '0'} if mode in ('mismatch-drs', 'mismatch-levels', 'levels-tail-in-use') else {}
+                if mode in ('mismatch-fog', 'fog-tail-in-use'):
+                    env = {'TOTK_FOG_TABLE': self.fog_table()}   # the mod patches (and checks) only with a table
+                result = self.run_mode(mode, **env)
                 self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
                 self.assertIn(message, result.stdout)
 

@@ -1,0 +1,307 @@
+/* Tears of the Kingdom NS2 (GAME_TOTK2): the fog-of-war map and sensor shrines, as 1.4.3's play-only mod (fog_map_v143.h).
+   Places Link has been are clear on the map, the rest is darker (the Metal side darkens the map tiles); a shrine shows
+   on the map once Link passed near it or its tower region is visited to TOTK_FOG_SHRINE_PCT; the big map shows a tower
+   region's visited share after the tower's name. Not on iOS, not in the iOS export. Included once, by tk2_patches.h.
+
+   - Table: TOTK_FOG_TABLE=<file>, else <TOTK_PROFILE_DIR or user-data>/fog-map/totk_fog.bin, else Resources/totk_fog.bin
+     in a folder above the working one. No table: the mod is off and nothing is patched.
+   - Hooks, the code of 1.4.3's at the NS2 Edition's own addresses: one 16-byte veneer branches to a host-stack wrapper
+     of tk2_fog_hook_entry, which passes x19, x20, x22 and the guest return address (x30 when it is in main's text, else
+     [x29 + 8]: the frame record of _runtime_hle_switch, hle_stack.S) to tk2_fog_hook. Each of the three calls is a BL
+     to the veneer, and the hook calls the original function first.
+     L main+0xc8ca04 `bl 0xfbe0` (Hero's Path writer: x0 = the point at x29-0x20, w1 = 1): the point goes to the fog.
+     A main+0x2194c68 `bl 0x3b7234` (map icon query: IsVisitLocation bool of hash w3 at the slot x1 = x29+0x1c): a
+     revealed shrine reads as visited (gated shrines only once DungeonState is not Hidden); x20 is the icon's entry and
+     its root pane alpha +0x59 is 0x70 until it is visited. 1.4.3 keeps that slot at sp+0xc: the hook writes through x1.
+     B main+0x21f90e8 `bl 0x2193db8` (big-map hover name at sp+0x170 in x1, type [x19 + 0x308] == 5 and the tower
+     vtable at [x22]): the name gets " NN%" (the tower region's visited share); the text id changes with the share so
+     the game sets it again. x19 is reloaded from [sp+0x10] at main+0x21f8ffc and x22 is the tower pane (mov x1, x22 at
+     main+0x21f90b8) at the site, as in 1.4.3.
+   - Fog thread (1 Hz): drains the Hero's Path points into the grids (totk_fog_core.h tfog_state), pushes the changed
+     boxes to the Metal side, every 2 s counts the region shares and the shrine reveal bytes.
+   - Slots (fs_host.c open_file): reading save:/slot_NN/progress.sav loads <profile>/fog-map/<user>/slot_NN.grid and
+     paints that slot's footprint.sav into it; writing it saves the grids as slot NN. Known limit: a new game started
+     after a load in the same run keeps the loaded slot's grid (restart the app before a new game).
+   - The Metal side (totk_fog_gfx_start and totk_fog_gfx_grid) and the file system's runtime_fs_profile_dir and
+     runtime_fs_save_root are looked up by name when the mod starts: a build that lacks one has the mod off.
+   - TOTK_FOG=0 off; TOTK_FOG_RADIUS (60 m, plus a 32 m soft edge); TOTK_FOG_DARK (0.3: what is left of unvisited colour);
+     TOTK_FOG_LOG=1 logs every point; TOTK_FOG_SHRINES=0 leaves the shrines and tower names alone; TOTK_FOG_SHRINE_PCT
+     (65; 0 = no region reveal); TOTK_FOG_SHRINE_DIM=0 keeps revealed icons at full alpha. */
+#include "totk_fog_core.h"
+#include <dlfcn.h>
+#include <sys/stat.h>
+
+enum {
+    TK2_FOG_L = 0xc8ca04, TK2_FOG_FN_L = 0xfbe0, TK2_FOG_A = 0x2194c68, TK2_FOG_FN_A = 0x3b7234, TK2_FOG_B = 0x21f90e8,
+    TK2_FOG_FN_B = 0x2193db8, TK2_FOG_GATE_REF = 0x688bf0, TK2_FOG_GATE_GET = 0x7e1894, TK2_FOG_ICON_VT = 0x3862700,
+    TK2_FOG_TOWER_VT = 0x3861e68, TK2_FOG_HIDDEN = 0x04a35d72, TK2_FOG_DUNGEON_STATE = (int)0xee7517dc, TK2_FOG_MAX_SHRINES = 256,
+};
+typedef struct { uint16_t *str; int32_t len; uint32_t pad; uint64_t id; } Tk2FogText;   /* the game's text object */
+typedef struct { uint64_t a; uint32_t b; uint8_t c; uint8_t pad[3]; } Tk2FogRef;   /* game data handle, zeroed */
+
+uint64_t g_tk2_fog_text[2] = {0, 0};   /* main's text [lo, hi): read by tk2_fog_hook_entry */
+static struct {
+    uint8_t *base;
+    uintptr_t ret[3];                   /* guest return addresses of L, A, B */
+    int on, shrines, dim, log, pct;
+    uint32_t (*layer_fn)(const float *pos, uint32_t force);
+    uint32_t (*visit_fn)(void *mgr, uint8_t *out, void *ref, uint32_t hash);
+    void (*name_fn)(void *info, Tk2FogText *text);
+    uint32_t (*gate_ref)(void *mgr, Tk2FogRef *ref, uint32_t hash);
+    uint32_t (*gate_get)(void *mgr, uint32_t *out, Tk2FogRef *ref, uint32_t hash);
+    int (*gfx_start)(const void *table, size_t n, float dark, int log);
+    int (*gfx_grid)(int layer, const uint8_t *grid, int x0, int z0, int x1, int z1);
+    const char *(*profile_dir)(void);
+    const char *(*save_root)(void);
+    tfog_table tab;
+    tfog_state st;
+    _Atomic uint8_t reveal[TK2_FOG_MAX_SHRINES], pct_of[256];
+    uint64_t hits[3];
+} tk2_fog;
+
+/* ---------- hooks (guest threads) ---------- */
+static int tk2_fog_shrine_index(uint32_t hash) {
+    for (uint32_t k = 0; k < tk2_fog.tab.nshrines && k < TK2_FOG_MAX_SHRINES; k++) if (tfog_shrine_at(&tk2_fog.tab, k).hash == hash) return (int)k;
+    return -1;
+}
+static int tk2_fog_tower_index(uint32_t hash) {
+    for (uint32_t k = 0; k < tk2_fog.tab.ntowers; k++) if (tfog_tower_at(&tk2_fog.tab, k).hash == hash) return (int)k;
+    return -1;
+}
+static uint64_t tk2_fog_rd64(uint64_t a) { uint64_t v = 0; if (a) memcpy(&v, (const void *)a, 8); return v; }
+/* the icon's root pane alpha byte, or NULL when the entry's wrapper is not a shrine icon */
+static uint8_t *tk2_fog_icon_alpha(uint64_t entry) {
+    uint64_t w = tk2_fog_rd64(entry + 8);
+    if (!w || tk2_fog_rd64(w) != (uint64_t)(tk2_fog.base + TK2_FOG_ICON_VT)) return NULL;
+    uint64_t pane = tk2_fog_rd64(tk2_fog_rd64(w + 0x20) + 0x18);
+    return pane ? (uint8_t *)(pane + 0x59) : NULL;
+}
+static uint64_t tk2_fog_layer_hook(uint64_t pos, uint64_t force) {
+    uint32_t layer = tk2_fog.layer_fn((const float *)pos, (uint32_t)force);
+    float p[3];
+    memcpy(p, (const void *)pos, sizeof p);
+    tfog_push(&tk2_fog.st, (int)layer, p[0], p[2]);
+    tk2_fog.hits[0]++;
+    if (tk2_fog.log) fprintf(stderr, "[totk-mod] fog: point %.0f %.0f %.0f layer %u\n", p[0], p[1], p[2], layer);
+    return layer;
+}
+static uint64_t tk2_fog_visit_hook(uint64_t mgr, uint64_t out, uint64_t ref, uint64_t hash, uint64_t entry) {
+    uint32_t r = tk2_fog.visit_fn((void *)mgr, (uint8_t *)out, (void *)ref, (uint32_t)hash);
+    tk2_fog.hits[1]++;
+    if (!(r & 1) || !out) return r;
+    int k = tk2_fog_shrine_index((uint32_t)hash);
+    if (k < 0) return r;
+    uint8_t *alpha = tk2_fog.dim ? tk2_fog_icon_alpha(entry) : NULL;
+    if (*(uint8_t *)out) { if (alpha && *alpha == 0x70) *alpha = 0xff; return r; }   /* visited: full alpha again */
+    if (!atomic_load_explicit(&tk2_fog.reveal[k], memory_order_relaxed)) return r;
+    if (tfog_shrine_at(&tk2_fog.tab, (uint32_t)k).gated) {   /* a hidden entrance shows once its quest made it appear */
+        Tk2FogRef h = {0};
+        uint32_t v = 0;
+        if (!(tk2_fog.gate_ref((void *)mgr, &h, (uint32_t)TK2_FOG_DUNGEON_STATE) & 1) || !(tk2_fog.gate_get((void *)mgr, &v, &h, (uint32_t)hash) & 1) ||
+            v == TK2_FOG_HIDDEN) return r;
+    }
+    *(uint8_t *)out = 1;
+    if (alpha && *alpha == 0xff) *alpha = 0x70;
+    return r;
+}
+static uint64_t tk2_fog_name_hook(uint64_t info, uint64_t text, uint64_t x19, uint64_t x22) {
+    tk2_fog.hits[2]++;
+    if (x19 && x22 && text) {
+        uint32_t type, th;
+        memcpy(&type, (const void *)(x19 + 0x308), 4);
+        if (type == 5 && tk2_fog_rd64(x22) == (uint64_t)(tk2_fog.base + TK2_FOG_TOWER_VT)) {
+            memcpy(&th, (const void *)(x22 + 0x88), 4);
+            int t = tk2_fog_tower_index(th);
+            const Tk2FogText *src = (const Tk2FogText *)text;
+            if (t >= 0 && src->str) {
+                static uint16_t buf[48];   /* the game's UI thread only; setText copies it */
+                static Tk2FogText tx;
+                int pct = atomic_load_explicit(&tk2_fog.pct_of[t], memory_order_relaxed);
+                int n = tfog_text_suffix(src->str, src->len, pct, buf, TFOG_TEXT_CAP);
+                buf[n] = 0;
+                tx = (Tk2FogText){buf, n, 0, src->id ^ (0x5f0f000000000000ull + (uint64_t)pct)};
+                tk2_fog.name_fn((void *)info, &tx);
+                return 0;
+            }
+        }
+    }
+    tk2_fog.name_fn((void *)info, (Tk2FogText *)text);
+    return 0;
+}
+/* tk2_fog_hook_entry: x0-x3 as at the call, x4 = x19, x5 = x20, x6 = x22, x7 = the guest return address */
+__attribute__((used)) uint64_t tk2_fog_hook(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3, uint64_t x19, uint64_t x20, uint64_t x22, uint64_t ra) {
+    if (ra == tk2_fog.ret[0]) return tk2_fog_layer_hook(x0, x1);
+    if (ra == tk2_fog.ret[1]) return tk2_fog_visit_hook(x0, x1, x2, x3, x20);
+    if (ra == tk2_fog.ret[2]) return tk2_fog_name_hook(x0, x1, x19, x22);
+    runtime_fail("Tears of the Kingdom NS2: fog map hook called from an unknown site");
+}
+void tk2_fog_hook_entry(void);
+__asm__(".text\n.p2align 2\n.globl _tk2_fog_hook_entry\n_tk2_fog_hook_entry:\n"
+        "    mov x4, x19\n    mov x5, x20\n    mov x6, x22\n    mov x7, x30\n"
+        "    adrp x9, _g_tk2_fog_text@PAGE\n    add x9, x9, _g_tk2_fog_text@PAGEOFF\n    ldp x10, x11, [x9]\n"
+        "    cmp x30, x10\n    b.lo 1f\n    cmp x30, x11\n    b.lo 2f\n"
+        "1:  ldr x7, [x29, #8]\n"   /* switched to the host stack: the guest's x30 is in _runtime_hle_switch's frame record */
+        "2:  b _tk2_fog_hook\n");
+
+/* ---------- slots (fs_host.c open_file, guest threads) ---------- */
+static int tk2_fog_slot_of(const char *path) {
+    static const char pre[] = "save:/slot_";
+    if (!path || strncmp(path, pre, sizeof pre - 1)) return -1;
+    const char *s = path + sizeof pre - 1;
+    if (s[0] < '0' || s[0] > '9' || s[1] < '0' || s[1] > '9' || strcmp(s + 2, "/progress.sav")) return -1;
+    return (s[0] - '0') * 10 + s[1] - '0';
+}
+static int tk2_fog_grid_path(int slot, char *out, size_t cap, int make) {
+    const char *prof = tk2_fog.profile_dir(), *root = tk2_fog.save_root(), *user = root ? strrchr(root, '/') : NULL;
+    if (!prof || !*prof || !user) return 0;
+    char dir[1100];
+    snprintf(dir, sizeof dir, "%s/fog-map", prof); if (make) mkdir(dir, 0700);
+    snprintf(dir, sizeof dir, "%s/fog-map%s", prof, user); if (make) mkdir(dir, 0700);
+    return snprintf(out, cap, "%s/slot_%02d.grid", dir, slot) < (int)cap;
+}
+void totk_fog_save_opened(const char *path, int write) {
+    int slot = tk2_fog.on ? tk2_fog_slot_of(path) : -1;
+    if (slot < 0) return;
+    char grid[1200];
+    if (!tk2_fog_grid_path(slot, grid, sizeof grid, write)) return;
+    if (write) {
+        if (!tfog_on_save(&tk2_fog.st, slot, grid)) fprintf(stderr, "【红】[totk-mod] fog: cannot write %s\n", grid);
+        else if (tk2_fog.log) fprintf(stderr, "[totk-mod] fog: slot %02d grid saved\n", slot);
+        return;
+    }
+    char fpp[1200];
+    size_t n = 0;
+    snprintf(fpp, sizeof fpp, "%s/slot_%02d/footprint.sav", tk2_fog.save_root(), slot);
+    uint8_t *fp = tfog_slurp(fpp, 16 << 20, &n);
+    int points = 0, had = tfog_on_load(&tk2_fog.st, slot, grid, fp, n, &points);
+    free(fp);
+    if (had >= 0) fprintf(stderr, "[totk-mod] fog: slot %02d loaded: %s, %d Hero's Path point(s)\n", slot, had ? "its fog grid" : "new grid", points);
+}
+
+/* ---------- fog thread ---------- */
+static void *tk2_fog_loop(void *arg) {
+    (void)arg;
+    pthread_setname_np("totk.fog");
+    static uint8_t copy[TFOG_NCELLS];
+    static double share[256];
+    tfog_box pend[TFOG_LAYERS] = {tfog_box_empty, tfog_box_empty, tfog_box_empty};
+    uint8_t region_on[256] = {0};
+    for (uint64_t tick = 0;; tick++) {
+        sleep(1);
+        for (int l = 0; l < TFOG_LAYERS; l++) {
+            pthread_mutex_lock(&tk2_fog.st.mu);
+            if (l == 0) tfog_drain_locked(&tk2_fog.st);
+            tfog_box_add(&pend[l], tk2_fog.st.dirty[l]);
+            tk2_fog.st.dirty[l] = tfog_box_empty;
+            tfog_box b = pend[l];
+            if (b.x0 <= b.x1) memcpy(copy, tk2_fog.st.grid[l], sizeof copy);
+            pthread_mutex_unlock(&tk2_fog.st.mu);
+            if (b.x0 > b.x1) continue;
+            int all = b.x0 == 0 && b.z0 == 0 && b.x1 == TFOG_GW - 1 && b.z1 == TFOG_GH - 1;
+            if (tk2_fog.gfx_grid(l, copy, all ? 1 : b.x0, b.z0, all ? 0 : b.x1, b.z1)) pend[l] = tfog_box_empty;   /* else Metal is not ready: again next tick */
+        }
+        if (!tk2_fog.shrines) continue;
+        if (tick % 2) continue;
+        pthread_mutex_lock(&tk2_fog.st.mu);
+        tfog_shares(&tk2_fog.tab, tk2_fog.st.grid[1], share);
+        for (uint32_t k = 0; k < tk2_fog.tab.nshrines && k < TK2_FOG_MAX_SHRINES; k++) {
+            tfog_shrine s = tfog_shrine_at(&tk2_fog.tab, k);
+            uint8_t on = (uint8_t)tfog_shrine_revealed(&tk2_fog.st.grid[0][0], &s, share, tk2_fog.pct);
+            if (on != atomic_load_explicit(&tk2_fog.reveal[k], memory_order_relaxed) && tk2_fog.log) fprintf(stderr, "[totk-mod] fog: shrine %u %s\n", k, on ? "revealed" : "hidden");
+            atomic_store_explicit(&tk2_fog.reveal[k], on, memory_order_relaxed);
+        }
+        pthread_mutex_unlock(&tk2_fog.st.mu);
+        for (uint32_t t = 0; t < tk2_fog.tab.ntowers; t++) {
+            int pct = (int)floor(share[t] * 100);
+            atomic_store_explicit(&tk2_fog.pct_of[t], (uint8_t)pct, memory_order_relaxed);
+            uint8_t on = tk2_fog.pct > 0 && pct >= tk2_fog.pct;
+            if (on != region_on[t]) fprintf(stderr, "[totk-mod] fog: tower region %02u at %d%%: its shrines %s\n", t + 1, pct, on ? "show" : "follow the fog");
+            region_on[t] = on;
+        }
+        if (tick % 30 == 0) fprintf(stderr, "[totk-mod] fog: %llu points (%llu dropped, %u lost), hook calls L %llu A %llu B %llu\n", (unsigned long long)tk2_fog.st.points,
+                                    (unsigned long long)tk2_fog.st.dropped, tk2_fog.st.ring_lost, (unsigned long long)tk2_fog.hits[0], (unsigned long long)tk2_fog.hits[1],
+                                    (unsigned long long)tk2_fog.hits[2]);
+    }
+    return NULL;
+}
+
+/* ---------- install ---------- */
+static float tk2_fog_envf(const char *name, float def, float lo, float hi) {
+    const char *e = getenv(name);
+    if (!e || !*e) return def;
+    char *end; float v = strtof(e, &end);
+    if (*end || !(v >= lo && v <= hi)) { fprintf(stderr, "【红】[totk-mod] fog: %s=%s is not %g..%g: using %g\n", name, e, lo, hi, def); return def; }
+    return v;
+}
+static uint8_t *tk2_fog_find_table(size_t *n, char *path, size_t cap) {
+    const char *e = getenv("TOTK_FOG_TABLE"), *prof = getenv("TOTK_PROFILE_DIR");
+    if (e && *e) { snprintf(path, cap, "%s", e); return tfog_slurp(path, 64 << 20, n); }
+    snprintf(path, cap, "%s/fog-map/totk_fog.bin", prof && *prof ? prof : "user-data");
+    uint8_t *d = tfog_slurp(path, 64 << 20, n);
+    char dir[1024];
+    if (d || !getcwd(dir, sizeof dir)) return d;
+    for (char *slash; (slash = strrchr(dir, '/')) && slash != dir; *slash = 0) {   /* <app>/Contents/Resources/totk/... */
+        if (strcmp(slash, "/Resources")) continue;
+        snprintf(path, cap, "%s/totk_fog.bin", dir);
+        return tfog_slurp(path, 64 << 20, n);
+    }
+    return NULL;
+}
+static void patch_fog(Module *m, uint64_t block) {
+    const char *e = getenv("TOTK_FOG");
+    if (getenv("TOTK_EXPORT_IOS")) return;
+    if (e && !strcmp(e, "0")) { fprintf(stderr, "[totk-mod] fog map off (TOTK_FOG=0)\n"); return; }
+    char path[1200];
+    size_t n = 0;
+    uint8_t *d = tk2_fog_find_table(&n, path, sizeof path);
+    const char *why = d ? tfog_table_parse(&tk2_fog.tab, d, n) : "missing";
+    if (why) { fprintf(stderr, "[totk-mod] fog map off: table %s: %s\n", path, why); free(d); return; }
+    const uint64_t stub = block + TK2_FOG;
+    /* the three calls, then the words the hook relies on (L: x0 = the point, w1 = 1; A: w3 = the hash from the entry x20;
+       B: x19 reloaded, its type word, x22 the tower pane), then the first word of every function the hook calls */
+    const Tk2Word words[] = {
+        {TK2_FOG_L, dl_branch(TK2_FOG_L, TK2_FOG_FN_L, 1), dl_branch(TK2_FOG_L, stub, 1)},
+        {TK2_FOG_A, dl_branch(TK2_FOG_A, TK2_FOG_FN_A, 1), dl_branch(TK2_FOG_A, stub, 1)},
+        {TK2_FOG_B, dl_branch(TK2_FOG_B, TK2_FOG_FN_B, 1), dl_branch(TK2_FOG_B, stub, 1)},
+        {TK2_FOG_L - 8, 0xd10083a0, 0}, {TK2_FOG_L - 4, 0x52800021, 0}, {TK2_FOG_A - 4, 0xb9401e83, 0},
+        {0x21f8ffc, 0xf9400bf3, 0}, {0x21f9010, 0xb9430a68, 0}, {0x21f90b8, 0xaa1603e1, 0},
+        {TK2_FOG_FN_L, 0xd503237f, 0}, {TK2_FOG_FN_A, 0xd503237f, 0}, {TK2_FOG_FN_B, 0xf9400828, 0},
+        {TK2_FOG_GATE_REF, 0x34000262, 0}, {TK2_FOG_GATE_GET, 0xd503237f, 0},
+    };
+    tk2_check(m, words, sizeof words / sizeof *words, "Tears of the Kingdom NS2: fog map code differs from verified 1.4.3");
+    const char *sh = getenv("TOTK_FOG_SHRINES"), *dim = getenv("TOTK_FOG_SHRINE_DIM"), *log = getenv("TOTK_FOG_LOG");
+    tk2_fog.shrines = !(sh && !strcmp(sh, "0"));
+    tk2_fog.dim = !(dim && !strcmp(dim, "0"));
+    tk2_fog.log = log && atoi(log);
+    tk2_fog.pct = (int)tk2_fog_envf("TOTK_FOG_SHRINE_PCT", 65, 0, 100);
+    float radius = tk2_fog_envf("TOTK_FOG_RADIUS", 60, 10, 2000), dark = tk2_fog_envf("TOTK_FOG_DARK", 0.3f, 0, 1);
+    *(void **)&tk2_fog.gfx_start = dlsym(RTLD_DEFAULT, "totk_fog_gfx_start");
+    *(void **)&tk2_fog.gfx_grid = dlsym(RTLD_DEFAULT, "totk_fog_gfx_grid");
+    *(void **)&tk2_fog.profile_dir = dlsym(RTLD_DEFAULT, "runtime_fs_profile_dir");
+    *(void **)&tk2_fog.save_root = dlsym(RTLD_DEFAULT, "runtime_fs_save_root");
+    if (!tk2_fog.gfx_start || !tk2_fog.gfx_grid || !tk2_fog.profile_dir || !tk2_fog.save_root) why = "this build has no map side";
+    else if (!tk2_fog.gfx_start(d, n, dark, tk2_fog.log)) why = "the map side did not start";
+    if (why) {
+        fprintf(stderr, "【红】[totk-mod] fog map off: %s\n", why);
+        free(d); memset(&tk2_fog.tab, 0, sizeof tk2_fog.tab);
+        return;
+    }
+    uint8_t *b = m->base;
+    tk2_fog.base = b;
+    tk2_fog.ret[0] = (uintptr_t)(b + TK2_FOG_L + 4); tk2_fog.ret[1] = (uintptr_t)(b + TK2_FOG_A + 4); tk2_fog.ret[2] = (uintptr_t)(b + TK2_FOG_B + 4);
+    tk2_fog.layer_fn = (void *)(b + TK2_FOG_FN_L); tk2_fog.visit_fn = (void *)(b + TK2_FOG_FN_A); tk2_fog.name_fn = (void *)(b + TK2_FOG_FN_B);
+    tk2_fog.gate_ref = (void *)(b + TK2_FOG_GATE_REF); tk2_fog.gate_get = (void *)(b + TK2_FOG_GATE_GET);
+    g_tk2_fog_text[0] = (uint64_t)b; g_tk2_fog_text[1] = (uint64_t)(b + m->text_end);
+    tfog_state_init(&tk2_fog.st, radius, 2 * TFOG_CELL, 400);
+    uint32_t code[4] = {0x58000050, 0xd61f0200, 0, 0};   /* ldr x16, #8; br x16; .quad the hook */
+    void *hook = runtime_hle_wrap_named((void *)tk2_fog_hook_entry, "fog map hooks");
+    memcpy(code + 2, &hook, sizeof hook);
+    tk2_place(m, stub, code, sizeof code, "Tears of the Kingdom NS2: fog map veneer space in use");
+    tk2_write(m, words, tk2_fog.shrines ? 3 : 1);
+    tk2_fog.on = 1;
+    pthread_t th;
+    if (!pthread_create(&th, NULL, tk2_fog_loop, NULL)) pthread_detach(th);
+    fprintf(stderr, "[totk-mod] fog map on (NS2 1.4.3, table %s): reveal radius %.0f m, unvisited keeps %.0f%%; shrines %s at %d%% of a region%s (TOTK_FOG=0 off); veneer main+%#llx\n",
+            path, radius, dark * 100, tk2_fog.shrines ? "on" : "off", tk2_fog.pct, tk2_fog.shrines ? ", tower shares on the big map" : "", (unsigned long long)stub);
+}
+_Static_assert(TK2_LEN_FOG == 16 && TK2_FOG % 8 == 0, "tk2 fog veneer: size or literal alignment");
