@@ -33,8 +33,7 @@
    Data page (tk2_patches.h; +0..+12 are the frame step's): +32 the request (0 nothing picked: the game is left alone;
    1 the game's own size again; else w | h << 32), +48 the game's own size (w | h << 32), 0 until the game sets one. */
 
-enum {
-    TK2_PAGE_REQUEST = 32, TK2_PAGE_OWN = 48,
+enum {   /* data page slots TK2_PAGE_REQUEST, TK2_PAGE_OWN: tk2_layout.h */
     TK2_REQUEST_OWN = 1,                    /* the request word: the game's own size again */
     TK2_HEAP_W = 2560, TK2_HEAP_H = 1440,   /* the largest canvas the game's own heaps held (i3-canvas) */
     TK2_MIN_W = 640, TK2_MIN_H = 360,
@@ -74,6 +73,19 @@ static void tk2_capacity_decide(void) {
             kib ? "the 3840x2160 heap overlay" : "the game's own heaps; no 3840x2160 heap overlay in this app");
 }
 static void tk2_capacity(unsigned *w, unsigned *h) { pthread_once(&tk2_cap_once, tk2_capacity_decide); *w = tk2_cap_w; *h = tk2_cap_h; }
+
+#include "native_screen.h"   /* the main display's native size (shared with 1.4.3 and Breath of the Wild) */
+/* The screen size, as on 1.4.3 (game_patches_v143.c screen_canvas): the largest 16:9 size above 1920x1080 of the main
+   display's native mode (3456x1944 on a 3456x2234 panel), 16k x 9k with k a multiple of 8, 5120x2880 at most. */
+static unsigned tk2_screen_k;
+static pthread_once_t tk2_screen_once = PTHREAD_ONCE_INIT;
+static void tk2_screen_decide(void) {
+    unsigned pw, ph, k; native_screen_pixels(&pw, &ph);
+    k = (pw / 16 < ph / 9 ? pw / 16 : ph / 9) & ~7u;
+    if (k > 320) k = 320;
+    tk2_screen_k = k > 120 ? k : 0;
+    fprintf(stderr, "[totk] screen size: main display %ux%u (native mode) -> %ux%u\n", pw, ph, 16u * tk2_screen_k, 9u * tk2_screen_k);
+}
 
 static void patch_canvas(Module *m, uint64_t block) {
     unsigned cw, ch; tk2_capacity(&cw, &ch);
@@ -187,6 +199,12 @@ static int tk2_mode_size(int mode, unsigned *w, unsigned *h) {
     if (mode == OUTPUT_MODE_720P || mode == OUTPUT_MODE_720P_METALFX) { *w = 1280; *h = 720; return 1; }
     if (mode == OUTPUT_MODE_NATIVE || mode == OUTPUT_MODE_NATIVE_METALFX) { *w = 2560; *h = 1440; return 1; }
     if (mode == OUTPUT_MODE_NATIVE_4K && cw >= 3840 && ch >= 2160) { *w = 3840; *h = 2160; return 1; }
+    if (mode == OUTPUT_MODE_NATIVE_SCREEN) {   /* where the heaps hold it and no other mode has its size */
+        pthread_once(&tk2_screen_once, tk2_screen_decide);
+        const unsigned sw = 16 * tk2_screen_k, sh = 9 * tk2_screen_k;
+        if (!sw || sw > cw || sh > ch || (sw == 2560 && sh == 1440) || (sw == 3840 && sh == 2160)) return 0;
+        *w = sw; *h = sh; return 1;
+    }
     return 0;
 }
 static int tk2_mode_metalfx(int mode) {
@@ -204,7 +222,7 @@ int runtime_output_modes(void) {
     if (!tk2_page_load(TK2_PAGE_OWN)) return 0;   /* not before the game has set its own canvas */
     int modes = 0;
     static const int all[] = {OUTPUT_MODE_OFF, OUTPUT_MODE_METALFX, OUTPUT_MODE_720P, OUTPUT_MODE_720P_METALFX,
-                              OUTPUT_MODE_NATIVE, OUTPUT_MODE_NATIVE_METALFX, OUTPUT_MODE_NATIVE_4K};
+                              OUTPUT_MODE_NATIVE, OUTPUT_MODE_NATIVE_METALFX, OUTPUT_MODE_NATIVE_SCREEN, OUTPUT_MODE_NATIVE_4K};
     for (unsigned i = 0; i < sizeof all / sizeof *all; i++) { unsigned w, h; if (tk2_mode_size(all[i], &w, &h)) modes |= 1 << all[i]; }
     return modes;
 }
@@ -214,11 +232,11 @@ int runtime_output_mode(void) {
     int mfx = mfxup_output_enabled();
     if (want <= TK2_REQUEST_OWN) return !tk2_page_load(TK2_PAGE_OWN) ? -1 : mfx ? OUTPUT_MODE_METALFX : OUTPUT_MODE_OFF;
     /* a picked size first: one that is also the game's own is still the size picked */
-    static const int all[] = {OUTPUT_MODE_720P, OUTPUT_MODE_NATIVE, OUTPUT_MODE_NATIVE_4K, OUTPUT_MODE_OFF};
+    static const int all[] = {OUTPUT_MODE_720P, OUTPUT_MODE_NATIVE, OUTPUT_MODE_NATIVE_SCREEN, OUTPUT_MODE_NATIVE_4K, OUTPUT_MODE_OFF};
     for (unsigned i = 0; i < sizeof all / sizeof *all; i++) {
         unsigned w, h;
         if (!tk2_mode_size(all[i], &w, &h) || tk2_pack(w, h) != now) continue;
-        if (all[i] == OUTPUT_MODE_NATIVE_4K) return OUTPUT_MODE_NATIVE_4K;
+        if (all[i] == OUTPUT_MODE_NATIVE_4K || all[i] == OUTPUT_MODE_NATIVE_SCREEN) return all[i];
         return mfx ? (all[i] == OUTPUT_MODE_OFF ? OUTPUT_MODE_METALFX : all[i] == OUTPUT_MODE_720P ? OUTPUT_MODE_720P_METALFX : OUTPUT_MODE_NATIVE_METALFX) : all[i];
     }
     return -1;   /* a size no mode has (自适应窗口分辨率) */
