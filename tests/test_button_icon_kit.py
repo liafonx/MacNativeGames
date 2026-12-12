@@ -64,6 +64,20 @@ class ButtonIconKit(unittest.TestCase):
             self.assertFalse((botw / 'extract_exefs.py').exists())
             self.assertTrue((tmp / 'res/button-icons/games/totk/scripts/totk_controller_art.py').is_file())     # the controller pictures
 
+    def test_tk2_kit_names_the_totk_tool_and_its_romfs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            tree = work_tree(tmp)
+            (tree / 'extracted/tk2/romfs').mkdir(parents=True)
+            (tree / 'extracted/tk2/romfs/runtime-index.bin').write_bytes(b'tk2 index')
+            build_app.button_icons_kit(tree, tmp / 'res', 'tk2', 'tk2')
+            self.assertEqual(kit_info(tmp / 'res')['tool'], 'games/totk/scripts/make_button_icons.py')
+            build_app.button_icons_kit(tree, tmp / 'other', 'tk2', 'tk2')
+            (tree / 'extracted/tk2/romfs/runtime-index.bin').write_bytes(b'another index')
+            build_app.button_icons_kit(tree, tmp / 'changed', 'tk2', 'tk2')
+            self.assertEqual(kit_info(tmp / 'res')['id'], kit_info(tmp / 'other')['id'])
+            self.assertNotEqual(kit_info(tmp / 'res')['id'], kit_info(tmp / 'changed')['id'])
+
     def test_bundled_python_is_named_relative_to_the_app(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)

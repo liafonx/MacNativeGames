@@ -51,6 +51,11 @@ Switch system font of the app's firmware folder (extracted/firmware/shared-fonts
 Controller_{Console,Grip,Pro}^w and their shadows in the same layout archive (totk_controller_art.py, BC5 in place), the tilted
 pictures Controller_*1^w of the ability guides with their shadows and R/ZR masks, the d-pad shortcut icon, and the 15 letters of the
 action popup (DoCommand_00).
+--version tk2 (Switch 2 Edition): its RomFS holds the Nin_NX_NVN files of the Switch and the Nin_Ounce_NVN2 files the game loads;
+the tool reads and writes only the Ounce ones (font archives, Common layout, resource size table). The Ounce font archive is the
+Switch's byte for byte, and the layout's textures that both have are the same bytes, in the Tegra X1's order inside a GOB, so the masks
+are written as before. The three controller pictures are another drawing there (Controller_fix_*, other places for the sticks, the
+buttons and a C button): with --our-art they stay the game's own, with a note.
 usage: make_button_icons.py <mod folder> (--app <Tears of the Kingdom.app> | --romfs <folder>) [--version v121] [--style xbox] [--face-buttons position|label] [--controls controls.txt] [--our-art] [--replace]
 """
 import argparse
@@ -89,6 +94,7 @@ MESSAGES_LEVEL = 9   # level 19 takes 2.5 s an archive (37 s for the 15); level 
 MESSAGES = 'Mals/*.Product.*.sarc.zs'   # the message archives, one a language; --our-art patches the popup letters in them
 TEXT_FONTS = ('scft/ninP_RodinNTLG-B_DH_003_subset.bfotf', 'scft/nintendo_NTLG-DB_DH_002.bfotf')
 MAGIC = 0x18029a7f
+TK2, OUNCE = 'tk2', 'Nin_Ounce_NVN2'   # the Switch 2 Edition (GAME_TOTK2) and the platform name of the files its game loads
 
 
 def restbl_offsets(table):
@@ -108,6 +114,17 @@ def grow_restbl(table, original, growth):
         need = struct.unpack_from('<I', original, base[h])[0] + extra
         struct.pack_into('<I', out, at[h], max(struct.unpack_from('<I', out, at[h])[0], need))
     return bytes(out)
+
+
+def romfs_files(index, version):
+    """(the font archives with the default one first, the Common layout archive, the resource size table; the last two None when the
+    RomFS lacks them). The Switch 2 Edition's RomFS holds both platforms: its game loads the Nin_Ounce_NVN2 copies, so those are meant."""
+    end = (lambda ext: f'.{OUNCE}{ext}') if version == TK2 else (lambda ext: ext)
+    default = ARCHIVE.replace('Nin_NX_NVN', OUNCE) if version == TK2 else ARCHIVE
+    archives = [default] + sorted(p for p in index if p.startswith('Font/') and p.endswith(end('.bfarc.zs')) and p != default)
+    layout = next((p for p in index if p.startswith(LAYOUT_PREFIX) and p.endswith(end('.blarc.zs'))), None)
+    restbl = next((p for p in index if p.startswith('System/Resource/ResourceSizeTable.') and p.endswith(end('.rsizetable.zs'))), None)
+    return archives, layout, restbl
 
 
 def sarc_members(data):
@@ -622,7 +639,7 @@ def main():
     source.add_argument('--romfs', type=Path, help='a folder holding romfs.bin and runtime-index.bin')
     parser.add_argument('--romfs-data', type=Path, help='the folder holding romfs.bin when it is not beside the index (an app '
                         'built with --mac-game-data library: <data>/GameData/<version>; with --app that folder is the default)')
-    parser.add_argument('--version', choices=VERSIONS, help='the game version (default: the mod folder name)')
+    parser.add_argument('--version', choices=VERSIONS + (TK2,), help='the game version (default: the mod folder name)')
     parser.add_argument('--style', choices=sorted(STYLES), default='keyboard')
     parser.add_argument('--replace', action='store_true', help='overwrite a font archive already in the mod folder')
     parser.add_argument('--bindings', type=Path, help='keyboard.txt to draw instead of the default keyboard layout')
@@ -659,11 +676,11 @@ def main():
             mouse = mouse_file.is_file() and mouse_file.read_text().strip() == 'on'
         layout = str.maketrans('QWAZ', 'AZQW') if args.style == 'azerty' else None
         STYLES[args.style] = lambda g, _controls=None: keyboard_style(g, layout, parsed.bindings, mouse)
-    version = args.version or (args.mod.name if args.mod.name in VERSIONS else None)
+    version = args.version or (args.mod.name if args.mod.name in VERSIONS + (TK2,) else None)
     romfs = args.romfs
     if args.app:
         if not version:
-            parser.error('name the game version with --version (or name the mod folder v0, v121 or v143)')
+            parser.error('name the game version with --version (or name the mod folder v0, v121, v143 or tk2)')
         romfs = args.app / f'Contents/Resources/totk/extracted/{version}/romfs'
     controls = None
     if args.controls and not args.face_buttons:
@@ -699,11 +716,9 @@ def main():
         art = (tpa, tpa.letters(firmware), controls or default_controls('label' if args.style == 'playstation-label' else 'position'))
 
     index = read_index(romfs / 'runtime-index.bin')
-    archives = [ARCHIVE] + sorted(p for p in index if p.startswith('Font/') and p.endswith('.bfarc.zs') and p != ARCHIVE)
-    layout_path = next((p for p in index if p.startswith(LAYOUT_PREFIX) and p.endswith('.blarc.zs')), None)
+    archives, layout_path, restbl = romfs_files(index, version)
     if not layout_path:
         parser.error(f'{romfs} holds no {LAYOUT_PREFIX}*.blarc.zs (the in-game button guide): is this Tears of the Kingdom\'s RomFS?')
-    restbl = next((p for p in index if p.startswith('System/Resource/ResourceSizeTable.') and p.endswith('.rsizetable.zs')), None)
     if not restbl:
         parser.error(f'{romfs} holds no System/Resource/ResourceSizeTable.*.rsizetable.zs: is this Tears of the Kingdom\'s RomFS?')
     pack_table = pack_restbl(args.texture_pack, restbl) if args.texture_pack else None
@@ -754,15 +769,19 @@ def main():
     if art:
         hud, notes = art[0].hud_textures(archive[slice(*members[BNTX])], art[2], args.style, art[1])
         import totk_controller_art as tca
-        hud, pictures, more = tca.redraw_pictures(hud, art[2], args.style, art[1])
-        notes += more
-        hud, tilted, more = tca.redraw_tilted(hud, art[2], args.style, art[1])
-        notes += more
+        pictures = tilted = []
+        if version == TK2:   # Controller_fix_*: another drawing, so the anchors of tca (measured on the Switch's) do not fit it
+            notes.append('controller pictures: the Switch 2 Edition has its own drawing of them; they stay')
+        else:
+            hud, pictures, more = tca.redraw_pictures(hud, art[2], args.style, art[1])
+            notes += more
+            hud, tilted, more = tca.redraw_tilted(hud, art[2], args.style, art[1])
+            notes += more
         hud, more = tca.dpad_masks(hud, args.style, art[1])
         notes += more
         popup, more = tca.popup_letters(archive[slice(*members[tca.POPUP])], art[2], args.style)
         notes += more
-        if version == 'v143':   # the popup's places: checked on 1.4.3's layout only
+        if version in ('v143', TK2):   # the popup's places: checked on 1.4.3's layout, the same bytes in the Switch 2 Edition
             popup, more = tca.popup_places(popup, art[2])
             notes += more
         for note in notes:

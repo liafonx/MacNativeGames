@@ -118,6 +118,32 @@ class TexturePackTable(unittest.TestCase):
         self.assertIn('[arguments addObjectsFromArray:@[@"--texture-pack", pack]]', launcher)
         self.assertIn('if ([line hasPrefix:@"System/Resource/ResourceSizeTable."]) { [keyed appendData:', launcher)
 
+class Tk2Files(unittest.TestCase):
+    """The Switch 2 Edition's RomFS holds the Switch's Nin_NX_NVN files and the Nin_Ounce_NVN2 files its game loads."""
+    BOTH = [f'{stem}.{platform}.{ext}' for platform in ('Nin_NX_NVN', 'Nin_Ounce_NVN2')
+            for stem, ext in (('Font/Font', 'bfarc.zs'), ('Font/Font_CNzh', 'bfarc.zs'),
+                              ('UI/LayoutArchive/Common.Product.140', 'blarc.zs'),
+                              ('System/Resource/ResourceSizeTable.Product.143', 'rsizetable.zs'))]
+
+    def test_tk2_takes_the_ounce_files_only(self):
+        archives, layout, table = mbi.romfs_files(dict.fromkeys(self.BOTH), 'tk2')
+        self.assertEqual(archives, ['Font/Font.Nin_Ounce_NVN2.bfarc.zs', 'Font/Font_CNzh.Nin_Ounce_NVN2.bfarc.zs'])
+        self.assertEqual(layout, 'UI/LayoutArchive/Common.Product.140.Nin_Ounce_NVN2.blarc.zs')
+        self.assertEqual(table, 'System/Resource/ResourceSizeTable.Product.143.Nin_Ounce_NVN2.rsizetable.zs')
+
+    def test_the_switch_versions_keep_their_files(self):
+        index = dict.fromkeys(f for f in self.BOTH if 'Nin_NX_NVN' in f)
+        archives, layout, table = mbi.romfs_files(index, 'v143')
+        self.assertEqual(archives, ['Font/Font.Nin_NX_NVN.bfarc.zs', 'Font/Font_CNzh.Nin_NX_NVN.bfarc.zs'])
+        self.assertEqual(layout, 'UI/LayoutArchive/Common.Product.140.Nin_NX_NVN.blarc.zs')
+        self.assertEqual(table, 'System/Resource/ResourceSizeTable.Product.143.Nin_NX_NVN.rsizetable.zs')
+
+    def test_tk2_is_a_version_of_the_tool(self):
+        result = subprocess.run([sys.executable, str(SCRIPTS/'make_button_icons.py'), 'tk2', '--romfs', 'nowhere'], capture_output=True, text=True)
+        self.assertNotIn('invalid choice', result.stderr)
+        self.assertIn('nowhere/romfs.bin not found', result.stderr)   # the folder name is the version: no --version needed
+
+
 class Command(unittest.TestCase):
     def run_tool(self, *args):
         return subprocess.run([sys.executable, str(SCRIPTS/'make_button_icons.py'), 'mod', '--romfs', 'nowhere', *args],

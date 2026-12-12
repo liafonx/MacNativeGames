@@ -3462,7 +3462,7 @@ def main_ns2(args, dump):
         say(f'done in {(time.time() - t0) / 60:.0f} min: {out}; unsigned, install with ios/tools/install_device.py')
         return
     step_shader_libs(tree, logs, version=v)
-    step_app(tree, out, logs, version=v, game=v, game_data=args.mac_game_data or 'app')
+    step_app(tree, out, logs, version=v, game=v, button_icons=bool(args.button_icons) and v == 'tk2', game_data=args.mac_game_data or 'app')
     run([LSREGISTER, '-f', out], logs / 'register-app.log')
     say('4/4 app: macOS checks the app once (seconds when this app folder was checked before, a few minutes for a new one)')
     t1 = time.time()
