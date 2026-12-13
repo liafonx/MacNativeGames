@@ -385,6 +385,13 @@ static void relocate(Module *m) {
    const Symbol *s=&m->symbols[r->symbol];void *p=r->kind==1026?runtime_observer(s->name):NULL;
    if(!p)p=runtime_override(s->name);
    if(p)p=runtime_hle_wrap_named(p,s->name);   /* host replacements run on the thread's host stack */
+#ifdef GAME_TOTK2
+   /* A weak data object defined in more than one module is one object, as Horizon's rtld binds every reference to the
+      first module in load order that defines it. TotK NS2's subsdk0 and sdk both define the movie library's
+      HeapMemoryManager and LegacyMultimediaAllocator instances; with a copy each, the extractor found no allocator on
+      the game's thread and every pre-rendered cutscene crashed at its start. */
+   if(!p&&s->defined&&s->binding==2&&s->type==1)p=runtime_symbol(s->name);
+#endif
    if(!p)p=s->defined?(s->value<m->key_off?m->base+s->value:NULL):runtime_symbol(s->name);
 #ifdef GAME_LOADS_NRO
    /* a JUMP_SLOT whose symbol only an NRO module defines (porter::global, ro_host.c): bound at its first call */
