@@ -21923,6 +21923,9 @@ static void dispatch(const p_dispatch *dp) {
     }
     const prog_t *cp = S.cprog ? S.cprog : S.prog;   // the compute program (S.cprog); a probe that sets S.prog only, as before
     if (!cp) { RED_ONCE(27, "派发前没有绑定程序"); return; }
+#ifdef GAME_TOTK2
+    if (!g_defer_replaying && netbp_skip_prog(cp)) return;   // the movies' network, before the lookup would compile its shaders (totk2_movie_net.inc)
+#endif
     // As for a draw: a compute program met for the first time, or one still being prepared, starts the urgent scan of the
     // rest of the submission (prog_get, shader_predict_maybe), since a dispatch is often the first thing a submission misses.
     g_prog_for_draw = 1; __unsafe_unretained NvProg *cpr = prog_get(cp); g_prog_for_draw = 0;
