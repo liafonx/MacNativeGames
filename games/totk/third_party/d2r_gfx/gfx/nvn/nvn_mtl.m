@@ -20261,6 +20261,8 @@ static int mfxup_dock(__unsafe_unretained NvShader *fs) {
 }
 #ifdef GAME_OOT
 #include "oot_net_bypass.inc"   // OOT_NET_BYPASS: the end-of-frame network replaced by MetalFX (lower quality allowed for OOT)
+#elif defined(GAME_TOTK2)
+#include "totk2_movie_net.inc"   // the pre-rendered cutscenes' network replaced by MetalFX
 #else   /* Ocarina of Time's end-of-frame network and movie handling (by its shader keys): nothing in the other games */
 static inline void netbp_note_draw(void) {}
 static inline int netbp_dispatch(NvShader *cs) { (void)cs; return 0; }
