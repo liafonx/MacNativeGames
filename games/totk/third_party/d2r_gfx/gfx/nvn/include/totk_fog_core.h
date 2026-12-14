@@ -8,8 +8,10 @@
    - totk_fog.bin (dev-data/totk/keep/local-patches/tools/make_totk_fog_table.py): tile keys (first 8 bytes of the
      SHA-256 of a tile's image, as a little-endian u64) -> layer, cell, zoom; the places and towers; one tower region
      byte per surface cell (255: none or sea). A place record's last byte is its kind: shrines first, then caves, then
-     chasms. Shrines show when Link passed near them or their region is visited enough; caves and chasms only by the
-     region (tk2_fog.h).
+     chasms, then the Depths icons (Bargainer Statues and forge constructs; their hash is the icon's gate flag).
+     Shrines show when Link passed near them or their region is visited enough; caves and chasms only by the region;
+     chasms and the Depths icons also by a Lightroot area (tk2_fog.h). Header +72/+76: count and offset of the
+     Lightroot records (name hash, x, z); 0 in older tables.
    - Hero's Path, save:/slot_NN/footprint.sav: (u32 hash, u32 value) header pairs on 8-byte steps (0x08e8c243 = write
      index, -1 empty; 0x37dc6f6b = wrapped), u32 data offset at +8; at the data: ring size u32 at +0xc, u32 words from
      +0x10. Word: bits 3-4 layer, bit 5 x sign, bits 6-18 |x|, bit 19 z sign, bits 20-31 |z| (metres).
@@ -34,7 +36,8 @@ enum {
     TFOG_LAYERS = 3, TFOG_ZOOMS = 5, TFOG_NCELLS = TFOG_GW * TFOG_GH,
     TFOG_SHRINE_NEAR = 24,     /* m: a shrine shows once a cell this close to it is > 0 (about 1.25 x the fog circle) */
     TFOG_RING = 256, TFOG_TEXT_CAP = 41,
-    TFOG_KIND_SHRINE = 0, TFOG_KIND_CAVE = 1, TFOG_KIND_CHASM = 2,
+    TFOG_KIND_SHRINE = 0, TFOG_KIND_CAVE = 1, TFOG_KIND_CHASM = 2, TFOG_KIND_DEPTHS = 3,
+    TFOG_ROOT_COVER = 7,       /* Lightroots per place: its nearest, then the others within the area radius (reveal byte bits 1-7) */
 };
 static const uint32_t tfog_zoom_px[TFOG_ZOOMS] = {3000, 840, 300, 135, 27};
 
@@ -134,15 +137,16 @@ static inline int tfog_fp_parse(const uint8_t *d, size_t n, tfog_point *out, int
 }
 
 /* ---------- table ---------- */
-enum { TFOG_HEAD = 80, TFOG_TILE_REC = 16, TFOG_SHRINE_REC = 16, TFOG_TOWER_REC = 12, TFOG_NO_TOWER = 255 };
+enum { TFOG_HEAD = 80, TFOG_TILE_REC = 16, TFOG_SHRINE_REC = 16, TFOG_TOWER_REC = 12, TFOG_ROOT_REC = 12, TFOG_NO_TOWER = 255 };
 typedef struct {
     const uint8_t *d; size_t n;
-    uint32_t ntiles, nshrines, ntowers, img_size[TFOG_ZOOMS];
-    const uint8_t *tiles, *shrines, *towers, *region;
+    uint32_t ntiles, nshrines, ntowers, nroots, img_size[TFOG_ZOOMS];
+    const uint8_t *tiles, *shrines, *towers, *region, *roots;
 } tfog_table;
 typedef struct { uint64_t key; int layer, col, row, zoom, ambiguous; } tfog_tile;
 typedef struct { uint32_t hash; float x, z; int layer, gated, tower, kind; } tfog_shrine;   /* a place: shrine, cave or chasm */
 typedef struct { uint32_t hash; float x, z; } tfog_tower;
+typedef struct { uint32_t hash; float x, z; } tfog_root;   /* a Lightroot: mm3 of its CheckPointNNN name */
 
 static inline int tfog_sect_ok(size_t n, uint32_t off, uint64_t len) { return off >= TFOG_HEAD && off <= n && len <= n - off; }
 /* 0 ok, else the reason. Records stay in d (caller keeps it alive). */
@@ -156,6 +160,11 @@ static inline const char *tfog_table_parse(tfog_table *t, const void *data, size
     uint32_t to = tfog_u32(d + 24), so = tfog_u32(d + 28), wo = tfog_u32(d + 32), ro = tfog_u32(d + 36);
     if (tfog_u32(d + 40) != TFOG_GW || tfog_u32(d + 44) != TFOG_GH) return "region map size is not 750 x 625";
     if (t->ntowers > 254) return "too many towers";
+    t->nroots = tfog_u32(d + 72);
+    uint32_t lo = tfog_u32(d + 76);
+    if (t->nroots > 254) return "too many Lightroots";
+    if (t->nroots && !tfog_sect_ok(n, lo, (uint64_t)t->nroots * TFOG_ROOT_REC)) return "a section runs past the file";
+    if (t->nroots) t->roots = d + lo;
     if (!tfog_sect_ok(n, to, (uint64_t)t->ntiles * TFOG_TILE_REC) || !tfog_sect_ok(n, so, (uint64_t)t->nshrines * TFOG_SHRINE_REC)
         || !tfog_sect_ok(n, wo, (uint64_t)t->ntowers * TFOG_TOWER_REC) || !tfog_sect_ok(n, ro, TFOG_NCELLS)) return "a section runs past the file";
     for (int z = 0; z < TFOG_ZOOMS; z++) t->img_size[z] = tfog_u32(d + 48 + 4 * z);
@@ -168,7 +177,7 @@ static inline const char *tfog_table_parse(tfog_table *t, const void *data, size
     }
     for (uint32_t i = 0; i < t->nshrines; i++) {
         const uint8_t *r = t->shrines + (size_t)i * TFOG_SHRINE_REC;
-        if (r[12] > 2 || (r[14] != TFOG_NO_TOWER && r[14] >= t->ntowers) || r[15] > TFOG_KIND_CHASM) return "a shrine record is out of range";
+        if (r[12] > 2 || (r[14] != TFOG_NO_TOWER && r[14] >= t->ntowers) || r[15] > TFOG_KIND_DEPTHS) return "a shrine record is out of range";
     }
     for (size_t i = 0; i < TFOG_NCELLS; i++)
         if (t->region[i] != TFOG_NO_TOWER && t->region[i] >= t->ntowers) return "a region cell names no tower";
@@ -196,6 +205,10 @@ static inline tfog_shrine tfog_shrine_at(const tfog_table *t, uint32_t i) {
 static inline tfog_tower tfog_tower_at(const tfog_table *t, uint32_t i) {
     const uint8_t *r = t->towers + (size_t)i * TFOG_TOWER_REC;
     return (tfog_tower){tfog_u32(r), tfog_f32(r + 4), tfog_f32(r + 8)};
+}
+static inline tfog_root tfog_root_at(const tfog_table *t, uint32_t i) {
+    const uint8_t *r = t->roots + (size_t)i * TFOG_ROOT_REC;
+    return (tfog_root){tfog_u32(r), tfog_f32(r + 4), tfog_f32(r + 8)};
 }
 /* Tile key: the first 8 bytes of the SHA-256 of the image, little endian (the builder's key). */
 static inline uint64_t tfog_key(const void *p, size_t n) {
@@ -255,21 +268,77 @@ static inline int tfog_index_find(const tfog_index_ent *ix, uint32_t n, uint32_t
     return -1;
 }
 /* The places a map icon query may show: the shrine icons' query (site 0) shrines only, the cave icons' two queries
-   (site 1) caves and chasms only. */
+   (site 1) caves and chasms only, the Depths icons' flag query (site 2) the Depths icons only. */
 static inline int tfog_site_takes(int site, int kind) {
-    return site ? kind == TFOG_KIND_CAVE || kind == TFOG_KIND_CHASM : kind == TFOG_KIND_SHRINE;
+    return site == 2 ? kind == TFOG_KIND_DEPTHS : site ? kind == TFOG_KIND_CAVE || kind == TFOG_KIND_CHASM : kind == TFOG_KIND_SHRINE;
 }
-/* A map icon's root pane alpha byte: [[[entry + 8] + 0x20] + 0x18] + 0x59, the links the shrine and cave icon loops
-   write it through; NULL when a link is 0, or when vt is not 0 and the icon widget's vtable is not vt. */
-static inline uint8_t *tfog_icon_alpha(uint64_t entry, uint64_t vt) {
-    uint64_t w = 0, v = 0, p = 0, pane = 0;
-    if (entry) memcpy(&w, (const void *)(entry + 8), 8);
+
+/* ---------- Lightroot areas ---------- */
+/* Visited share (cells >= 128) of the cells whose centre is within r m of (x, z), inside the grid; 0 for none. */
+static inline double tfog_disc_share(const uint8_t *g, float x, float z, float r) {
+    if (!isfinite(x) || !isfinite(z) || !(r > 0)) return 0;
+    float cx = (x - TFOG_X0) / TFOG_CELL, cz = (z - TFOG_Z0) / TFOG_CELL, rc = r / TFOG_CELL;
+    int i0 = (int)floorf(cx - rc), i1 = (int)ceilf(cx + rc), j0 = (int)floorf(cz - rc), j1 = (int)ceilf(cz + rc);
+    uint32_t n = 0, v = 0;
+    for (int j = j0 < 0 ? 0 : j0; j <= j1 && j < TFOG_GH; j++) for (int i = i0 < 0 ? 0 : i0; i <= i1 && i < TFOG_GW; i++) {
+        float dx = i + 0.5f - cx, dz = j + 0.5f - cz;
+        if (dx * dx + dz * dz > rc * rc) continue;
+        n++;
+        if (g[(size_t)j * TFOG_GW + i] >= 128) v++;
+    }
+    return n ? (double)v / n : 0;
+}
+/* The Lightroots whose area holds a place at (x, z): its nearest Lightroot, then the others within r m, nearest
+   first, at most cap (indices into the table). Returns the count. */
+static inline int tfog_root_cover(const tfog_table *t, float x, float z, float r, uint8_t *out, int cap) {
+    int n = 0;
+    while (n < cap) {
+        int best = -1;
+        float bd = 0;
+        for (uint32_t i = 0; i < t->nroots; i++) {
+            int used = 0;
+            for (int k = 0; k < n; k++) used |= out[k] == i;
+            if (used) continue;
+            tfog_root s = tfog_root_at(t, i);
+            float d = hypotf(s.x - x, s.z - z);
+            if (best < 0 || d < bd) { best = (int)i; bd = d; }
+        }
+        if (best < 0 || (n && !(bd <= r))) break;
+        out[n++] = (uint8_t)best;
+    }
+    return n;
+}
+/* A place's reveal byte: bit 0 is its region or near rule (tfog_shrine_revealed); bit i + 1 is set when its cover root
+   i (tfog_root_cover order) has ok[root] (its area is visited enough). */
+static inline uint8_t tfog_root_bits(const uint8_t *cover, int n, const uint8_t *ok) {
+    uint8_t b = 0;
+    for (int i = 0; i < n && i < TFOG_ROOT_COVER; i++) if (ok[cover[i]]) b |= (uint8_t)(2u << i);
+    return b;
+}
+/* 1 when a reveal byte shows its place: bit 0, or a cover root whose bit is set and that lit(ctx, root) reports lit.
+   lit is asked only for those roots, nearest first. */
+static inline int tfog_reveal_by(uint8_t b, const uint8_t *cover, int n, int (*lit)(void *ctx, uint32_t root), void *ctx) {
+    if (b & 1) return 1;
+    for (int i = 0; i < n && i < TFOG_ROOT_COVER; i++) if ((b & (2u << i)) && lit(ctx, cover[i])) return 1;
+    return 0;
+}
+
+/* A map icon widget's root pane alpha byte: [[w + 0x20] + 0x18] + 0x59; NULL when a link is 0, or when vt is not 0
+   and the widget's vtable is not vt. The Depths icons' entry is its own widget. */
+static inline uint8_t *tfog_widget_alpha(uint64_t w, uint64_t vt) {
+    uint64_t v = 0, p = 0, pane = 0;
     if (!w) return NULL;
     if (vt) { memcpy(&v, (const void *)w, 8); if (v != vt) return NULL; }
     memcpy(&p, (const void *)(w + 0x20), 8);
     if (!p) return NULL;
     memcpy(&pane, (const void *)(p + 0x18), 8);
     return pane ? (uint8_t *)(pane + 0x59) : NULL;
+}
+/* A map icon entry's root pane alpha byte: the widget [entry + 8] (the shrine and cave icon loops write it so). */
+static inline uint8_t *tfog_icon_alpha(uint64_t entry, uint64_t vt) {
+    uint64_t w = 0;
+    if (entry) memcpy(&w, (const void *)(entry + 8), 8);
+    return tfog_widget_alpha(w, vt);
 }
 /* name + " NN%" in UTF-16 (at most TFOG_TEXT_CAP units, no terminator counted); the name alone when it does not fit. */
 static inline int tfog_text_suffix(const uint16_t *name, int len, int pct, uint16_t *out, int cap) {

@@ -1,6 +1,6 @@
 /* games/totk/third_party/d2r_gfx/gfx/nvn/include/totk_fog_core.h: grid paint and sample, footprint.sav parse, fog table, shares and shrine
-   reveal, place kinds, the place index, the icon sites and alpha chain, the tower text suffix, the grid file and the slot
-   order (load, save, epochs). Synthetic data only. */
+   reveal, place kinds, the place index, the icon sites and alpha chain, the Lightroot section and areas (disc share,
+   cover, reveal bits), the tower text suffix, the grid file and the slot order (load, save, epochs). Synthetic data only. */
 #include "../games/totk/third_party/d2r_gfx/gfx/nvn/include/totk_fog_core.h"
 #include <stdio.h>
 #include <sys/stat.h>
@@ -45,6 +45,10 @@ static uint8_t *make_table(size_t *n_out) {
     *n_out = n;
     return d;
 }
+
+/* tfog_reveal_by's lit test: which Lightroots are lit, and how often each was asked */
+typedef struct { uint8_t lit[4]; int asked[4]; } lit_ctx;
+static int lit_of(void *ctx, uint32_t root) { lit_ctx *c = ctx; c->asked[root]++; return c->lit[root]; }
 
 int main(void) {
     /* key: SHA-256("abc") = ba7816bf8f01cfea..., first 8 bytes as little endian */
@@ -110,8 +114,46 @@ int main(void) {
     tb[tn - 1] = 3; CHECK(tfog_table_parse(&t, tb, tn)); tb[tn - 1] = 255;          /* region names no tower */
     tb[0] = 'X'; CHECK(tfog_table_parse(&t, tb, tn)); tb[0] = 'T';
     tb[80 + 3 * 16 + 15] = TFOG_KIND_CHASM; CHECK(!tfog_table_parse(&t, tb, tn) && tfog_shrine_at(&t, 0).kind == TFOG_KIND_CHASM);   /* place kind */
-    tb[80 + 3 * 16 + 15] = 3; CHECK(tfog_table_parse(&t, tb, tn)); tb[80 + 3 * 16 + 15] = 0;
-    CHECK(!tfog_table_parse(&t, tb, tn) && tfog_shrine_at(&t, 0).kind == TFOG_KIND_SHRINE);
+    tb[80 + 3 * 16 + 15] = TFOG_KIND_DEPTHS; CHECK(!tfog_table_parse(&t, tb, tn) && tfog_shrine_at(&t, 0).kind == TFOG_KIND_DEPTHS);
+    tb[80 + 3 * 16 + 15] = 4; CHECK(tfog_table_parse(&t, tb, tn)); tb[80 + 3 * 16 + 15] = 0;
+    CHECK(!tfog_table_parse(&t, tb, tn) && tfog_shrine_at(&t, 0).kind == TFOG_KIND_SHRINE && t.nroots == 0 && !t.roots);
+
+    /* Lightroot section (+72 count, +76 offset) and areas */
+    size_t rn = tn + 3 * 12;
+    uint8_t *rb = calloc(1, rn);
+    memcpy(rb, tb, tn); put32(rb + 68, (uint32_t)rn); put32(rb + 72, 3); put32(rb + 76, (uint32_t)tn);
+    for (int i = 0; i < 3; i++) { put32(rb + tn + 12 * (size_t)i, 0x500u + (uint32_t)i); putf(rb + tn + 12 * (size_t)i + 4, 500.0f * (float)i); putf(rb + tn + 12 * (size_t)i + 8, 0); }
+    CHECK(!tfog_table_parse(&t, rb, rn) && t.nroots == 3 && tfog_root_at(&t, 1).hash == 0x501 && tfog_root_at(&t, 2).x == 1000);
+    put32(rb + 76, (uint32_t)tn + 4); CHECK(tfog_table_parse(&t, rb, rn)); put32(rb + 76, (uint32_t)tn);   /* past the file */
+    put32(rb + 76, 40); CHECK(tfog_table_parse(&t, rb, rn)); put32(rb + 76, (uint32_t)tn);                /* in the header */
+    put32(rb + 72, 255); CHECK(tfog_table_parse(&t, rb, rn)); put32(rb + 72, 3);                         /* too many */
+    CHECK(!tfog_table_parse(&t, rb, rn));
+    uint8_t cov[TFOG_ROOT_COVER];
+    CHECK(tfog_root_cover(&t, 1100, 0, 300, cov, TFOG_ROOT_COVER) == 1 && cov[0] == 2);   /* 100 m from root 2, 600 m from root 1 */
+    CHECK(tfog_root_cover(&t, -800, 0, 300, cov, TFOG_ROOT_COVER) == 1 && cov[0] == 0);   /* the nearest counts beyond the radius */
+    CHECK(tfog_root_cover(&t, 400, 0, 600, cov, TFOG_ROOT_COVER) == 3 && cov[0] == 1 && cov[1] == 0 && cov[2] == 2);   /* 100, 400, 600 m */
+    CHECK(tfog_root_cover(&t, 400, 0, 600, cov, 2) == 2 && cov[1] == 0);
+    static uint8_t dg[TFOG_NCELLS];
+    CHECK(tfog_disc_share(dg, 0, 0, 160) == 0);
+    for (int j = 0; j < TFOG_GH; j++) for (int i = 0; i < TFOG_GW / 2; i++) dg[(size_t)j * TFOG_GW + i] = 255;   /* x < 0 visited */
+    CHECK(tfog_disc_share(dg, 0, 0, 160) == 0.5);
+    *cell(dg, -8, 8) = 127; CHECK(tfog_disc_share(dg, 0, 0, 160) < 0.5); *cell(dg, -8, 8) = 255;          /* 127 is not visited */
+    CHECK(tfog_disc_share(dg, -20000, 0, 160) == 0 && tfog_disc_share(dg, -100, 0, 0) == 0);
+    /* reveal bits: bit 0 the region, bit i + 1 cover root i visited enough; only those roots are asked if lit */
+    uint8_t ok[3] = {1, 0, 1}, c3[3] = {1, 0, 2};
+    CHECK(tfog_root_bits(c3, 3, ok) == (4 | 8) && tfog_root_bits(c3, 0, ok) == 0);
+    uint8_t ok7[8] = {1, 1, 1, 1, 1, 1, 1, 1}, c7[TFOG_ROOT_COVER] = {0, 1, 2, 3, 4, 5, 6};
+    CHECK(tfog_root_bits(c7, TFOG_ROOT_COVER, ok7) == 0xfe);                              /* seven cover roots fill bits 1-7 */
+    lit_ctx lc = {{1, 0, 0, 0}, {0}};
+    uint8_t c1[1] = {0};
+    CHECK(tfog_reveal_by(tfog_root_bits(c1, 1, ok), c1, 1, lit_of, &lc) == 1);           /* a chasm off its region, by a lit root */
+    lit_ctx neg = {{0, 1, 0, 0}, {0}};
+    uint8_t c01[2] = {0, 1};                                                              /* root 0 visited, unlit; root 1 lit, not visited */
+    CHECK(tfog_reveal_by(tfog_root_bits(c01, 2, ok), c01, 2, lit_of, &neg) == 0 && neg.asked[0] == 1 && neg.asked[1] == 0);
+    lit_ctx none = {{1, 1, 1, 0}, {0}};
+    CHECK(tfog_reveal_by(1, c01, 2, lit_of, &none) == 1 && tfog_reveal_by(0, c01, 2, lit_of, &none) == 0 && !none.asked[0] && !none.asked[1]);
+    free(rb);
+    CHECK(!tfog_table_parse(&t, tb, tn));
 
     /* shares and shrine reveal */
     static uint8_t grids[3][TFOG_NCELLS];
@@ -162,6 +204,7 @@ int main(void) {
     /* icon sites: the shrine icons' query takes shrines, the cave icons' queries caves and chasms */
     CHECK(tfog_site_takes(0, TFOG_KIND_SHRINE) && !tfog_site_takes(0, TFOG_KIND_CAVE) && !tfog_site_takes(0, TFOG_KIND_CHASM));
     CHECK(!tfog_site_takes(1, TFOG_KIND_SHRINE) && tfog_site_takes(1, TFOG_KIND_CAVE) && tfog_site_takes(1, TFOG_KIND_CHASM));
+    CHECK(!tfog_site_takes(0, TFOG_KIND_DEPTHS) && !tfog_site_takes(1, TFOG_KIND_DEPTHS) && tfog_site_takes(2, TFOG_KIND_DEPTHS) && !tfog_site_takes(2, TFOG_KIND_CHASM));
 
     /* icon alpha: [[[entry + 8] + 0x20] + 0x18] + 0x59; any missing link or another vtable gives NULL */
     static uint64_t entry[5], widget[8], layout[4];
@@ -172,6 +215,7 @@ int main(void) {
     CHECK(tfog_icon_alpha(e, 0) == pane + 0x59 && tfog_icon_alpha(e, vt) == pane + 0x59 && !tfog_icon_alpha(e, vt + 8));
     layout[3] = 0; CHECK(!tfog_icon_alpha(e, 0)); layout[3] = (uint64_t)(uintptr_t)pane;
     widget[4] = 0; CHECK(!tfog_icon_alpha(e, 0)); widget[4] = (uint64_t)(uintptr_t)layout;
+    CHECK(tfog_widget_alpha(entry[1], 0) == pane + 0x59 && tfog_widget_alpha(entry[1], vt) == pane + 0x59 && !tfog_widget_alpha(entry[1], vt + 8) && !tfog_widget_alpha(0, 0));
     entry[1] = 0; CHECK(!tfog_icon_alpha(e, 0) && !tfog_icon_alpha(0, 0));
 
     /* tower text */
