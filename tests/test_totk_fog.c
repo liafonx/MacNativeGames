@@ -159,7 +159,7 @@ int main(void) {
     nix = tfog_index_build(&pt, ix, 256);                            /* past the bound: not found */
     CHECK(nix == 256 && tfog_index_find(ix, nix, 0x80000000u - 3 * 300) == -1 && tfog_index_find(ix, nix, 0x80000000u - 3 * 255) == 255);
 
-    /* icon sites: the shrine icons' query takes shrines, the location icons' query caves and chasms */
+    /* icon sites: the shrine icons' query takes shrines, the cave icons' queries caves and chasms */
     CHECK(tfog_site_takes(0, TFOG_KIND_SHRINE) && !tfog_site_takes(0, TFOG_KIND_CAVE) && !tfog_site_takes(0, TFOG_KIND_CHASM));
     CHECK(!tfog_site_takes(1, TFOG_KIND_SHRINE) && tfog_site_takes(1, TFOG_KIND_CAVE) && tfog_site_takes(1, TFOG_KIND_CHASM));
 

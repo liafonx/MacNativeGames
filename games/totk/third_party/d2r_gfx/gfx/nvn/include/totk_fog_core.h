@@ -254,12 +254,12 @@ static inline int tfog_index_find(const tfog_index_ent *ix, uint32_t n, uint32_t
     }
     return -1;
 }
-/* The places a map icon query may show: the shrine icons' query (site 0) shrines only, the location icons' query
+/* The places a map icon query may show: the shrine icons' query (site 0) shrines only, the cave icons' two queries
    (site 1) caves and chasms only. */
 static inline int tfog_site_takes(int site, int kind) {
     return site ? kind == TFOG_KIND_CAVE || kind == TFOG_KIND_CHASM : kind == TFOG_KIND_SHRINE;
 }
-/* A map icon's root pane alpha byte: [[[entry + 8] + 0x20] + 0x18] + 0x59, the links both icon lists' update loops
+/* A map icon's root pane alpha byte: [[[entry + 8] + 0x20] + 0x18] + 0x59, the links the shrine and cave icon loops
    write it through; NULL when a link is 0, or when vt is not 0 and the icon widget's vtable is not vt. */
 static inline uint8_t *tfog_icon_alpha(uint64_t entry, uint64_t vt) {
     uint64_t w = 0, v = 0, p = 0, pane = 0;

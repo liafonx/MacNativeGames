@@ -37,9 +37,9 @@ compiled without game files against a module image laid out as the NS2 main that
   to the host's hook. Checked: the call, the veneer, the first word of every game function the hook calls, and
   TOTK_SUIT_EQUIP=0 leaving all of it as shipped.
 - Fog-of-war map (tk2_fog.h, 1.4.3's play-only mod): the Hero's Path writer, the shrine icon query, the big map's name
-  call and the location icon query (caves and chasms) go through one veneer to the host's hook, only with a fog table
+  call and the cave icons' two queries (caves and chasms) go through one veneer to the host's hook, only with a fog table
   (TOTK_FOG_TABLE; here an empty one, or one with a cave) and a Metal side the runtime finds by name (the harness stands
-  one in). Checked: the four calls, the veneer, the Metal side's start with the table, the location icon call patched
+  one in). Checked: the five calls, the veneer, the Metal side's start with the table, the cave icon calls patched
   only for a table with a cave and not with TOTK_FOG_CAVES=0 or TOTK_FOG_SHRINE_PCT=0, TOTK_FOG_SHRINES=0 patching the
   Hero's Path call alone, and no table or TOTK_FOG=0 leaving all of it as shipped.
 - TOTK_PCHTXT (pchtxt.h, as on 1.4.3): a line is applied before the patches; a line on a site of tk2_pchtxt_sites.h
@@ -136,8 +136,8 @@ class Tk2Patches(unittest.TestCase):
         return str(path)
 
     def test_fog_map(self):
-        """With a fog table three calls go to one veneer and the Metal side starts, the location icon call too when the
-        table holds a cave; TOTK_FOG_CAVES=0 or TOTK_FOG_SHRINE_PCT=0 leaves that call alone, TOTK_FOG_SHRINES=0 keeps the
+        """With a fog table three calls go to one veneer and the Metal side starts, the two cave icon calls too when the
+        table holds a cave; TOTK_FOG_CAVES=0 or TOTK_FOG_SHRINE_PCT=0 leaves those calls alone, TOTK_FOG_SHRINES=0 keeps the
         Hero's Path call only; no table, a bad one or TOTK_FOG=0 leaves the game as shipped."""
         table = self.fog_table()
         result = self.assert_passes('fog', TOTK_FOG_TABLE=table)
@@ -293,10 +293,11 @@ class Tk2Patches(unittest.TestCase):
                               ('suit-tail-in-use', 'suit auto-equip veneer space in use'),
                               ('mismatch-fog', 'fog map code differs from verified 1.4.3'),
                               ('mismatch-fog-c', 'fog map code differs from verified 1.4.3'),
+                              ('mismatch-fog-d', 'fog map code differs from verified 1.4.3'),
                               ('fog-tail-in-use', 'fog map veneer space in use')):
             with self.subTest(mode):
                 env = {'TOTK_FIXED_RES': '0'} if mode in ('mismatch-drs', 'mismatch-levels', 'levels-tail-in-use') else {}
-                if mode in ('mismatch-fog', 'mismatch-fog-c', 'fog-tail-in-use'):
+                if mode in ('mismatch-fog', 'mismatch-fog-c', 'mismatch-fog-d', 'fog-tail-in-use'):
                     env = {'TOTK_FOG_TABLE': self.fog_table()}   # the mod patches (and checks) only with a table
                 result = self.run_mode(mode, **env)
                 self.assertEqual(result.returncode, 3, result.stdout + result.stderr)

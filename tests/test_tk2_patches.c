@@ -7,7 +7,8 @@
    TOTK_ASPECT=21:9), or a refusal: mismatch-step, mismatch-bounce, mismatch-fade, mismatch-canvas, mismatch-setter,
    mismatch-aspect, tail-in-use, canvas-tail-in-use, aspect-tail-in-use (and TOTK_ASPECT=wide in any mode).
    fog, fog-no-shrines and fog-caves: the caller names a fog table in TOTK_FOG_TABLE (sets TOTK_FOG_SHRINES=0 for the
-   second, and gives a table with a cave for the third); mismatch-fog, mismatch-fog-c and fog-tail-in-use: refusals,
+   second, and gives a table with a cave for the third); mismatch-fog, mismatch-fog-c, mismatch-fog-d and fog-tail-in-use:
+   refusals,
    with a table. */
 #include "runtime.h"
 #include "game_patches.h"
@@ -72,11 +73,12 @@ static const struct { uint64_t off; uint32_t original; } SITES[] = {
     {0x221a160, 0x97fc8c24}, {0x213d1f0, 0xd503237f}, {0x213d1f4, 0xa9be7bfd}, {0x2144f28, 0xd503237f}, {0xda30e0, 0xd503237f},
     {0x54f688, 0x34000563}, {0x3087d0, 0x34000823}, {0x727528, 0xd503237f}, {0x864b40, 0xd503237f}, {0x5923d0, 0xd503237f},
     {0xa876d4, 0xf900001f}, {0xaeead0, 0x39403008}, {0x880f4, 0x39403008},
-    /* fog-of-war map (tk2_fog.h): the four calls, then the words the hook relies on and the first words of what it calls */
-    {0xc8ca04, 0x97ce0c77}, {0x2194c68, 0x97888973}, {0x21f90e8, 0x97fe6b34}, {0x2198104, 0x97887c4c},
-    {0xc8c9fc, 0xd10083a0}, {0xc8ca00, 0x52800021}, {0x2194c64, 0xb9401e83}, {0x2198100, 0xb9401e83},
+    /* fog-of-war map (tk2_fog.h): the five calls, then the words the hook relies on and the first words of what it calls */
+    {0xc8ca04, 0x97ce0c77}, {0x2194c68, 0x97888973}, {0x21f90e8, 0x97fe6b34}, {0x8f3270, 0x97eb0ff1}, {0x8f32c4, 0x97f01e45},
+    {0xc8c9fc, 0xd10083a0}, {0xc8ca00, 0x52800021}, {0x2194c64, 0xb9401e83}, {0x8f3264, 0xb9401e83}, {0x8f32c0, 0xb9402283},
     {0x21f8ffc, 0xf9400bf3}, {0x21f9010, 0xb9430a68}, {0x21f90b8, 0xaa1603e1},
     {0xfbe0, 0xd503237f}, {0x3b7234, 0xd503237f}, {0x2193db8, 0xf9400828}, {0x688bf0, 0x34000262}, {0x7e1894, 0xd503237f},
+    {0x4fabd8, 0xd503237f},
 };
 enum { STEP_SITES = 12, BOUNCE_SITES = 3, FADE_SITES = 8, CANVAS_SITES = 11, CANVAS_BRANCHES = 3, ASPECT_SITES = 8,
        ASPECT_BRANCHES = 4, FADE_VENEER = BLOCK + 32, CANVAS_OWN = BLOCK + 112, CANVAS_CHECK = BLOCK + 144,
@@ -84,7 +86,7 @@ enum { STEP_SITES = 12, BOUNCE_SITES = 3, FADE_SITES = 8, CANVAS_SITES = 11, CAN
        ASPECT_RATIO = 56 /* the ratio's float on the data page */ };
 enum { CANVAS_FROM = STEP_SITES + BOUNCE_SITES + FADE_SITES, ASPECT_FROM = CANVAS_FROM + CANVAS_SITES,
        TELESCOPE_FROM = ASPECT_FROM + ASPECT_SITES, SKIP_FROM = TELESCOPE_FROM + 5, DRS_FROM = SKIP_FROM + 6,
-       LEVELS_FROM = DRS_FROM + 10, SUIT_FROM = LEVELS_FROM + 10, FOG_FROM = SUIT_FROM + 13, FOG_CALLS = 4, SITES_END = FOG_FROM + 16,
+       LEVELS_FROM = DRS_FROM + 10, SUIT_FROM = LEVELS_FROM + 10, FOG_FROM = SUIT_FROM + 13, FOG_CALLS = 5, SITES_END = FOG_FROM + 19,
        TELESCOPE_VENEER = BLOCK + 992, DRS_VENEER = BLOCK + 1008, LEVELS_VENEER = BLOCK + 1040, SUIT_VENEER = BLOCK + 1120, FOG_VENEER = BLOCK + 1136, VENEERS_END = BLOCK + 1152,
        DRS_SLOT = 128 /* GPU ms / target on the data page */ };
 /* The levels veneer calls the host through the host-stack thunk (hle_stack.c); here the function itself. */
@@ -660,8 +662,8 @@ static void check_suit(int on) {
 /* Fog-of-war map (tk2_fog.h): the caller gives a table through TOTK_FOG_TABLE. on = 0: no mod (TOTK_FOG=0, or no table in
    "fog-no-table"), the sites and the veneer as shipped and the Metal side not started. on = 1: the Hero's Path, shrine
    icon and tower name calls go to the veneer, which jumps to the host's hook through its literal, and the Metal side
-   started once with the table's bytes; the location icon call (caves and chasms) stays as shipped. on = 2:
-   TOTK_FOG_SHRINES=0, only the Hero's Path call. on = 3: all four calls. The words the hook relies on stay in every case. */
+   started once with the table's bytes; the two cave icon calls (caves and chasms) stay as shipped. on = 2:
+   TOTK_FOG_SHRINES=0, only the Hero's Path call. on = 3: all five calls. The words the hook relies on stay in every case. */
 static void check_fog(int on) {
     check_unchanged(FOG_FROM + FOG_CALLS, SITES_END, "fog map");
     if (!on) {
@@ -670,11 +672,11 @@ static void check_fog(int on) {
         CHECK(fog_gfx_starts == 0, "no fog map: the Metal side started");
         return;
     }
-    static const uint64_t calls[FOG_CALLS] = {0xc8ca04, 0x2194c68, 0x21f90e8, 0x2198104};
+    static const uint64_t calls[FOG_CALLS] = {0xc8ca04, 0x2194c68, 0x21f90e8, 0x8f3270, 0x8f32c4};
     for (unsigned i = 0; i < FOG_CALLS; i++) {
         const uint32_t bl = word_at(calls[i]);
         int64_t imm = bl & 0x3ffffff; if (imm & (1 << 25)) imm -= 1 << 26;
-        if ((i && on == 2) || (i == 3 && on != 3)) { CHECK(bl == SITES[FOG_FROM + i].original, "fog mode %d changed main+%#llx", on, (unsigned long long)calls[i]); continue; }
+        if ((i && on == 2) || (i >= 3 && on != 3)) { CHECK(bl == SITES[FOG_FROM + i].original, "fog mode %d changed main+%#llx", on, (unsigned long long)calls[i]); continue; }
         CHECK((bl & 0xfc000000u) == 0x94000000u && (int64_t)calls[i] + imm * 4 == FOG_VENEER, "fog call main+%#llx: %#x is not a BL to its veneer", (unsigned long long)calls[i], bl);
     }
     CHECK(word_at(FOG_VENEER) == 0x58000050 && word_at(FOG_VENEER + 4) == 0xd61f0200, "fog veneer: ldr x16, #8; br x16");
@@ -741,7 +743,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "mismatch-suit")) memcpy(m.base + 0x5923d0, &odd, 4);
     if (!strcmp(mode, "suit-tail-in-use")) m.base[SUIT_VENEER + 12] = 1;
     if (!strcmp(mode, "mismatch-fog")) memcpy(m.base + 0x7e1894, &odd, 4);
-    if (!strcmp(mode, "mismatch-fog-c")) memcpy(m.base + 0x2198100, &odd, 4);
+    if (!strcmp(mode, "mismatch-fog-c")) memcpy(m.base + 0x8f3264, &odd, 4);
+    if (!strcmp(mode, "mismatch-fog-d")) memcpy(m.base + 0x8f32c0, &odd, 4);
     if (!strcmp(mode, "fog-tail-in-use")) m.base[FOG_VENEER + 12] = 1;
     runtime_game_patches(&m);
 
