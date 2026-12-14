@@ -245,6 +245,6 @@ int totk_fog_gfx_start(const void *table, size_t n, float dark, int log) {
     g_tf_tiles = [NSHashTable weakObjectsHashTable];
     g_tf_q = dispatch_queue_create("totk.fog", dispatch_queue_attr_make_with_autorelease_frequency(DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM));
     __atomic_store_n(&g_totk_fog, 1, __ATOMIC_RELEASE);
-    MLOG("[fog] map tiles: %u keys (%u shrines, %u towers in the table); unvisited places keep %.0f%% of their colour", g_tf_tab.ntiles, g_tf_tab.nshrines, g_tf_tab.ntowers, dark * 100);
+    MLOG("[fog] map tiles: %u keys (%u places: shrines, caves and chasms; %u towers in the table); unvisited places keep %.0f%% of their colour", g_tf_tab.ntiles, g_tf_tab.nshrines, g_tf_tab.ntowers, dark * 100);
     return 1;
 }

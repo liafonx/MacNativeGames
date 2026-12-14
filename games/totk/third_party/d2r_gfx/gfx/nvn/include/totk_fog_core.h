@@ -1,12 +1,15 @@
-/* Tears of the Kingdom 1.4.3 fog-of-war map and sensor shrines (local mod, port of BOTW local patches 0004 and 0011):
-   the plain C part. fog_map_v143.h (runtime), gfx/nvn/totk_fog_gfx.h (Metal) and tests/test_totk_fog.c include it.
+/* Tears of the Kingdom fog-of-war map and sensor shrines (local mod, port of BOTW local patches 0004 and 0011): the
+   plain C part. fog_map_v143.h and tk2_fog.h (runtime), gfx/nvn/totk_fog_gfx.h (Metal) and tests/test_totk_fog.c
+   include it.
 
    - Grids: 3 layers (0 sky, 1 surface, 2 depths) of TFOG_GW x TFOG_GH bytes, TFOG_CELL m per cell, over x -6000..6000
      and z -5000..5000 (the map tiles: 12 x 10 cells of 1 km). 0 = never seen, 255 = clear; painting only raises values.
    - Map tile (col, row): world x = -6000 + 1000 col, z = -5000 + 1000 row; pixel row 0 = the smallest z.
    - totk_fog.bin (dev-data/totk/keep/local-patches/tools/make_totk_fog_table.py): tile keys (first 8 bytes of the
-     SHA-256 of a tile's image, as a little-endian u64) -> layer, cell, zoom; the shrines and towers; one tower region
-     byte per surface cell (255: none or sea).
+     SHA-256 of a tile's image, as a little-endian u64) -> layer, cell, zoom; the places and towers; one tower region
+     byte per surface cell (255: none or sea). A place record's last byte is its kind: shrines first, then caves, then
+     chasms. Shrines show when Link passed near them or their region is visited enough; caves and chasms only by the
+     region (tk2_fog.h).
    - Hero's Path, save:/slot_NN/footprint.sav: (u32 hash, u32 value) header pairs on 8-byte steps (0x08e8c243 = write
      index, -1 empty; 0x37dc6f6b = wrapped), u32 data offset at +8; at the data: ring size u32 at +0xc, u32 words from
      +0x10. Word: bits 3-4 layer, bit 5 x sign, bits 6-18 |x|, bit 19 z sign, bits 20-31 |z| (metres).
@@ -31,6 +34,7 @@ enum {
     TFOG_LAYERS = 3, TFOG_ZOOMS = 5, TFOG_NCELLS = TFOG_GW * TFOG_GH,
     TFOG_SHRINE_NEAR = 24,     /* m: a shrine shows once a cell this close to it is > 0 (about 1.25 x the fog circle) */
     TFOG_RING = 256, TFOG_TEXT_CAP = 41,
+    TFOG_KIND_SHRINE = 0, TFOG_KIND_CAVE = 1, TFOG_KIND_CHASM = 2,
 };
 static const uint32_t tfog_zoom_px[TFOG_ZOOMS] = {3000, 840, 300, 135, 27};
 
@@ -137,7 +141,7 @@ typedef struct {
     const uint8_t *tiles, *shrines, *towers, *region;
 } tfog_table;
 typedef struct { uint64_t key; int layer, col, row, zoom, ambiguous; } tfog_tile;
-typedef struct { uint32_t hash; float x, z; int layer, gated, tower; } tfog_shrine;
+typedef struct { uint32_t hash; float x, z; int layer, gated, tower, kind; } tfog_shrine;   /* a place: shrine, cave or chasm */
 typedef struct { uint32_t hash; float x, z; } tfog_tower;
 
 static inline int tfog_sect_ok(size_t n, uint32_t off, uint64_t len) { return off >= TFOG_HEAD && off <= n && len <= n - off; }
@@ -164,7 +168,7 @@ static inline const char *tfog_table_parse(tfog_table *t, const void *data, size
     }
     for (uint32_t i = 0; i < t->nshrines; i++) {
         const uint8_t *r = t->shrines + (size_t)i * TFOG_SHRINE_REC;
-        if (r[12] > 2 || (r[14] != TFOG_NO_TOWER && r[14] >= t->ntowers)) return "a shrine record is out of range";
+        if (r[12] > 2 || (r[14] != TFOG_NO_TOWER && r[14] >= t->ntowers) || r[15] > TFOG_KIND_CHASM) return "a shrine record is out of range";
     }
     for (size_t i = 0; i < TFOG_NCELLS; i++)
         if (t->region[i] != TFOG_NO_TOWER && t->region[i] >= t->ntowers) return "a region cell names no tower";
@@ -187,7 +191,7 @@ static inline int tfog_table_find(const tfog_table *t, uint64_t key, tfog_tile *
 }
 static inline tfog_shrine tfog_shrine_at(const tfog_table *t, uint32_t i) {
     const uint8_t *r = t->shrines + (size_t)i * TFOG_SHRINE_REC;
-    return (tfog_shrine){tfog_u32(r), tfog_f32(r + 4), tfog_f32(r + 8), r[12], r[13], r[14]};
+    return (tfog_shrine){tfog_u32(r), tfog_f32(r + 4), tfog_f32(r + 8), r[12], r[13], r[14], r[15]};
 }
 static inline tfog_tower tfog_tower_at(const tfog_table *t, uint32_t i) {
     const uint8_t *r = t->towers + (size_t)i * TFOG_TOWER_REC;
@@ -212,10 +216,11 @@ static inline void tfog_shares(const tfog_table *t, const uint8_t *surface, doub
     }
     for (uint32_t r = 0; r < t->ntowers; r++) share[r] = land[r] ? (double)vis[r] / land[r] : 0;
 }
-/* 1 when a cell of the shrine's layer within TFOG_SHRINE_NEAR m of it is > 0, or its region is at pct % (pct > 0). */
+/* 1 when the place's region is at pct % (pct > 0), or, for a shrine, a cell of its layer within TFOG_SHRINE_NEAR m of
+   it is > 0. */
 static inline int tfog_shrine_revealed(const uint8_t *grids, const tfog_shrine *s, const double *share, int pct) {
     if (pct > 0 && s->tower != TFOG_NO_TOWER && share[s->tower] * 100 >= pct) return 1;
-    if (!isfinite(s->x) || !isfinite(s->z) || s->layer < 0 || s->layer > 2) return 0;
+    if (s->kind != TFOG_KIND_SHRINE || !isfinite(s->x) || !isfinite(s->z) || s->layer < 0 || s->layer > 2) return 0;
     const uint8_t *g = grids + (size_t)s->layer * TFOG_NCELLS;
     float cx = (s->x - TFOG_X0) / TFOG_CELL, cz = (s->z - TFOG_Z0) / TFOG_CELL, reach = (float)TFOG_SHRINE_NEAR / TFOG_CELL;
     int i0 = (int)floorf(cx - reach), i1 = (int)ceilf(cx + reach), j0 = (int)floorf(cz - reach), j1 = (int)ceilf(cz + reach);
@@ -224,6 +229,47 @@ static inline int tfog_shrine_revealed(const uint8_t *grids, const tfog_shrine *
         if (dx * dx + dz * dz <= (float)TFOG_SHRINE_NEAR * TFOG_SHRINE_NEAR && g[(size_t)j * TFOG_GW + i]) return 1;
     }
     return 0;
+}
+/* Place lookup: (hash, record) pairs of the first min(count, cap) records, sorted by hash; a repeated hash keeps its
+   first record. Returns the pairs kept. */
+typedef struct { uint32_t hash, index; } tfog_index_ent;
+static inline uint32_t tfog_index_build(const tfog_table *t, tfog_index_ent *ix, uint32_t cap) {
+    uint32_t n = t->nshrines < cap ? t->nshrines : cap, kept = 0;
+    for (uint32_t i = 0; i < n; i++) {   /* insertion sort: stable, so the first record of a hash stays first */
+        tfog_index_ent e = {tfog_shrine_at(t, i).hash, i};
+        uint32_t j = i;
+        for (; j && ix[j - 1].hash > e.hash; j--) ix[j] = ix[j - 1];
+        ix[j] = e;
+    }
+    for (uint32_t i = 0; i < n; i++) if (!kept || ix[kept - 1].hash != ix[i].hash) ix[kept++] = ix[i];
+    return kept;
+}
+/* the record of hash, or -1 */
+static inline int tfog_index_find(const tfog_index_ent *ix, uint32_t n, uint32_t hash) {
+    uint32_t lo = 0, hi = n;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (ix[mid].hash == hash) return (int)ix[mid].index;
+        if (ix[mid].hash < hash) lo = mid + 1; else hi = mid;
+    }
+    return -1;
+}
+/* The places a map icon query may show: the shrine icons' query (site 0) shrines only, the cave icons' two queries
+   (site 1) caves and chasms only. */
+static inline int tfog_site_takes(int site, int kind) {
+    return site ? kind == TFOG_KIND_CAVE || kind == TFOG_KIND_CHASM : kind == TFOG_KIND_SHRINE;
+}
+/* A map icon's root pane alpha byte: [[[entry + 8] + 0x20] + 0x18] + 0x59, the links the shrine and cave icon loops
+   write it through; NULL when a link is 0, or when vt is not 0 and the icon widget's vtable is not vt. */
+static inline uint8_t *tfog_icon_alpha(uint64_t entry, uint64_t vt) {
+    uint64_t w = 0, v = 0, p = 0, pane = 0;
+    if (entry) memcpy(&w, (const void *)(entry + 8), 8);
+    if (!w) return NULL;
+    if (vt) { memcpy(&v, (const void *)w, 8); if (v != vt) return NULL; }
+    memcpy(&p, (const void *)(w + 0x20), 8);
+    if (!p) return NULL;
+    memcpy(&pane, (const void *)(p + 0x18), 8);
+    return pane ? (uint8_t *)(pane + 0x59) : NULL;
 }
 /* name + " NN%" in UTF-16 (at most TFOG_TEXT_CAP units, no terminator counted); the name alone when it does not fit. */
 static inline int tfog_text_suffix(const uint16_t *name, int len, int pct, uint16_t *out, int cap) {

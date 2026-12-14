@@ -1,5 +1,6 @@
 /* games/totk/third_party/d2r_gfx/gfx/nvn/include/totk_fog_core.h: grid paint and sample, footprint.sav parse, fog table, shares and shrine
-   reveal, the tower text suffix, the grid file and the slot order (load, save, epochs). Synthetic data only. */
+   reveal, place kinds, the place index, the icon sites and alpha chain, the tower text suffix, the grid file and the slot
+   order (load, save, epochs). Synthetic data only. */
 #include "../games/totk/third_party/d2r_gfx/gfx/nvn/include/totk_fog_core.h"
 #include <stdio.h>
 #include <sys/stat.h>
@@ -108,7 +109,9 @@ int main(void) {
     put64(tb + 80, 100); CHECK(tfog_table_parse(&t, tb, tn)); put64(tb + 80, 5);   /* unsorted */
     tb[tn - 1] = 3; CHECK(tfog_table_parse(&t, tb, tn)); tb[tn - 1] = 255;          /* region names no tower */
     tb[0] = 'X'; CHECK(tfog_table_parse(&t, tb, tn)); tb[0] = 'T';
-    CHECK(!tfog_table_parse(&t, tb, tn));
+    tb[80 + 3 * 16 + 15] = TFOG_KIND_CHASM; CHECK(!tfog_table_parse(&t, tb, tn) && tfog_shrine_at(&t, 0).kind == TFOG_KIND_CHASM);   /* place kind */
+    tb[80 + 3 * 16 + 15] = 3; CHECK(tfog_table_parse(&t, tb, tn)); tb[80 + 3 * 16 + 15] = 0;
+    CHECK(!tfog_table_parse(&t, tb, tn) && tfog_shrine_at(&t, 0).kind == TFOG_KIND_SHRINE);
 
     /* shares and shrine reveal */
     static uint8_t grids[3][TFOG_NCELLS];
@@ -118,7 +121,7 @@ int main(void) {
     for (int j = 0; j < 7; j++) for (int i = 0; i < 10; i++) grids[1][(size_t)(5000 / 16 + j) * TFOG_GW + 6000 / 16 + i] = 200;
     tfog_shares(&t, grids[1], share);
     CHECK(fabs(share[0] - 0.7) < 1e-9);
-    tfog_shrine near = {1, 2000, 2000, 1, 0, 255};
+    tfog_shrine near = {1, 2000, 2000, 1, 0, 255, TFOG_KIND_SHRINE};
     CHECK(!tfog_shrine_revealed(&grids[0][0], &near, share, 65));
     *cell(grids[1], 2020, 2000) = 1;                                /* 20 m away, other layer first */
     CHECK(tfog_shrine_revealed(&grids[0][0], &near, share, 65));
@@ -128,6 +131,48 @@ int main(void) {
     CHECK(!tfog_shrine_revealed(&grids[0][0], &near, share, 65));   /* 40 m: too far */
     near.tower = 0;
     CHECK(tfog_shrine_revealed(&grids[0][0], &near, share, 65) && !tfog_shrine_revealed(&grids[0][0], &near, share, 71) && !tfog_shrine_revealed(&grids[0][0], &near, share, 0));
+    /* caves and chasms: the region only, never the near rule */
+    tfog_shrine cave = {2, 2000, 2000, 1, 0, 255, TFOG_KIND_CAVE};
+    *cell(grids[1], 2020, 2000) = 255;                              /* 20 m away: a shrine there shows */
+    near.tower = 255;
+    CHECK(tfog_shrine_revealed(&grids[0][0], &near, share, 65) && !tfog_shrine_revealed(&grids[0][0], &cave, share, 65));
+    cave.tower = 0;
+    CHECK(tfog_shrine_revealed(&grids[0][0], &cave, share, 65) && !tfog_shrine_revealed(&grids[0][0], &cave, share, 71) && !tfog_shrine_revealed(&grids[0][0], &cave, share, 0));
+    cave.kind = TFOG_KIND_CHASM;
+    CHECK(tfog_shrine_revealed(&grids[0][0], &cave, share, 65) && !tfog_shrine_revealed(&grids[0][0], &cave, share, 0));
+    *cell(grids[1], 2020, 2000) = 0;
+
+    /* place index: 320 records with falling hashes; a chasm at record 300; record 310 repeats record 5's hash */
+    static uint8_t recs[320 * TFOG_SHRINE_REC];
+    for (uint32_t i = 0; i < 320; i++) { put32(recs + 16 * i, 0x80000000u - 3 * i); recs[16 * i + 15] = i < 152 ? TFOG_KIND_SHRINE : TFOG_KIND_CAVE; }
+    recs[16 * 300 + 15] = TFOG_KIND_CHASM;
+    put32(recs + 16 * 310, 0x80000000u - 3 * 5);
+    tfog_table pt = {.nshrines = 320, .shrines = recs};
+    static tfog_index_ent ix[512];
+    uint32_t nix = tfog_index_build(&pt, ix, 512);
+    CHECK(nix == 319);
+    for (uint32_t i = 1; i < nix; i++) CHECK(ix[i - 1].hash < ix[i].hash);
+    CHECK(tfog_index_find(ix, nix, 0x80000000u - 3 * 300) == 300 && tfog_shrine_at(&pt, 300).kind == TFOG_KIND_CHASM);
+    CHECK(tfog_index_find(ix, nix, 0x80000000u - 3 * 5) == 5);       /* a repeated hash keeps its first record */
+    CHECK(tfog_index_find(ix, nix, 0x80000000u) == 0 && tfog_index_find(ix, nix, 0x80000000u - 3 * 319) == 319);
+    CHECK(tfog_index_find(ix, nix, 0x80000000u - 1) == -1 && tfog_index_find(ix, nix, 0) == -1 && tfog_index_find(ix, 0, 0x80000000u) == -1);
+    nix = tfog_index_build(&pt, ix, 256);                            /* past the bound: not found */
+    CHECK(nix == 256 && tfog_index_find(ix, nix, 0x80000000u - 3 * 300) == -1 && tfog_index_find(ix, nix, 0x80000000u - 3 * 255) == 255);
+
+    /* icon sites: the shrine icons' query takes shrines, the cave icons' queries caves and chasms */
+    CHECK(tfog_site_takes(0, TFOG_KIND_SHRINE) && !tfog_site_takes(0, TFOG_KIND_CAVE) && !tfog_site_takes(0, TFOG_KIND_CHASM));
+    CHECK(!tfog_site_takes(1, TFOG_KIND_SHRINE) && tfog_site_takes(1, TFOG_KIND_CAVE) && tfog_site_takes(1, TFOG_KIND_CHASM));
+
+    /* icon alpha: [[[entry + 8] + 0x20] + 0x18] + 0x59; any missing link or another vtable gives NULL */
+    static uint64_t entry[5], widget[8], layout[4];
+    static uint8_t pane[0x60];
+    const uint64_t vt = 0x1000;
+    entry[1] = (uint64_t)(uintptr_t)widget; widget[0] = vt; widget[4] = (uint64_t)(uintptr_t)layout; layout[3] = (uint64_t)(uintptr_t)pane;
+    const uint64_t e = (uint64_t)(uintptr_t)entry;
+    CHECK(tfog_icon_alpha(e, 0) == pane + 0x59 && tfog_icon_alpha(e, vt) == pane + 0x59 && !tfog_icon_alpha(e, vt + 8));
+    layout[3] = 0; CHECK(!tfog_icon_alpha(e, 0)); layout[3] = (uint64_t)(uintptr_t)pane;
+    widget[4] = 0; CHECK(!tfog_icon_alpha(e, 0)); widget[4] = (uint64_t)(uintptr_t)layout;
+    entry[1] = 0; CHECK(!tfog_icon_alpha(e, 0) && !tfog_icon_alpha(0, 0));
 
     /* tower text */
     uint16_t name[48], out[48];
