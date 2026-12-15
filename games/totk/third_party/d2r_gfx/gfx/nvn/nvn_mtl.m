@@ -1885,7 +1885,7 @@ static uint64_t g_sub_serial;   // 第几次提交（并行预编「每次提交
    level for its idle threshold: texture copies (pkg_evict_sweep), the re-upload recycle pool (reup_trim), upload staging
    and upload allocators (up_trim), main command allocators (mtl_sub_begin) and argument arenas (arena_trim). The trims run
    on the submit thread at submission end (memgov_submit_end), so they run only while the game submits. TOTK_MEMGOV=0 turns
-   the governor off. Render-target storage and the c1 banks are not trimmed. */
+   the governor off. Render-target storage has its own byte budget (stor_budget_pass); the c1 banks are not trimmed. */
 #include "totk_mem_gov.h"
 static memgov_t g_mg;   // replay thread only
 static _Atomic int g_mg_src, g_mg_force; static _Atomic uint64_t g_mg_src_ns;   // the pressure source's level and its time; the flag's level
@@ -4325,10 +4325,11 @@ static int ser_unaffected(uint64_t from, uint64_t to, uint64_t serial) {
    same texel size gets a texture view on it, and a usage the base lacks recreates the base with the union (content
    copied on the GPU timeline). An entry keeps its content while any serial holds it and for STOR_IDLE_SUBMITS
    submissions after the last holder left (previous-frame buffers are re-initialised every frame), and is dropped
-   when its memory pool is finalised. TOTK_TEX_SHARE=0 restores one texture per serial. */
+   when its memory pool is finalised. Tears of the Kingdom NS2 on the Mac drops entries nobody holds earlier when they
+   exceed a byte budget (stor_budget_pass). TOTK_TEX_SHARE=0 restores one texture per serial. */
 int nvn_fmt_bpb(int format, int *bw, int *bh);
 typedef struct { uint64_t mem, size; uint32_t w, h, d, levels, target, samples, bpb, depth_fmt; } stor_key;   // 48 bytes, no padding
-typedef struct { stor_key k; void *tex, *views; uint64_t idle_fence; uint64_t *ser; int nser, cser; uint64_t acq; } stor_ent;      // tex: CFBridgingRetain'ed base texture; ser: serials holding it or a view on it; acq: when the game last made a texture of it (g_stor_acq_seq)
+typedef struct { stor_key k; void *tex, *views; uint64_t idle_fence; uint64_t *ser; int nser, cser; uint64_t acq; uint64_t bytes; int resv; } stor_ent;      // tex: CFBridgingRetain'ed base texture; ser: serials holding it or a view on it; acq: when the game last made a texture of it (g_stor_acq_seq); bytes, resv: the budget's (STOR_BUDGET): Metal size, handed out and no serial registered yet
 static nvn_hmap g_by_storage = {.klen = sizeof(stor_key)};   // stor_key -> stor_ent *
 static nvn_hmap g_stor_of_obj = {.klen = 8};                  // base texture / view pointer -> stor_ent *
 static uint64_t g_stor_entries, g_stor_shared, g_stor_viewed, g_stor_recreated, g_stor_swept, g_stor_dropped;
@@ -4341,6 +4342,11 @@ static uint64_t g_stor_again[6];   // entries taken again after nobody held them
    registry lock requests a pass split; the caller ends the pass outside that lock and retries. */
 static int g_tex_preparing, g_tex_prepare_split;
 #define STOR_IDLE_SUBMITS 600
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+#define STOR_BUDGET 1   /* Tears of the Kingdom NS2 on the Mac: storage nobody holds has a byte budget (stor_budget_pass) */
+#else
+#define STOR_BUDGET 0
+#endif
 static int stor_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("TOTK_TEX_SHARE"); on = !e || atoi(e); } return on; }
 static int stor_key_of(const tex_t *t, stor_key *k) {
     if (!t->mem || !t->L.size) return 0;
@@ -4356,6 +4362,7 @@ static inline uint64_t obj_key(id o) { return (uint64_t)(uintptr_t)(__bridge voi
    object, which the caller must only unref (the entry keeps it resident); a dropped view leaves the object table. */
 static void stor_ref_locked(id o, uint64_t serial) {
     uint64_t ok = obj_key(o); stor_ent *e = nvn_hm_get(&g_stor_of_obj, &ok); if (!e) return;
+    if (STOR_BUDGET) e->resv = 0;   // registered: the budget may judge it again once nobody holds it
     for (int i = 0; i < e->nser; i++) if (e->ser[i] == serial) return;
     if (e->nser == e->cser) { e->cser = e->cser ? e->cser * 2 : 4; e->ser = realloc(e->ser, (size_t)e->cser * sizeof *e->ser); if (!e->ser) MDIE("storage serial list"); }
     e->ser[e->nser++] = serial;
@@ -5636,6 +5643,7 @@ static id<MTLTexture> stor_recreate(const stor_key *k, id<MTLTexture> expected, 
     id<MTLTexture> nt = [g_dev newTextureWithDescriptor:d];
     if (!nt) { RED_ONCE(120, "storage-shared texture recreate failed %lux%lu format %lu usage %#lx", (unsigned long)base.width, (unsigned long)base.height, (unsigned long)base.pixelFormat, (unsigned long)usage); return nil; }
     res_add(nt);
+    const uint64_t nt_bytes = STOR_BUDGET ? (uint64_t)nt.allocatedSize : 0;
     if (base.sampleCount <= 1) {
         id<MTL4ComputeCommandEncoder> b = blit();
         NSUInteger slices = base.textureType == MTLTextureType3D ? 1 : base.arrayLength * (base.textureType == MTLTextureTypeCube || base.textureType == MTLTextureTypeCubeArray ? 6 : 1);
@@ -5652,6 +5660,7 @@ static id<MTLTexture> stor_recreate(const stor_key *k, id<MTLTexture> expected, 
     uint64_t bk = (uint64_t)(uintptr_t)e->tex; nvn_hm_del(&g_stor_of_obj, &bk);
     defer_obj_release(base); CFRelease(e->tex);
     e->tex = (void *)CFBridgingRetain(nt); bk = (uint64_t)(uintptr_t)e->tex; nvn_hm_put(&g_stor_of_obj, &bk, e);
+    if (STOR_BUDGET) e->bytes = nt_bytes;
     uint64_t n = ++g_stor_recreated;
     pthread_mutex_unlock(&g_smu);
     if (n <= 8) MLOG("storage-shared texture recreated with usage %#lx (%lux%lu format %lu, %llu so far)", (unsigned long)usage, (unsigned long)base.width, (unsigned long)base.height, (unsigned long)base.pixelFormat, (unsigned long long)n);
@@ -5722,6 +5731,7 @@ static id<MTLTexture> stor_acquire(const tex_t *t, MTLTextureDescriptor *d) {
         if (!back) { pthread_mutex_unlock(&g_smu); return nil; }   /* the caller creates the texture and publishes it as the storage's owner */
     }
     e->acq = ++g_stor_acq_seq;
+    if (STOR_BUDGET) e->resv = 1;   // handed out: the budget keeps it until a serial registers (stor_ref_locked); game threads make textures too
     MTLTextureUsage want = base.usage | d.usage | (pfv ? MTLTextureUsagePixelFormatView : 0);
     if (want == base.usage && pf == base.pixelFormat) { g_stor_shared++; pthread_mutex_unlock(&g_smu); goto logged; }
     pthread_mutex_unlock(&g_smu);
@@ -5740,9 +5750,45 @@ logged:
     { static uint64_t logged; if (logged++ < 6) MLOG("texture serial %llu shares storage %p (%ux%ux%u lv%u target %d format %lu%s) with an earlier serial", (unsigned long long)t->serial, (void *)t->mem, t->d.width, t->d.height, t->d.depth, t->d.levels, t->d.target, (unsigned long)pf, pf == ((id<MTLTexture>)base).parentTexture.pixelFormat || !((id<MTLTexture>)base).parentTexture ? "" : " via a format view"); }
     return base;
 }
+#if STOR_BUDGET
+/* Layouts the storage budget dropped (stor_budget_pass), by key: the submission of the drop and how long nobody had held the
+   entry then (fence << 20 | idle). A texture made again at such a key is counted by its whole time without a holder: up to
+   STOR_IDLE_SUBMITS the age rule would have kept the old texture with its content. A finalised pool takes its keys along
+   (stor_drop_range). g_smu. */
+uint64_t mtl_present_count(void);
+static nvn_hmap g_stor_gone = {.klen = sizeof(stor_key)};
+static uint64_t g_storb_remade[4], g_storb_gone_cleared, g_storb_remade_logged;
+static void stor_gone_note(const stor_ent *e, uint64_t fence) {
+    if (g_stor_gone.n >= 8192) { free(g_stor_gone.keys); free(g_stor_gone.vals); nvn_hm_init(&g_stor_gone, sizeof(stor_key)); g_storb_gone_cleared++; }
+    const uint64_t idle = fence > e->idle_fence ? fence - e->idle_fence : 0;
+    nvn_hm_put(&g_stor_gone, &e->k, (void *)(uintptr_t)(fence << 20 | (idle < 0xFFFFF ? idle : 0xFFFFF)));
+}
+static void stor_gone_remade(const stor_key *k) {
+    void *v = nvn_hm_del(&g_stor_gone, k); if (!v) return;
+    const uint64_t p = (uint64_t)(uintptr_t)v, total = (p & 0xFFFFF) + (g_fence > (p >> 20) ? g_fence - (p >> 20) : 0);
+    const int b = total <= 64 ? 0 : total <= 256 ? 1 : total <= STOR_IDLE_SUBMITS ? 2 : 3;
+    g_storb_remade[b]++;
+    if (b < 3 && g_storb_remade_logged < 8) { g_storb_remade_logged++;
+        MLOG("[storage-budget] frame %llu: a layout the budget dropped is made again %llu submissions after its last holder left (%ux%ux%u lv%u, %u bytes a texel, depth format %u, samples %u, %llu KiB guest)",
+             (unsigned long long)mtl_present_count(), (unsigned long long)total, k->w, k->h, k->d, k->levels, k->bpb, k->depth_fmt, k->samples, (unsigned long long)(k->size >> 10)); }
+}
+static void stor_gone_drop_range(uint64_t lo, uint64_t hi) {
+    stor_key *gone = NULL; int n = 0, cap = 0;
+    for (uint32_t i = 0; i < g_stor_gone.cap; i++) {
+        if (!g_stor_gone.vals[i]) continue;
+        stor_key k; memcpy(&k, g_stor_gone.keys + (size_t)i * sizeof k, sizeof k);
+        if (k.mem < lo || k.mem >= hi) continue;
+        if (n == cap) { cap = cap ? cap * 2 : 16; gone = realloc(gone, (size_t)cap * sizeof *gone); if (!gone) MDIE("storage budget keys"); }
+        gone[n++] = k;
+    }
+    for (int i = 0; i < n; i++) nvn_hm_del(&g_stor_gone, &gone[i]);
+    free(gone);
+}
+#endif
 /* Registers a texture just created for t as the owner of its storage (unless one appeared meanwhile). */
 static void stor_publish(const tex_t *t, id<MTLTexture> mt) {
     stor_key k; if (!stor_on() || !stor_key_of(t, &k)) return;
+    const uint64_t bytes = STOR_BUDGET ? (uint64_t)mt.allocatedSize : 0;
     pthread_mutex_lock(&g_smu);
     if (!nvn_hm_get(&g_by_storage, &k)) {
         static uint64_t near;   // diagnostic: another layout already lives at this storage (first 12): on hardware the two descriptors read the same bytes
@@ -5752,7 +5798,11 @@ static void stor_publish(const tex_t *t, id<MTLTexture> mt) {
                      k.w, k.h, k.d, k.levels, k.target, k.samples, k.bpb, k.depth_fmt, o->k.w, o->k.h, o->k.d, o->k.levels, o->k.target, o->k.samples, o->k.bpb, o->k.depth_fmt, t->d.format); break; } }
         stor_ent *e = calloc(1, sizeof *e); if (!e) MDIE("storage entry");
         e->k = k; e->tex = (void *)CFBridgingRetain(mt); e->idle_fence = g_fence; e->acq = ++g_stor_acq_seq;
+        e->bytes = bytes; e->resv = STOR_BUDGET;   // the caller's serial_put registers it next
         nvn_hm_put(&g_by_storage, &e->k, e); uint64_t ok = obj_key(mt); nvn_hm_put(&g_stor_of_obj, &ok, e); g_stor_entries++;
+#if STOR_BUDGET
+        stor_gone_remade(&k);
+#endif
     }
     pthread_mutex_unlock(&g_smu);
 }
@@ -5770,9 +5820,67 @@ static void stor_collect_drop(int (^pick)(const stor_ent *), uint64_t *counter) 
     pthread_mutex_unlock(&g_smu);
     free(gone);
 }
+#if STOR_BUDGET
+/* Tears of the Kingdom NS2 on the Mac: when the storage entries nobody holds exceed TOTK_STOR_IDLE_MB (default 256 MiB; "off"
+   keeps the age rule only), the ones whose whole guest range layouts the game made later and still holds cover are
+   dropped, oldest idle first (totk_stor_budget.h). In a dragon fight each dynamic-resolution change left 1.4-2.4 GB of such
+   storage for ~600 submissions. The drop is the age rule's (stor_drop_locked). Not dropped: entries handed out and not yet
+   registered (resv), and entries a detached entry shares the key with (its take-back starts from this entry in
+   stor_acquire). Runs at most every 8 submissions, under g_smu. */
+#include "totk_stor_budget.h"
+#define STORB_MIN_IDLE 16   // a texture made again every frame comes back within a few submissions
+static uint64_t g_storb_passes, g_storb_over, g_storb_n, g_storb_bytes;
+static storb_result g_storb_last;
+static int64_t stor_budget_mb(void) {
+    static int64_t mb; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("TOTK_STOR_IDLE_MB"); char *end = NULL;
+        long long v = e && *e && strcmp(e, "off") ? strtoll(e, &end, 10) : 0;
+        mb = !e || !*e ? 256 : !strcmp(e, "off") ? -1 : *end || v < 0 ? 256 : v;
+        if (mb < 0) MLOG("[storage-budget] off (TOTK_STOR_IDLE_MB=off): storage nobody holds goes after %d submissions", STOR_IDLE_SUBMITS);
+        else MLOG("[storage-budget] storage nobody holds: budget %lld MiB (TOTK_STOR_IDLE_MB%s)", (long long)mb, e && *e && (*end || v < 0) ? " ignored: a number of MiB or off" : "");
+    });
+    return mb;
+}
+static void stor_budget_pass(uint64_t fence, uint64_t idle) {
+    static uint64_t last;
+    const int64_t mb = stor_budget_mb();
+    if (mb < 0 || idle <= ((uint64_t)mb << 20) || fence < last + 8) return;
+    last = fence;
+    const uint64_t budget = (uint64_t)mb << 20;
+    pthread_mutex_lock(&g_smu);
+    const size_t cap = g_by_storage.cap ? g_by_storage.cap : 1;
+    storb_ent *a = malloc(cap * sizeof *a); void **picks = malloc(cap * sizeof *picks);
+    if (!a || !picks) MDIE("storage budget");
+    int n = 0;
+    for (uint32_t i = 0; i < g_by_storage.cap; i++) {
+        stor_ent *e = g_by_storage.vals[i]; if (!e) continue;
+        int keep = e->resv;
+        for (int d = 0; !keep && !e->nser && d < g_stor_ndet; d++) keep = !memcmp(&g_stor_det[d]->k, &e->k, sizeof e->k);
+        a[n++] = (storb_ent){ .lo = e->k.mem, .hi = e->k.mem + e->k.size, .acq = e->acq, .idle_fence = e->idle_fence, .bytes = e->bytes, .held = e->nser > 0, .keep = keep, .ref = e };
+    }
+    storb_result r; const int np = storb_pick(a, n, fence, budget, STORB_MIN_IDLE, picks, &r);
+    for (int i = 0; i < np; i++) { stor_ent *e = picks[i]; stor_gone_note(e, fence); stor_drop_locked(e); }
+    const uint64_t pass = ++g_storb_passes; g_storb_n += (uint64_t)np; g_storb_bytes += r.picked; g_storb_last = r;
+    if (r.idle - r.picked > budget) g_storb_over++;   // what is left over the budget is young, uncovered or kept
+    pthread_mutex_unlock(&g_smu);
+    free(a); free(picks);
+    if (pass <= 8) MLOG("[storage-budget] frame %llu, pass %llu: nobody holds %llu MiB (budget %lld MiB); dropped %d entries / %llu MiB that newer held layouts cover; kept %llu MiB young, %llu MiB uncovered, %llu MiB handed out or with a detached twin",
+                        (unsigned long long)mtl_present_count(), (unsigned long long)pass, (unsigned long long)(r.idle >> 20), (long long)mb, np, (unsigned long long)(r.picked >> 20),
+                        (unsigned long long)(r.young >> 20), (unsigned long long)(r.uncovered >> 20), (unsigned long long)(r.kept >> 20));
+}
+#endif
 static void stor_sweep(uint64_t fence) {
+#if STOR_BUDGET
+    __block uint64_t idle = 0;   // bytes nobody holds after the age rule (stor_budget_pass)
+    stor_collect_drop(^int(const stor_ent *e) { int drop = !e->nser && fence > e->idle_fence + STOR_IDLE_SUBMITS; if (!drop && !e->nser) idle += e->bytes; return drop; }, &g_stor_swept);
+#else
     stor_collect_drop(^int(const stor_ent *e) { return !e->nser && fence > e->idle_fence + STOR_IDLE_SUBMITS; }, &g_stor_swept);
+#endif
     stor_det_sweep(^int(const stor_ent *e) { return !e->nser && fence > e->idle_fence + STOR_IDLE_SUBMITS; }, &g_stor_swept);
+#if STOR_BUDGET
+    stor_budget_pass(fence, idle);
+#endif
 }
 /* Opt-in exact ownership inventory for GPU memory failures. A memory total
    cannot distinguish live guest storage from the no-holder retention window.
@@ -5824,6 +5932,13 @@ static void stor_memory_report(uint64_t frame) {
     MLOG("[storage] entries taken again after nobody held them, by submissions idle: 0-1 %llu, 2-4 %llu, 5-16 %llu, 17-64 %llu, 65-256 %llu, more %llu; a migration released %llu idle entries",
          (unsigned long long)g_stor_again[0], (unsigned long long)g_stor_again[1], (unsigned long long)g_stor_again[2], (unsigned long long)g_stor_again[3],
          (unsigned long long)g_stor_again[4], (unsigned long long)g_stor_again[5], (unsigned long long)g_alias_migrate_released);
+#if STOR_BUDGET
+    { const storb_result l = g_storb_last;
+      MLOG("[storage-budget] budget %lld MiB: %llu passes (%llu left more than the budget), dropped %llu entries / %llu MiB; made again after a drop, by submissions without a holder: 0-64 %llu, 65-256 %llu, 257-%d %llu, more %llu (key list cleared %llu times); last pass: nobody held %llu MiB = young %llu + uncovered %llu + handed out or detached twin %llu + covered %llu MiB",
+           (long long)stor_budget_mb(), (unsigned long long)g_storb_passes, (unsigned long long)g_storb_over, (unsigned long long)g_storb_n, (unsigned long long)(g_storb_bytes >> 20),
+           (unsigned long long)g_storb_remade[0], (unsigned long long)g_storb_remade[1], STOR_IDLE_SUBMITS, (unsigned long long)g_storb_remade[2], (unsigned long long)g_storb_remade[3], (unsigned long long)g_storb_gone_cleared,
+           (unsigned long long)(l.idle >> 20), (unsigned long long)(l.young >> 20), (unsigned long long)(l.uncovered >> 20), (unsigned long long)(l.kept >> 20), (unsigned long long)(l.covered >> 20)); }
+#endif
     totk_texture_lifetime_flush();
     static int init; static const char *path;
     if (!init) { init = 1; path = getenv("OOT_STORAGE_MEMORY_FILE"); }
@@ -5868,6 +5983,9 @@ static void stor_memory_report(uint64_t frame) {
 static void stor_drop_range(uintptr_t lo, uintptr_t hi) {
     stor_collect_drop(^int(const stor_ent *e) { return e->k.mem >= lo && e->k.mem < hi; }, &g_stor_dropped);
     stor_det_sweep(^int(const stor_ent *e) { return e->k.mem >= lo && e->k.mem < hi; }, &g_stor_dropped);
+#if STOR_BUDGET
+    pthread_mutex_lock(&g_smu); stor_gone_drop_range(lo, hi); pthread_mutex_unlock(&g_smu);
+#endif
 }
 /* Storage diagnostic accounting (g_smu held). */
 typedef struct {

@@ -7,7 +7,10 @@
 - Pipeline archives: the start-up warm-up keeps every archive file it opens; when it ends, par_close_all closes them all
   and starts the open-file limit (totk_pipeline_archive.h). The packaging tool keeps its files.
 - Memory governor (totk_mem_gov.h, nvn_mtl.m, GAME_TOTK2 on the Mac only): the level controller runs in tests/test_mem_gov.c;
-  the source checks below pin where each cache trim takes its level."""
+  the source checks below pin where each cache trim takes its level.
+- Storage budget (totk_stor_budget.h, nvn_mtl.m stor_budget_pass, GAME_TOTK2 on the Mac only): render-target storage nobody
+  holds over TOTK_STOR_IDLE_MB goes early when newer held layouts cover its guest range; the picker runs in
+  tests/test_stor_budget.c, and the age rule of every build stays as it was."""
 import re
 import subprocess
 import tempfile
@@ -89,6 +92,55 @@ class StorageAge(unittest.TestCase):
         row_end = report[report.index('id<MTLHeap> heap = texture.heap;'):]
         self.assertIn('"\\t%llu\\t%llu\\t%llu\\t%llu\\n"', row_end)
         self.assertIn('(unsigned long long)(g_stor_acq_seq - e->acq));', row_end)
+
+
+class StorageBudget(unittest.TestCase):
+    src = (NVN / 'nvn_mtl.m').read_text()
+    age = '!e->nser && fence > e->idle_fence + STOR_IDLE_SUBMITS'
+
+    def test_the_picker(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / 'stor_budget'
+            subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
+                            '-fno-sanitize-recover=all', str(ROOT / 'tests/test_stor_budget.c'), '-o', str(exe)], check=True)
+            run = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn('stor_budget: ok', run.stdout)
+
+    def test_only_the_tk2_mac_build_has_the_budget(self):
+        self.assertIn('#define STOR_IDLE_SUBMITS 600\n#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE\n#define STOR_BUDGET 1', self.src)
+        self.assertIn('#else\n#define STOR_BUDGET 0\n#endif\n', self.src)
+        sweep = body(self.src, 'static void stor_sweep(uint64_t fence) {')
+        other = sweep[sweep.index('#else\n'):sweep.index('#endif\n')]   # every other build: the age rule only, as before
+        self.assertIn('stor_collect_drop(^int(const stor_ent *e) { return ' + self.age + '; }, &g_stor_swept);', other)
+        self.assertEqual(sweep.count(self.age), 3)   # both age passes keep their predicate
+        self.assertTrue(sweep.rstrip().endswith('#if STOR_BUDGET\n    stor_budget_pass(fence, idle);\n#endif'))
+        for head in ('static void stor_budget_pass(', 'static void stor_gone_note(', 'static void stor_gone_remade(', 'static void stor_gone_drop_range('):
+            start = self.src.index(head)
+            self.assertEqual(self.src.rindex('#if STOR_BUDGET\n', 0, start) > self.src.rindex('#endif', 0, start), True, head)
+
+    def test_the_pass_drops_through_the_age_rules_drop(self):
+        p = body(self.src, 'static void stor_budget_pass(uint64_t fence, uint64_t idle) {')
+        self.assertIn('fence < last + 8) return;', p)
+        self.assertLess(p.index('pthread_mutex_lock(&g_smu);'), p.index('storb_pick('))
+        self.assertIn('stor_gone_note(e, fence); stor_drop_locked(e);', p)
+        self.assertLess(p.index('stor_drop_locked(e);'), p.index('pthread_mutex_unlock(&g_smu);'))
+        self.assertIn('int keep = e->resv;', p)
+        self.assertIn('keep = !memcmp(&g_stor_det[d]->k, &e->k, sizeof e->k);', p)   # its detached twin is taken back from it
+        self.assertIn('.held = e->nser > 0', p)
+
+    def test_the_entry_size_and_the_hand_out_window(self):
+        publish = body(self.src, 'static void stor_publish(const tex_t *t, id<MTLTexture> mt) {')
+        self.assertIn('e->bytes = bytes; e->resv = STOR_BUDGET;', publish)
+        recreate = body(self.src, 'static id<MTLTexture> stor_recreate(const stor_key *k, id<MTLTexture> expected, MTLTextureUsage usage) {')
+        self.assertIn('if (STOR_BUDGET) e->bytes = nt_bytes;', recreate)
+        acquire = body(self.src, 'static id<MTLTexture> stor_acquire(const tex_t *t, MTLTextureDescriptor *d) {')
+        self.assertLess(acquire.index('stor_det_take_locked(&k, pf)'), acquire.index('if (STOR_BUDGET) e->resv = 1;'))   # after the take-back
+        ref = body(self.src, 'static void stor_ref_locked(id o, uint64_t serial) {')
+        self.assertIn('if (STOR_BUDGET) e->resv = 0;', ref)
+        self.assertLess(ref.index('e->resv = 0;'), ref.index('if (e->ser[i] == serial) return;'))
+        drop = body(self.src, 'static void stor_drop_range(uintptr_t lo, uintptr_t hi) {')
+        self.assertIn('stor_gone_drop_range(lo, hi);', drop)
 
 
 class MemoryGovernor(unittest.TestCase):
