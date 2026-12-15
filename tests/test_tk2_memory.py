@@ -124,10 +124,13 @@ class StorageBudget(unittest.TestCase):
         self.assertIn('fence < last + 8) return;', p)
         self.assertLess(p.index('pthread_mutex_lock(&g_smu);'), p.index('storb_pick('))
         self.assertIn('stor_gone_note(e, fence); stor_drop_locked(e);', p)
-        self.assertLess(p.index('stor_drop_locked(e);'), p.index('pthread_mutex_unlock(&g_smu);'))
-        self.assertIn('int keep = e->resv;', p)
+        self.assertLess(p.index('stor_drop_locked(e);'), p.rindex('pthread_mutex_unlock(&g_smu);'))
+        self.assertIn('int keep = e->resv > 0;', p)
+        self.assertIn('{ pthread_mutex_unlock(&g_smu); free(a); free(picks); return; }', p)   # no memory: no stop, the next pass tries again
         self.assertIn('keep = !memcmp(&g_stor_det[d]->k, &e->k, sizeof e->k);', p)   # its detached twin is taken back from it
         self.assertIn('.held = e->nser > 0', p)
+        note = body(self.src, 'static void stor_gone_note(const stor_ent *e, uint64_t fence) {')
+        self.assertIn('return stor_gone_total(p, fence) > STOR_IDLE_SUBMITS;', note)   # a full key list drops keys past the age window first
 
     def test_the_entry_size_and_the_hand_out_window(self):
         publish = body(self.src, 'static void stor_publish(const tex_t *t, id<MTLTexture> mt) {')
@@ -135,10 +138,17 @@ class StorageBudget(unittest.TestCase):
         recreate = body(self.src, 'static id<MTLTexture> stor_recreate(const stor_key *k, id<MTLTexture> expected, MTLTextureUsage usage) {')
         self.assertIn('if (STOR_BUDGET) e->bytes = nt_bytes;', recreate)
         acquire = body(self.src, 'static id<MTLTexture> stor_acquire(const tex_t *t, MTLTextureDescriptor *d) {')
-        self.assertLess(acquire.index('stor_det_take_locked(&k, pf)'), acquire.index('if (STOR_BUDGET) e->resv = 1;'))   # after the take-back
+        self.assertLess(acquire.index('stor_det_take_locked(&k, pf)'), acquire.index('if (STOR_BUDGET) e->resv++;'))   # after the take-back
+        # every hand-out is counted; each exit that returns nil after it gives it back
+        tail = acquire[acquire.index('e->resv++;'):]
+        self.assertEqual(tail.count('return nil;'), 3)
+        self.assertIn('if (!base) { stor_unreserve(was); return nil; }', tail)
+        self.assertIn('stor_unreserve(base); return nil; }', tail)
+        self.assertIn('{ stor_unreserve_locked(base); pthread_mutex_unlock(&g_smu); return nil; }', tail)
         ref = body(self.src, 'static void stor_ref_locked(id o, uint64_t serial) {')
-        self.assertIn('if (STOR_BUDGET) e->resv = 0;', ref)
-        self.assertLess(ref.index('e->resv = 0;'), ref.index('if (e->ser[i] == serial) return;'))
+        self.assertIn('if (STOR_BUDGET && e->resv > 0) e->resv--;', ref)
+        self.assertLess(ref.index('e->resv--;'), ref.index('if (e->ser[i] == serial) return;'))
+        self.assertIn('if (e && e->resv > 0) e->resv--;', body(self.src, 'static void stor_unreserve_locked(id o) {'))
         drop = body(self.src, 'static void stor_drop_range(uintptr_t lo, uintptr_t hi) {')
         self.assertIn('stor_gone_drop_range(lo, hi);', drop)
 

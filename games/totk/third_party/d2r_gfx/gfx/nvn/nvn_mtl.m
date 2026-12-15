@@ -4329,7 +4329,7 @@ static int ser_unaffected(uint64_t from, uint64_t to, uint64_t serial) {
    exceed a byte budget (stor_budget_pass). TOTK_TEX_SHARE=0 restores one texture per serial. */
 int nvn_fmt_bpb(int format, int *bw, int *bh);
 typedef struct { uint64_t mem, size; uint32_t w, h, d, levels, target, samples, bpb, depth_fmt; } stor_key;   // 48 bytes, no padding
-typedef struct { stor_key k; void *tex, *views; uint64_t idle_fence; uint64_t *ser; int nser, cser; uint64_t acq; uint64_t bytes; int resv; } stor_ent;      // tex: CFBridgingRetain'ed base texture; ser: serials holding it or a view on it; acq: when the game last made a texture of it (g_stor_acq_seq); bytes, resv: the budget's (STOR_BUDGET): Metal size, handed out and no serial registered yet
+typedef struct { stor_key k; void *tex, *views; uint64_t idle_fence; uint64_t *ser; int nser, cser; uint64_t acq; uint64_t bytes; int resv; } stor_ent;      // tex: CFBridgingRetain'ed base texture; ser: serials holding it or a view on it; acq: when the game last made a texture of it (g_stor_acq_seq); bytes, resv: the budget's (STOR_BUDGET): Metal size, hand-outs no serial has registered yet
 static nvn_hmap g_by_storage = {.klen = sizeof(stor_key)};   // stor_key -> stor_ent *
 static nvn_hmap g_stor_of_obj = {.klen = 8};                  // base texture / view pointer -> stor_ent *
 static uint64_t g_stor_entries, g_stor_shared, g_stor_viewed, g_stor_recreated, g_stor_swept, g_stor_dropped;
@@ -4362,7 +4362,7 @@ static inline uint64_t obj_key(id o) { return (uint64_t)(uintptr_t)(__bridge voi
    object, which the caller must only unref (the entry keeps it resident); a dropped view leaves the object table. */
 static void stor_ref_locked(id o, uint64_t serial) {
     uint64_t ok = obj_key(o); stor_ent *e = nvn_hm_get(&g_stor_of_obj, &ok); if (!e) return;
-    if (STOR_BUDGET) e->resv = 0;   // registered: the budget may judge it again once nobody holds it
+    if (STOR_BUDGET && e->resv > 0) e->resv--;   // one hand-out registered (stor_acquire, stor_publish): the budget judges the entry again when none is left
     for (int i = 0; i < e->nser; i++) if (e->ser[i] == serial) return;
     if (e->nser == e->cser) { e->cser = e->cser ? e->cser * 2 : 4; e->ser = realloc(e->ser, (size_t)e->cser * sizeof *e->ser); if (!e->ser) MDIE("storage serial list"); }
     e->ser[e->nser++] = serial;
@@ -5709,6 +5709,13 @@ static void stor_det_sweep(int (^pick)(const stor_ent *), uint64_t *counter) {
     }
     pthread_mutex_unlock(&g_smu);
 }
+/* g_smu held: a hand-out of o (stor_acquire) that no serial will register. */
+static void stor_unreserve_locked(id o) {
+    if (!STOR_BUDGET || !o) return;
+    uint64_t ok = obj_key(o); stor_ent *e = nvn_hm_get(&g_stor_of_obj, &ok);
+    if (e && e->resv > 0) e->resv--;
+}
+static void stor_unreserve(id o) { if (!STOR_BUDGET) return; pthread_mutex_lock(&g_smu); stor_unreserve_locked(o); pthread_mutex_unlock(&g_smu); }
 /* The object a serial should hold for texture t when another serial already has the same storage and layout:
    the shared base, or a format view on it. nil: the caller creates a texture of its own and publishes it. */
 static id<MTLTexture> stor_acquire(const tex_t *t, MTLTextureDescriptor *d) {
@@ -5731,17 +5738,17 @@ static id<MTLTexture> stor_acquire(const tex_t *t, MTLTextureDescriptor *d) {
         if (!back) { pthread_mutex_unlock(&g_smu); return nil; }   /* the caller creates the texture and publishes it as the storage's owner */
     }
     e->acq = ++g_stor_acq_seq;
-    if (STOR_BUDGET) e->resv = 1;   // handed out: the budget keeps it until a serial registers (stor_ref_locked); game threads make textures too
+    if (STOR_BUDGET) e->resv++;   // handed out: the budget keeps it until the serial registers (stor_ref_locked) or the hand-out fails (stor_unreserve); game threads make textures too
     MTLTextureUsage want = base.usage | d.usage | (pfv ? MTLTextureUsagePixelFormatView : 0);
     if (want == base.usage && pf == base.pixelFormat) { g_stor_shared++; pthread_mutex_unlock(&g_smu); goto logged; }
     pthread_mutex_unlock(&g_smu);
-    if (want != base.usage) { base = stor_recreate(&k, base, want); if (!base) return nil; }
+    if (want != base.usage) { id<MTLTexture> was = base; base = stor_recreate(&k, base, want); if (!base) { stor_unreserve(was); return nil; } }
     if (pf != base.pixelFormat) {
         id<MTLTexture> v = stor_sampling_view(base,pf,base.textureType,NSMakeRange(0,base.mipmapLevelCount),NSMakeRange(0,base.textureType==MTLTextureType3D?1:base.arrayLength*((base.textureType==MTLTextureTypeCube||base.textureType==MTLTextureTypeCubeArray)?6:1)),base.swizzle,nil);
-        if (!v) { RED_ONCE(121, "storage-shared format view %lu on %lu failed", (unsigned long)pf, (unsigned long)base.pixelFormat); return nil; }
+        if (!v) { RED_ONCE(121, "storage-shared format view %lu on %lu failed", (unsigned long)pf, (unsigned long)base.pixelFormat); stor_unreserve(base); return nil; }
         pthread_mutex_lock(&g_smu);
         e = nvn_hm_get(&g_by_storage, &k);
-        if (!e || (__bridge void *)base != e->tex) { pthread_mutex_unlock(&g_smu); return nil; }
+        if (!e || (__bridge void *)base != e->tex) { stor_unreserve_locked(base); pthread_mutex_unlock(&g_smu); return nil; }
         uint64_t ok = obj_key(v); nvn_hm_put(&g_stor_of_obj, &ok, e); g_stor_viewed++;
         pthread_mutex_unlock(&g_smu);
         base = v;
@@ -5758,14 +5765,32 @@ logged:
 uint64_t mtl_present_count(void);
 static nvn_hmap g_stor_gone = {.klen = sizeof(stor_key)};
 static uint64_t g_storb_remade[4], g_storb_gone_cleared, g_storb_remade_logged;
+static uint64_t stor_gone_total(uint64_t p, uint64_t now) { return (p & 0xFFFFF) + (now > (p >> 20) ? now - (p >> 20) : 0); }
+/* Deletes the keys pick selects (its second argument is the value); returns how many. */
+static int stor_gone_del_if(int (^pick)(const stor_key *, uint64_t)) {
+    stor_key *gone = NULL; int n = 0, cap = 0;
+    for (uint32_t i = 0; i < g_stor_gone.cap; i++) {
+        if (!g_stor_gone.vals[i]) continue;
+        stor_key k; memcpy(&k, g_stor_gone.keys + (size_t)i * sizeof k, sizeof k);
+        if (!pick(&k, (uint64_t)(uintptr_t)g_stor_gone.vals[i])) continue;
+        if (n == cap) { stor_key *g = realloc(gone, (size_t)(cap = cap ? cap * 2 : 16) * sizeof *gone); if (!g) break; gone = g; }
+        gone[n++] = k;
+    }
+    for (int i = 0; i < n; i++) nvn_hm_del(&g_stor_gone, &gone[i]);
+    free(gone);
+    return n;
+}
 static void stor_gone_note(const stor_ent *e, uint64_t fence) {
-    if (g_stor_gone.n >= 8192) { free(g_stor_gone.keys); free(g_stor_gone.vals); nvn_hm_init(&g_stor_gone, sizeof(stor_key)); g_storb_gone_cleared++; }
+    if (g_stor_gone.n >= 8192) {   // full: keys past the age rule's window go first (a re-make there is not evidence)
+        stor_gone_del_if(^int(const stor_key *k, uint64_t p) { (void)k; return stor_gone_total(p, fence) > STOR_IDLE_SUBMITS; });
+        if (g_stor_gone.n >= 6144) { free(g_stor_gone.keys); free(g_stor_gone.vals); nvn_hm_init(&g_stor_gone, sizeof(stor_key)); g_storb_gone_cleared++; }
+    }
     const uint64_t idle = fence > e->idle_fence ? fence - e->idle_fence : 0;
     nvn_hm_put(&g_stor_gone, &e->k, (void *)(uintptr_t)(fence << 20 | (idle < 0xFFFFF ? idle : 0xFFFFF)));
 }
 static void stor_gone_remade(const stor_key *k) {
     void *v = nvn_hm_del(&g_stor_gone, k); if (!v) return;
-    const uint64_t p = (uint64_t)(uintptr_t)v, total = (p & 0xFFFFF) + (g_fence > (p >> 20) ? g_fence - (p >> 20) : 0);
+    const uint64_t total = stor_gone_total((uint64_t)(uintptr_t)v, g_fence);
     const int b = total <= 64 ? 0 : total <= 256 ? 1 : total <= STOR_IDLE_SUBMITS ? 2 : 3;
     g_storb_remade[b]++;
     if (b < 3 && g_storb_remade_logged < 8) { g_storb_remade_logged++;
@@ -5773,16 +5798,7 @@ static void stor_gone_remade(const stor_key *k) {
              (unsigned long long)mtl_present_count(), (unsigned long long)total, k->w, k->h, k->d, k->levels, k->bpb, k->depth_fmt, k->samples, (unsigned long long)(k->size >> 10)); }
 }
 static void stor_gone_drop_range(uint64_t lo, uint64_t hi) {
-    stor_key *gone = NULL; int n = 0, cap = 0;
-    for (uint32_t i = 0; i < g_stor_gone.cap; i++) {
-        if (!g_stor_gone.vals[i]) continue;
-        stor_key k; memcpy(&k, g_stor_gone.keys + (size_t)i * sizeof k, sizeof k);
-        if (k.mem < lo || k.mem >= hi) continue;
-        if (n == cap) { cap = cap ? cap * 2 : 16; gone = realloc(gone, (size_t)cap * sizeof *gone); if (!gone) MDIE("storage budget keys"); }
-        gone[n++] = k;
-    }
-    for (int i = 0; i < n; i++) nvn_hm_del(&g_stor_gone, &gone[i]);
-    free(gone);
+    stor_gone_del_if(^int(const stor_key *k, uint64_t p) { (void)p; return k->mem >= lo && k->mem < hi; });
 }
 #endif
 /* Registers a texture just created for t as the owner of its storage (unless one appeared meanwhile). */
@@ -5835,10 +5851,12 @@ static int64_t stor_budget_mb(void) {
     static int64_t mb; static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *e = getenv("TOTK_STOR_IDLE_MB"); char *end = NULL;
-        long long v = e && *e && strcmp(e, "off") ? strtoll(e, &end, 10) : 0;
-        mb = !e || !*e ? 256 : !strcmp(e, "off") ? -1 : *end || v < 0 ? 256 : v;
+        const int off = e && !strcmp(e, "off"), set = e && *e && !off;
+        const long long v = set ? strtoll(e, &end, 10) : 256;
+        const int bad = set && (*end || v < 0 || v > (1LL << 24));
+        mb = off ? -1 : bad ? 256 : v;
         if (mb < 0) MLOG("[storage-budget] off (TOTK_STOR_IDLE_MB=off): storage nobody holds goes after %d submissions", STOR_IDLE_SUBMITS);
-        else MLOG("[storage-budget] storage nobody holds: budget %lld MiB (TOTK_STOR_IDLE_MB%s)", (long long)mb, e && *e && (*end || v < 0) ? " ignored: a number of MiB or off" : "");
+        else MLOG("[storage-budget] storage nobody holds: budget %lld MiB (TOTK_STOR_IDLE_MB%s)", (long long)mb, bad ? " ignored: a number of MiB up to 16777216, or off" : "");
     });
     return mb;
 }
@@ -5851,11 +5869,11 @@ static void stor_budget_pass(uint64_t fence, uint64_t idle) {
     pthread_mutex_lock(&g_smu);
     const size_t cap = g_by_storage.cap ? g_by_storage.cap : 1;
     storb_ent *a = malloc(cap * sizeof *a); void **picks = malloc(cap * sizeof *picks);
-    if (!a || !picks) MDIE("storage budget");
+    if (!a || !picks) { pthread_mutex_unlock(&g_smu); free(a); free(picks); return; }   // no memory now: the next pass tries again
     int n = 0;
     for (uint32_t i = 0; i < g_by_storage.cap; i++) {
         stor_ent *e = g_by_storage.vals[i]; if (!e) continue;
-        int keep = e->resv;
+        int keep = e->resv > 0;
         for (int d = 0; !keep && !e->nser && d < g_stor_ndet; d++) keep = !memcmp(&g_stor_det[d]->k, &e->k, sizeof e->k);
         a[n++] = (storb_ent){ .lo = e->k.mem, .hi = e->k.mem + e->k.size, .acq = e->acq, .idle_fence = e->idle_fence, .bytes = e->bytes, .held = e->nser > 0, .keep = keep, .ref = e };
     }
@@ -5933,10 +5951,14 @@ static void stor_memory_report(uint64_t frame) {
          (unsigned long long)g_stor_again[0], (unsigned long long)g_stor_again[1], (unsigned long long)g_stor_again[2], (unsigned long long)g_stor_again[3],
          (unsigned long long)g_stor_again[4], (unsigned long long)g_stor_again[5], (unsigned long long)g_alias_migrate_released);
 #if STOR_BUDGET
-    { const storb_result l = g_storb_last;
-      MLOG("[storage-budget] budget %lld MiB: %llu passes (%llu left more than the budget), dropped %llu entries / %llu MiB; made again after a drop, by submissions without a holder: 0-64 %llu, 65-256 %llu, 257-%d %llu, more %llu (key list cleared %llu times); last pass: nobody held %llu MiB = young %llu + uncovered %llu + handed out or detached twin %llu + covered %llu MiB",
-           (long long)stor_budget_mb(), (unsigned long long)g_storb_passes, (unsigned long long)g_storb_over, (unsigned long long)g_storb_n, (unsigned long long)(g_storb_bytes >> 20),
-           (unsigned long long)g_storb_remade[0], (unsigned long long)g_storb_remade[1], STOR_IDLE_SUBMITS, (unsigned long long)g_storb_remade[2], (unsigned long long)g_storb_remade[3], (unsigned long long)g_storb_gone_cleared,
+    { pthread_mutex_lock(&g_smu);   // the submit thread writes them
+      const storb_result l = g_storb_last; const uint64_t passes = g_storb_passes, over = g_storb_over, n = g_storb_n, bytes = g_storb_bytes, cleared = g_storb_gone_cleared;
+      uint64_t re[4]; memcpy(re, g_storb_remade, sizeof re);
+      const int64_t mb = stor_budget_mb(); char mbs[24]; snprintf(mbs, sizeof mbs, "%lld", (long long)mb);
+      pthread_mutex_unlock(&g_smu);
+      MLOG("[storage-budget] budget %s MiB: %llu passes (%llu left more than the budget), dropped %llu entries / %llu MiB; made again after a drop, by submissions without a holder: 0-64 %llu, 65-256 %llu, 257-%d %llu, more %llu (key list cleared %llu times); last pass: nobody held %llu MiB = young %llu + uncovered %llu + handed out or detached twin %llu + covered %llu MiB",
+           mb < 0 ? "off" : mbs, (unsigned long long)passes, (unsigned long long)over, (unsigned long long)n, (unsigned long long)(bytes >> 20),
+           (unsigned long long)re[0], (unsigned long long)re[1], STOR_IDLE_SUBMITS, (unsigned long long)re[2], (unsigned long long)re[3], (unsigned long long)cleared,
            (unsigned long long)(l.idle >> 20), (unsigned long long)(l.young >> 20), (unsigned long long)(l.uncovered >> 20), (unsigned long long)(l.kept >> 20), (unsigned long long)(l.covered >> 20)); }
 #endif
     totk_texture_lifetime_flush();
