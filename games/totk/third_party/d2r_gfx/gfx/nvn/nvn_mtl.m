@@ -5782,8 +5782,11 @@ static void stor_memory_report(uint64_t frame) {
             fputc('\t', file);
             for (int s = 0; s < e->nser; s++) fprintf(file, "%s%d", s ? "," : "", totk_serial_has(&g_dead_serial, e->ser[s]));
             id<MTLHeap> heap = texture.heap;
-            fprintf(file, "\t%llu\t%llu\t%llu\n", (unsigned long long)(uintptr_t)(__bridge void *)heap,
-                    (unsigned long long)heap.size, (unsigned long long)texture.heapOffset);
+            /* Last column: storage acquisitions since the game last made a texture of this entry. A held entry that is
+               old under a newer entry at the same guest memory is a render target the game may have replaced. */
+            fprintf(file, "\t%llu\t%llu\t%llu\t%llu\n", (unsigned long long)(uintptr_t)(__bridge void *)heap,
+                    (unsigned long long)heap.size, (unsigned long long)texture.heapOffset,
+                    (unsigned long long)(g_stor_acq_seq - e->acq));
         }
     }
     pthread_mutex_unlock(&g_smu);

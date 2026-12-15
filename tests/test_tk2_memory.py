@@ -80,5 +80,13 @@ class Tk2ArchiveClose(unittest.TestCase):
         self.assertLess(worker.index('par_close_all("预热结束")'), worker.index('atomic_store(&g_warm_running, 0);'))
 
 
+class StorageAge(unittest.TestCase):
+    def test_the_storage_memory_row_ends_with_the_acquisition_age(self):
+        report = body((NVN / 'nvn_mtl.m').read_text(), 'static void stor_memory_report(uint64_t frame) {')
+        row_end = report[report.index('id<MTLHeap> heap = texture.heap;'):]
+        self.assertIn('"\\t%llu\\t%llu\\t%llu\\t%llu\\n"', row_end)
+        self.assertIn('(unsigned long long)(g_stor_acq_seq - e->acq));', row_end)
+
+
 if __name__ == '__main__':
     unittest.main()
