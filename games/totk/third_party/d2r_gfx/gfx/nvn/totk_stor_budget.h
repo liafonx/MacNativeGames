@@ -40,7 +40,7 @@ static inline int storb_by_lo(const void *a, const void *b) {
     return x->lo < y->lo ? -1 : x->lo > y->lo ? 1 : x->hi < y->hi ? -1 : x->hi > y->hi;
 }
 static inline int storb_by_age(const void *a, const void *b) {
-    const storb_ent *x = *(const storb_ent *const *)a, *y = *(const storb_ent *const *)b;
+    const storb_ent *x = *(void *const *)a, *y = *(void *const *)b;   /* elements of picks */
     return x->idle_fence < y->idle_fence ? -1 : x->idle_fence > y->idle_fence ? 1 : x->acq < y->acq ? -1 : x->acq > y->acq;
 }
 
@@ -59,7 +59,8 @@ static inline int storb_covered(const storb_ent *e, int n, int c, uint64_t max_l
     return 0;
 }
 
-/* Reorders e (by lo). picks: room for n refs. Returns the number of picks; r gets the byte split. */
+/* Reorders e (by lo). picks: room for n refs (it holds the candidates while they are sorted). Returns the number of picks;
+   r gets the byte split. */
 static inline int storb_pick(storb_ent *e, int n, uint64_t fence, uint64_t budget, uint64_t min_idle, void **picks, storb_result *r) {
     *r = (storb_result){0};
     for (int i = 0; i < n; i++) if (!e[i].held) r->idle += e[i].bytes;
@@ -67,20 +68,17 @@ static inline int storb_pick(storb_ent *e, int n, uint64_t fence, uint64_t budge
     qsort(e, (size_t)n, sizeof *e, storb_by_lo);
     uint64_t max_len = 0;
     for (int i = 0; i < n; i++) if (e[i].held && e[i].hi - e[i].lo > max_len) max_len = e[i].hi - e[i].lo;
-    const storb_ent **cand = malloc((size_t)(n ? n : 1) * sizeof *cand);
-    if (!cand) return 0;
     int nc = 0;
     for (int i = 0; i < n; i++) {
         if (e[i].held) continue;
         if (e[i].keep) r->kept += e[i].bytes;
         else if (fence < e[i].idle_fence + min_idle) r->young += e[i].bytes;
         else if (!storb_covered(e, n, i, max_len)) r->uncovered += e[i].bytes;
-        else { cand[nc++] = &e[i]; r->covered += e[i].bytes; }
+        else { picks[nc++] = &e[i]; r->covered += e[i].bytes; }
     }
-    qsort(cand, (size_t)nc, sizeof *cand, storb_by_age);
+    qsort(picks, (size_t)nc, sizeof *picks, storb_by_age);
     uint64_t left = r->idle;
-    for (int k = 0; k < nc && left > budget; k++) { picks[r->npicked++] = cand[k]->ref; left -= cand[k]->bytes; r->picked += cand[k]->bytes; }
-    free(cand);
+    for (int k = 0; k < nc && left > budget; k++) { const storb_ent *c = picks[k]; picks[r->npicked++] = c->ref; left -= c->bytes; r->picked += c->bytes; }   /* npicked <= k: slot k is read first */
     return r->npicked;
 }
 

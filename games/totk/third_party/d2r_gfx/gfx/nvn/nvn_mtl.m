@@ -5766,14 +5766,16 @@ uint64_t mtl_present_count(void);
 static nvn_hmap g_stor_gone = {.klen = sizeof(stor_key)};
 static uint64_t g_storb_remade[4], g_storb_gone_cleared, g_storb_remade_logged;
 static uint64_t stor_gone_total(uint64_t p, uint64_t now) { return (p & 0xFFFFF) + (now > (p >> 20) ? now - (p >> 20) : 0); }
-/* Deletes the keys pick selects (its second argument is the value); returns how many. */
+static void stor_gone_clear(void) { free(g_stor_gone.keys); free(g_stor_gone.vals); nvn_hm_init(&g_stor_gone, sizeof(stor_key)); g_storb_gone_cleared++; }
+/* Deletes the keys pick selects (its second argument is the value); returns how many. Without memory for the list it
+   clears every key: a key left behind could count another layout at a reused address. */
 static int stor_gone_del_if(int (^pick)(const stor_key *, uint64_t)) {
     stor_key *gone = NULL; int n = 0, cap = 0;
     for (uint32_t i = 0; i < g_stor_gone.cap; i++) {
         if (!g_stor_gone.vals[i]) continue;
         stor_key k; memcpy(&k, g_stor_gone.keys + (size_t)i * sizeof k, sizeof k);
         if (!pick(&k, (uint64_t)(uintptr_t)g_stor_gone.vals[i])) continue;
-        if (n == cap) { stor_key *g = realloc(gone, (size_t)(cap = cap ? cap * 2 : 16) * sizeof *gone); if (!g) break; gone = g; }
+        if (n == cap) { stor_key *g = realloc(gone, (size_t)(cap = cap ? cap * 2 : 16) * sizeof *gone); if (!g) { free(gone); stor_gone_clear(); return n; } gone = g; }
         gone[n++] = k;
     }
     for (int i = 0; i < n; i++) nvn_hm_del(&g_stor_gone, &gone[i]);
@@ -5783,7 +5785,7 @@ static int stor_gone_del_if(int (^pick)(const stor_key *, uint64_t)) {
 static void stor_gone_note(const stor_ent *e, uint64_t fence) {
     if (g_stor_gone.n >= 8192) {   // full: keys past the age rule's window go first (a re-make there is not evidence)
         stor_gone_del_if(^int(const stor_key *k, uint64_t p) { (void)k; return stor_gone_total(p, fence) > STOR_IDLE_SUBMITS; });
-        if (g_stor_gone.n >= 6144) { free(g_stor_gone.keys); free(g_stor_gone.vals); nvn_hm_init(&g_stor_gone, sizeof(stor_key)); g_storb_gone_cleared++; }
+        if (g_stor_gone.n >= 6144) stor_gone_clear();
     }
     const uint64_t idle = fence > e->idle_fence ? fence - e->idle_fence : 0;
     nvn_hm_put(&g_stor_gone, &e->k, (void *)(uintptr_t)(fence << 20 | (idle < 0xFFFFF ? idle : 0xFFFFF)));
