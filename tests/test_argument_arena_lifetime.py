@@ -21,7 +21,7 @@ class ArenaLifetime(unittest.TestCase):
         template=(ROOT/'tests/argument_arena_lifetime_probe.m').read_text()
         # ab_binst: the base instance a block's vertex c0 holds (2026-12-11), compared by the reuse expression below
         source=template.replace('// SHADER_FIELD','@interface NvShader : NSObject { @public\n'+field+'\n    uint32_t ab_binst;\n} @end\n@implementation NvShader @end')
-        source=source.replace('// ARENA_IMPLEMENTATION',idle+'\n'+arena)
+        source=source.replace('// ARENA_IMPLEMENTATION',idle+'\n#define MG_ARENA_IDLE() STOR_IDLE_SUBMITS   /* the memory governor of nvn_mtl.m, off here */\n'+arena)
         expression=re.search(r'    int reuse = (.*?);\n    int verify_epoch',src,re.S)[1]
         wiring='''
 #define VR_MATERIAL_STAGE(stage) ((stage) == 0)

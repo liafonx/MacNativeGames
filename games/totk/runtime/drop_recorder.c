@@ -4,13 +4,14 @@
    copies a record into a ring. A utility-QoS thread wakes each second: it sorts the frames into wall seconds, reads the
    process and system counters, judges each finished second with drop_detect.h and, per drop, writes a [掉帧] log line at
    its start and end and rows to the file TOTK_DROP_TSV names (the launcher sets <logs>/totk-drops.tsv; unset = no file).
-   The file also gets a session row and a memory row every 300 s. TOTK_DROP_DEBUG=1 logs every second;
+   The file also gets a session row and a memory row every 300 s (NS2 Edition: also a heap row, below). TOTK_DROP_DEBUG=1 logs every second;
    TOTK_DROP_DRAWS_MIN sets the draws per frame of an eligible second (default 1000: the world draws 4,200-4,400 on
    the heavy test save, the inventory about 525, loading screens under 300).
    games/totk/scripts/drops_report.py reads the file; its test fixture tests/drops_report_fixture.tsv shows every row kind. */
 #include <TargetConditionals.h>
 #if (defined(TOTK_GAME_V143) || defined(GAME_TOTK2)) && TARGET_OS_OSX
 #include "drop_detect.h"
+#include "heap_fill.h"
 #include "../third_party/d2r_gfx/gfx/nvn/drop_hooks.h"
 #include "../third_party/d2r_gfx/gfx/nvn/totk_sysload.h"
 #include <CoreFoundation/CoreFoundation.h>
@@ -26,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <time.h>
@@ -541,6 +543,37 @@ static void mem_row(uint64_t now) {
     g_memw.frames = g_memw.secs = 0; g_memw.rec_cpu = cpu; g_memw.last_ns = now;
 }
 
+#ifdef GAME_TOTK2
+void runtime_guest_regions(uint64_t base[3], uint64_t size[3]);   /* services.c: the heap, the alias region, the ASLR region */
+
+/* NS2 Edition, with every memory row: how much of each 1/32 of the game's heap is resident and dirty (written pages in
+   core) and how much is paged out (in the compressor or in swap), in MB. Fields: bucket_mb, then dirty_mb= and out_mb= as
+   32 comma-separated values. With TOTK_FILE_HEAP=1 the heap is a file mapping whose pages leave through the file, and
+   out_mb stays 0. mincore reads the page table only (about 7 ms for 10 GiB); the vector grows with the heap and is kept.
+   The heap's base and every size SetHeapSize accepts are 2 MiB aligned. */
+static void heap_row(uint64_t now) {
+    enum { NB = 32 };
+    static unsigned char *vec; static size_t vec_cap;
+    uint64_t base[3] = {0}, size[3] = {0}; runtime_guest_regions(base, size);
+    size_t pg = (size_t)vm_page_size;
+    if (!base[0] || !size[0] || !pg) return;
+    size_t pages = (size_t)size[0] / pg;
+    if (pages > vec_cap) { unsigned char *v = realloc(vec, pages); if (!v) return; vec = v; vec_cap = pages; }
+    if (mincore((void *)(uintptr_t)base[0], pages * pg, (char *)vec)) return;
+    uint64_t dirty[NB], out[NB];
+    heap_fill_bucket(vec, pages, pg, NB, dirty, out);
+    char d[NB * 12], o[NB * 12]; size_t dn = 0, on = 0; d[0] = o[0] = 0;
+    for (int i = 0; i < NB; i++) {
+        dn += (size_t)snprintf(d + dn, sizeof d - dn, "%s%.1f", i ? "," : "", (double)dirty[i] / MBF);
+        on += (size_t)snprintf(o + on, sizeof o - on, "%s%.1f", i ? "," : "", (double)out[i] / MBF);
+    }
+    row_t r; r_init(&r, "heap");
+    r_wall(&r, time(NULL)); r_num(&r, "t", isnan(g_tgame0) ? NAN : g_tgame0 + (double)(now - g_t0) / 1e9, 0);
+    r_num(&r, "bucket_mb", (double)size[0] / NB / MBF, 1); r_put(&r, "dirty_mb", d); r_put(&r, "out_mb", o);
+    r_out(&r);
+}
+#endif
+
 static void session_row(void) {
     row_t r; r_init(&r, "session");
     char model[64] = "", os[32] = ""; size_t sz = sizeof model; sysctlbyname("hw.model", model, &sz, NULL, 0);
@@ -609,7 +642,12 @@ static void *rec_main(void *arg) {
         }
         for (; g_next_final <= cur - FINAL_LAG; g_next_final++) judge(g_next_final);
         if (!g_memw.last_ns) g_memw.last_ns = now;
-        else if (now - g_memw.last_ns >= (uint64_t)MEM_ROW_S * 1000000000ull) mem_row(now);
+        else if (now - g_memw.last_ns >= (uint64_t)MEM_ROW_S * 1000000000ull) {
+            mem_row(now);
+#ifdef GAME_TOTK2
+            if (g_tsv) heap_row(now);
+#endif
+        }
         uint64_t next = g_t0 + (uint64_t)(cur + 1) * 1000000000ull + 100000000ull, n2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         if (next > n2) { struct timespec ts = {(time_t)((next - n2) / 1000000000ull), (long)((next - n2) % 1000000000ull)}; nanosleep(&ts, NULL); }
     }

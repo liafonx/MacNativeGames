@@ -1879,6 +1879,68 @@ static _Atomic int g_cg_on = -1; static int g_cg_force_layers, g_cg_cur, g_cg_pe
 static void cg_flush(void); static int cg_op_safe(unsigned op); static int cg_rt_match(const p_set_rt *r); static void cg_stats_line(void);
 static void skv_set(int on); static int skv_retest(void);   // invisible-draw skipping: runtime switch (flag skip_invisible) and the retest period
 static uint64_t g_sub_serial;   // 第几次提交（并行预编「每次提交只预测一次」用） | Submission index (used by the parallel precompile's 'predict only once per submission')
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+/* Memory governor (Tears of the Kingdom NS2, Mac). totk_mem_gov.h picks the level: the macOS memory-pressure level, or the
+   level of the in-game flag "memgov <0|1|2>", whichever is higher. Each cache trim keeps its own predicates and takes the
+   level for its idle threshold: texture copies (pkg_evict_sweep), the re-upload recycle pool (reup_trim), upload staging
+   and upload allocators (up_trim), main command allocators (mtl_sub_begin) and argument arenas (arena_trim). The trims run
+   on the submit thread at submission end (memgov_submit_end), so they run only while the game submits. TOTK_MEMGOV=0 turns
+   the governor off. Render-target storage has its own byte budget (stor_budget_pass); the c1 banks are not trimmed. */
+#include "totk_mem_gov.h"
+static memgov_t g_mg;   // replay thread only
+static _Atomic int g_mg_src, g_mg_force; static _Atomic uint64_t g_mg_src_ns;   // the pressure source's level and its time; the flag's level
+static double g_mg_rate;   // submissions a second over the last two seconds, the rate mode 3 of pkg_evict_sweep uses for TOTK_TEX_EVICT_SECONDS
+static void memgov_submit_end(void);
+static void memgov_source_start(void) {
+    dispatch_queue_t q = dispatch_queue_create("dm.nvn.memgov", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, q);
+    if (!src) { MLOG("[memgov] the memory-pressure source was not made; only the flag forces a level"); return; }
+    dispatch_source_set_event_handler(src, ^{   // only stores: the trims run on the submit thread
+        atomic_store(&g_mg_src_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+        atomic_store(&g_mg_src, memgov_level_from_dispatch(dispatch_source_get_data(src)));
+    });
+    dispatch_resume(src);
+}
+/* Once a submission (pkg_evict_sweep calls it first): follow the sources, log a level change. */
+static void memgov_tick(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        memgov_init(&g_mg, getenv("TOTK_MEMGOV"));
+        if (g_mg.enabled) memgov_source_start();
+        MLOG("[memgov] %s (warn: copies idle 10 s, allocators 240 and arenas 60 submissions; critical: 2 s, 60 and 60; TOTK_MEMGOV=0 off)", g_mg.enabled ? "on" : "off");
+    });
+    if (!g_mg.enabled) return;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    static uint64_t t0, s0;
+    if (!t0) { t0 = now; s0 = g_sub_serial; }
+    else if (now - t0 >= 2000000000ull) {   // a window longer than 4 s spans a pause: the rate before it stays
+        if (now - t0 <= 4000000000ull) g_mg_rate = (double)(g_sub_serial - s0) * 1e9 / (double)(now - t0);
+        t0 = now; s0 = g_sub_serial;
+    }
+    const int src = atomic_load(&g_mg_src), frc = atomic_load(&g_mg_force), old = g_mg.level;
+    memgov_step(&g_mg, src, frc, now);
+    if (g_mg.changed) {
+        const uint64_t sn = atomic_load(&g_mg_src_ns);
+        MLOG("[memgov] level %d -> %d (source %d, flag %d; the source's last event was %.1f s before this submission)", old, g_mg.level, src, frc, sn ? (double)(now - sn) / 1e9 : -1.0);
+    }
+}
+static int memgov_copy_off(void) { static int off = -1; if (off < 0) { const char *e = getenv("TOTK_TEX_EVICT"); off = e && !atoi(e); } return off; }
+/* Steps the controller. 1 when a pressure pass over the texture copies is due now; *idle: the age in submissions for it. */
+static int memgov_copy_pass(uint64_t *idle) {
+    memgov_tick();
+    *idle = 0;
+    if (!g_mg.trim || memgov_copy_off() || !g_mg_rate) return 0;   // no copy pass before the first rate sample
+    /* At least 30 submissions a second: a window of a few slow frames would make the age a few submissions. */
+    *idle = (uint64_t)((g_mg_rate < 30 ? 30 : g_mg_rate) * memgov_copy_age_s(g_mg.level));
+    return *idle != 0;
+}
+#define MG_ALLOC_IDLE() memgov_alloc_idle(g_mg.level)
+#define MG_ARENA_IDLE() memgov_arena_idle(g_mg.level)
+#else
+#define MG_ALLOC_IDLE() ALLOC_IDLE_SUBS
+#define MG_ARENA_IDLE() STOR_IDLE_SUBMITS
+#define memgov_submit_end() ((void)0)
+#endif
 static void pt_apply_request(void);
 static int g_sub_chunks; static uint64_t g_chunk_mark, g_stat_draw; static void chunk_cfg(void);   // mid-submission commits, defined before mtl_sub_commit
 static int g_nupd, g_nshadow; static inline int upd_guard(uint64_t lo, uint64_t hi);   // renamed uniform updates, defined with mtl_sub_update
@@ -1908,7 +1970,7 @@ void mtl_sub_begin(void) {
     // pick an allocator the GPU has finished with; if all are in use create a new one; only at the cap wait for the oldest one. How far ahead it runs is bounded by the wait where the game acquires the swapchain texture, same as the old interface.
     int alloc_i = -1; uint64_t done = g_done;
     g_alloc_subs++;
-    while (g_alloc_n > 3 && alloc_trim_on() && g_alloc_fence[g_alloc_n - 1] <= done && g_alloc_subs - g_alloc_used[g_alloc_n - 1] > ALLOC_IDLE_SUBS) {
+    while (g_alloc_n > 3 && alloc_trim_on() && g_alloc_fence[g_alloc_n - 1] <= done && g_alloc_subs - g_alloc_used[g_alloc_n - 1] > MG_ALLOC_IDLE()) {
         g_alloc4[--g_alloc_n] = nil; g_alloc_fence[g_alloc_n] = 0; g_alloc_trimmed++;
         if (g_alloc_trimmed <= 3 || !(g_alloc_trimmed & (g_alloc_trimmed - 1))) MLOG("[alloc] released an idle command allocator (%llu so far); %d kept", (unsigned long long)g_alloc_trimmed, g_alloc_n);
     }
@@ -4108,6 +4170,7 @@ uint64_t mtl_sub_commit(void) {
     treg_sweep_replaced();   // descriptor caches must not retain replaced CPU-uploaded storage indefinitely
     type_views_sweep_retired();
     pkg_evict_sweep();   // TOTK (iPhone): drop long-unused copies of CPU-pool textures under memory pressure
+    memgov_submit_end();   // TOTK2 (Mac): the governor's trims of the other caches
     pkg_orphan_report();
     g_alloc_fence[g_alloc_cur] = fence;
     g_cb = nil;
@@ -4262,10 +4325,11 @@ static int ser_unaffected(uint64_t from, uint64_t to, uint64_t serial) {
    same texel size gets a texture view on it, and a usage the base lacks recreates the base with the union (content
    copied on the GPU timeline). An entry keeps its content while any serial holds it and for STOR_IDLE_SUBMITS
    submissions after the last holder left (previous-frame buffers are re-initialised every frame), and is dropped
-   when its memory pool is finalised. TOTK_TEX_SHARE=0 restores one texture per serial. */
+   when its memory pool is finalised. Tears of the Kingdom NS2 on the Mac drops entries nobody holds earlier when they
+   exceed a byte budget (stor_budget_pass). TOTK_TEX_SHARE=0 restores one texture per serial. */
 int nvn_fmt_bpb(int format, int *bw, int *bh);
 typedef struct { uint64_t mem, size; uint32_t w, h, d, levels, target, samples, bpb, depth_fmt; } stor_key;   // 48 bytes, no padding
-typedef struct { stor_key k; void *tex, *views; uint64_t idle_fence; uint64_t *ser; int nser, cser; uint64_t acq; } stor_ent;      // tex: CFBridgingRetain'ed base texture; ser: serials holding it or a view on it; acq: when the game last made a texture of it (g_stor_acq_seq)
+typedef struct { stor_key k; void *tex, *views; uint64_t idle_fence; uint64_t *ser; int nser, cser; uint64_t acq; uint64_t bytes; int resv; } stor_ent;      // tex: CFBridgingRetain'ed base texture; ser: serials holding it or a view on it; acq: when the game last made a texture of it (g_stor_acq_seq); bytes, resv: the budget's (STOR_BUDGET): Metal size, hand-outs no serial has registered yet
 static nvn_hmap g_by_storage = {.klen = sizeof(stor_key)};   // stor_key -> stor_ent *
 static nvn_hmap g_stor_of_obj = {.klen = 8};                  // base texture / view pointer -> stor_ent *
 static uint64_t g_stor_entries, g_stor_shared, g_stor_viewed, g_stor_recreated, g_stor_swept, g_stor_dropped;
@@ -4278,6 +4342,11 @@ static uint64_t g_stor_again[6];   // entries taken again after nobody held them
    registry lock requests a pass split; the caller ends the pass outside that lock and retries. */
 static int g_tex_preparing, g_tex_prepare_split;
 #define STOR_IDLE_SUBMITS 600
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+#define STOR_BUDGET 1   /* Tears of the Kingdom NS2 on the Mac: storage nobody holds has a byte budget (stor_budget_pass) */
+#else
+#define STOR_BUDGET 0
+#endif
 static int stor_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("TOTK_TEX_SHARE"); on = !e || atoi(e); } return on; }
 static int stor_key_of(const tex_t *t, stor_key *k) {
     if (!t->mem || !t->L.size) return 0;
@@ -4293,6 +4362,7 @@ static inline uint64_t obj_key(id o) { return (uint64_t)(uintptr_t)(__bridge voi
    object, which the caller must only unref (the entry keeps it resident); a dropped view leaves the object table. */
 static void stor_ref_locked(id o, uint64_t serial) {
     uint64_t ok = obj_key(o); stor_ent *e = nvn_hm_get(&g_stor_of_obj, &ok); if (!e) return;
+    if (STOR_BUDGET && e->resv > 0) e->resv--;   // one hand-out registered (stor_acquire, stor_publish): the budget judges the entry again when none is left
     for (int i = 0; i < e->nser; i++) if (e->ser[i] == serial) return;
     if (e->nser == e->cser) { e->cser = e->cser ? e->cser * 2 : 4; e->ser = realloc(e->ser, (size_t)e->cser * sizeof *e->ser); if (!e->ser) MDIE("storage serial list"); }
     e->ser[e->nser++] = serial;
@@ -4756,6 +4826,12 @@ void dm_gfx_set_flag(const char *name, int v) {
         MLOG("[flag] frag_skip = %d (from the next pass begin; measurement)", v); return;
     }
     if (!strcmp(name, "draw_barriers_stats")) { atomic_store_explicit(&g_oot_bar_dump, 1, memory_order_relaxed); return; }
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+    if (!strcmp(name, "memgov")) {   // 0 no force, 1 warn, 2 critical: the governor takes the higher of this and the system's level
+        if (v < 0 || v > 2) { MLOG("[flag] memgov requires 0|1|2"); return; }
+        atomic_store(&g_mg_force, v); MLOG("[flag] memgov = %d (applies from the next submission)", v); return;
+    }
+#endif
     if (!strcmp(name, "pass_gpu")) {
         if (v < 0 || v > 120) { MLOG("[flag] pass_gpu requires 0..120 frames"); return; }
         atomic_store_explicit(&g_pt_request, v, memory_order_relaxed);
@@ -5567,6 +5643,7 @@ static id<MTLTexture> stor_recreate(const stor_key *k, id<MTLTexture> expected, 
     id<MTLTexture> nt = [g_dev newTextureWithDescriptor:d];
     if (!nt) { RED_ONCE(120, "storage-shared texture recreate failed %lux%lu format %lu usage %#lx", (unsigned long)base.width, (unsigned long)base.height, (unsigned long)base.pixelFormat, (unsigned long)usage); return nil; }
     res_add(nt);
+    const uint64_t nt_bytes = STOR_BUDGET ? (uint64_t)nt.allocatedSize : 0;
     if (base.sampleCount <= 1) {
         id<MTL4ComputeCommandEncoder> b = blit();
         NSUInteger slices = base.textureType == MTLTextureType3D ? 1 : base.arrayLength * (base.textureType == MTLTextureTypeCube || base.textureType == MTLTextureTypeCubeArray ? 6 : 1);
@@ -5583,6 +5660,7 @@ static id<MTLTexture> stor_recreate(const stor_key *k, id<MTLTexture> expected, 
     uint64_t bk = (uint64_t)(uintptr_t)e->tex; nvn_hm_del(&g_stor_of_obj, &bk);
     defer_obj_release(base); CFRelease(e->tex);
     e->tex = (void *)CFBridgingRetain(nt); bk = (uint64_t)(uintptr_t)e->tex; nvn_hm_put(&g_stor_of_obj, &bk, e);
+    if (STOR_BUDGET) e->bytes = nt_bytes;
     uint64_t n = ++g_stor_recreated;
     pthread_mutex_unlock(&g_smu);
     if (n <= 8) MLOG("storage-shared texture recreated with usage %#lx (%lux%lu format %lu, %llu so far)", (unsigned long)usage, (unsigned long)base.width, (unsigned long)base.height, (unsigned long)base.pixelFormat, (unsigned long long)n);
@@ -5631,6 +5709,13 @@ static void stor_det_sweep(int (^pick)(const stor_ent *), uint64_t *counter) {
     }
     pthread_mutex_unlock(&g_smu);
 }
+/* g_smu held: a hand-out of o (stor_acquire) that no serial will register. */
+static void stor_unreserve_locked(id o) {
+    if (!STOR_BUDGET || !o) return;
+    uint64_t ok = obj_key(o); stor_ent *e = nvn_hm_get(&g_stor_of_obj, &ok);
+    if (e && e->resv > 0) e->resv--;
+}
+static void stor_unreserve(id o) { if (!STOR_BUDGET) return; pthread_mutex_lock(&g_smu); stor_unreserve_locked(o); pthread_mutex_unlock(&g_smu); }
 /* The object a serial should hold for texture t when another serial already has the same storage and layout:
    the shared base, or a format view on it. nil: the caller creates a texture of its own and publishes it. */
 static id<MTLTexture> stor_acquire(const tex_t *t, MTLTextureDescriptor *d) {
@@ -5653,16 +5738,17 @@ static id<MTLTexture> stor_acquire(const tex_t *t, MTLTextureDescriptor *d) {
         if (!back) { pthread_mutex_unlock(&g_smu); return nil; }   /* the caller creates the texture and publishes it as the storage's owner */
     }
     e->acq = ++g_stor_acq_seq;
+    if (STOR_BUDGET) e->resv++;   // handed out: the budget keeps it until the serial registers (stor_ref_locked) or the hand-out fails (stor_unreserve); game threads make textures too
     MTLTextureUsage want = base.usage | d.usage | (pfv ? MTLTextureUsagePixelFormatView : 0);
     if (want == base.usage && pf == base.pixelFormat) { g_stor_shared++; pthread_mutex_unlock(&g_smu); goto logged; }
     pthread_mutex_unlock(&g_smu);
-    if (want != base.usage) { base = stor_recreate(&k, base, want); if (!base) return nil; }
+    if (want != base.usage) { id<MTLTexture> was = base; base = stor_recreate(&k, base, want); if (!base) { stor_unreserve(was); return nil; } }
     if (pf != base.pixelFormat) {
         id<MTLTexture> v = stor_sampling_view(base,pf,base.textureType,NSMakeRange(0,base.mipmapLevelCount),NSMakeRange(0,base.textureType==MTLTextureType3D?1:base.arrayLength*((base.textureType==MTLTextureTypeCube||base.textureType==MTLTextureTypeCubeArray)?6:1)),base.swizzle,nil);
-        if (!v) { RED_ONCE(121, "storage-shared format view %lu on %lu failed", (unsigned long)pf, (unsigned long)base.pixelFormat); return nil; }
+        if (!v) { RED_ONCE(121, "storage-shared format view %lu on %lu failed", (unsigned long)pf, (unsigned long)base.pixelFormat); stor_unreserve(base); return nil; }
         pthread_mutex_lock(&g_smu);
         e = nvn_hm_get(&g_by_storage, &k);
-        if (!e || (__bridge void *)base != e->tex) { pthread_mutex_unlock(&g_smu); return nil; }
+        if (!e || (__bridge void *)base != e->tex) { stor_unreserve_locked(base); pthread_mutex_unlock(&g_smu); return nil; }
         uint64_t ok = obj_key(v); nvn_hm_put(&g_stor_of_obj, &ok, e); g_stor_viewed++;
         pthread_mutex_unlock(&g_smu);
         base = v;
@@ -5671,9 +5757,56 @@ logged:
     { static uint64_t logged; if (logged++ < 6) MLOG("texture serial %llu shares storage %p (%ux%ux%u lv%u target %d format %lu%s) with an earlier serial", (unsigned long long)t->serial, (void *)t->mem, t->d.width, t->d.height, t->d.depth, t->d.levels, t->d.target, (unsigned long)pf, pf == ((id<MTLTexture>)base).parentTexture.pixelFormat || !((id<MTLTexture>)base).parentTexture ? "" : " via a format view"); }
     return base;
 }
+#if STOR_BUDGET
+/* Layouts the storage budget dropped (stor_budget_pass), by key: the submission of the drop and how long nobody had held the
+   entry then (fence << 20 | idle). A texture made again at such a key is counted by its whole time without a holder: up to
+   STOR_IDLE_SUBMITS the age rule would have kept the old texture with its content. A finalised pool takes its keys along
+   (stor_drop_range). g_smu. */
+uint64_t mtl_present_count(void);
+static nvn_hmap g_stor_gone = {.klen = sizeof(stor_key)};
+static uint64_t g_storb_remade[4], g_storb_gone_cleared, g_storb_remade_logged;
+static uint64_t stor_gone_total(uint64_t p, uint64_t now) { return (p & 0xFFFFF) + (now > (p >> 20) ? now - (p >> 20) : 0); }
+static void stor_gone_clear(void) { free(g_stor_gone.keys); free(g_stor_gone.vals); nvn_hm_init(&g_stor_gone, sizeof(stor_key)); g_storb_gone_cleared++; }
+/* Deletes the keys pick selects (its second argument is the value); returns how many. Without memory for the list it
+   clears every key: a key left behind could count another layout at a reused address. */
+static int stor_gone_del_if(int (^pick)(const stor_key *, uint64_t)) {
+    stor_key *gone = NULL; int n = 0, cap = 0;
+    for (uint32_t i = 0; i < g_stor_gone.cap; i++) {
+        if (!g_stor_gone.vals[i]) continue;
+        stor_key k; memcpy(&k, g_stor_gone.keys + (size_t)i * sizeof k, sizeof k);
+        if (!pick(&k, (uint64_t)(uintptr_t)g_stor_gone.vals[i])) continue;
+        if (n == cap) { stor_key *g = realloc(gone, (size_t)(cap = cap ? cap * 2 : 16) * sizeof *gone); if (!g) { free(gone); stor_gone_clear(); return n; } gone = g; }
+        gone[n++] = k;
+    }
+    for (int i = 0; i < n; i++) nvn_hm_del(&g_stor_gone, &gone[i]);
+    free(gone);
+    return n;
+}
+static void stor_gone_note(const stor_ent *e, uint64_t fence) {
+    if (g_stor_gone.n >= 8192) {   // full: keys past the age rule's window go first (a re-make there is not evidence)
+        stor_gone_del_if(^int(const stor_key *k, uint64_t p) { (void)k; return stor_gone_total(p, fence) > STOR_IDLE_SUBMITS; });
+        if (g_stor_gone.n >= 6144) stor_gone_clear();
+    }
+    const uint64_t idle = fence > e->idle_fence ? fence - e->idle_fence : 0;
+    nvn_hm_put(&g_stor_gone, &e->k, (void *)(uintptr_t)(fence << 20 | (idle < 0xFFFFF ? idle : 0xFFFFF)));
+}
+static void stor_gone_remade(const stor_key *k) {
+    void *v = nvn_hm_del(&g_stor_gone, k); if (!v) return;
+    const uint64_t total = stor_gone_total((uint64_t)(uintptr_t)v, g_fence);
+    const int b = total <= 64 ? 0 : total <= 256 ? 1 : total <= STOR_IDLE_SUBMITS ? 2 : 3;
+    g_storb_remade[b]++;
+    if (b < 3 && g_storb_remade_logged < 8) { g_storb_remade_logged++;
+        MLOG("[storage-budget] frame %llu: a layout the budget dropped is made again %llu submissions after its last holder left (%ux%ux%u lv%u, %u bytes a texel, depth format %u, samples %u, %llu KiB guest)",
+             (unsigned long long)mtl_present_count(), (unsigned long long)total, k->w, k->h, k->d, k->levels, k->bpb, k->depth_fmt, k->samples, (unsigned long long)(k->size >> 10)); }
+}
+static void stor_gone_drop_range(uint64_t lo, uint64_t hi) {
+    stor_gone_del_if(^int(const stor_key *k, uint64_t p) { (void)p; return k->mem >= lo && k->mem < hi; });
+}
+#endif
 /* Registers a texture just created for t as the owner of its storage (unless one appeared meanwhile). */
 static void stor_publish(const tex_t *t, id<MTLTexture> mt) {
     stor_key k; if (!stor_on() || !stor_key_of(t, &k)) return;
+    const uint64_t bytes = STOR_BUDGET ? (uint64_t)mt.allocatedSize : 0;
     pthread_mutex_lock(&g_smu);
     if (!nvn_hm_get(&g_by_storage, &k)) {
         static uint64_t near;   // diagnostic: another layout already lives at this storage (first 12): on hardware the two descriptors read the same bytes
@@ -5683,7 +5816,11 @@ static void stor_publish(const tex_t *t, id<MTLTexture> mt) {
                      k.w, k.h, k.d, k.levels, k.target, k.samples, k.bpb, k.depth_fmt, o->k.w, o->k.h, o->k.d, o->k.levels, o->k.target, o->k.samples, o->k.bpb, o->k.depth_fmt, t->d.format); break; } }
         stor_ent *e = calloc(1, sizeof *e); if (!e) MDIE("storage entry");
         e->k = k; e->tex = (void *)CFBridgingRetain(mt); e->idle_fence = g_fence; e->acq = ++g_stor_acq_seq;
+        e->bytes = bytes; e->resv = STOR_BUDGET;   // the caller's serial_put registers it next
         nvn_hm_put(&g_by_storage, &e->k, e); uint64_t ok = obj_key(mt); nvn_hm_put(&g_stor_of_obj, &ok, e); g_stor_entries++;
+#if STOR_BUDGET
+        stor_gone_remade(&k);
+#endif
     }
     pthread_mutex_unlock(&g_smu);
 }
@@ -5701,9 +5838,69 @@ static void stor_collect_drop(int (^pick)(const stor_ent *), uint64_t *counter) 
     pthread_mutex_unlock(&g_smu);
     free(gone);
 }
+#if STOR_BUDGET
+/* Tears of the Kingdom NS2 on the Mac: when the storage entries nobody holds exceed TOTK_STOR_IDLE_MB (default 256 MiB; "off"
+   keeps the age rule only), the ones whose whole guest range layouts the game made later and still holds cover are
+   dropped, oldest idle first (totk_stor_budget.h). In a dragon fight each dynamic-resolution change left 1.4-2.4 GB of such
+   storage for ~600 submissions. The drop is the age rule's (stor_drop_locked). Not dropped: entries handed out and not yet
+   registered (resv), and entries a detached entry shares the key with (its take-back starts from this entry in
+   stor_acquire). Runs at most every 8 submissions, under g_smu. */
+#include "totk_stor_budget.h"
+#define STORB_MIN_IDLE 16   // a texture made again every frame comes back within a few submissions
+static uint64_t g_storb_passes, g_storb_over, g_storb_n, g_storb_bytes;
+static storb_result g_storb_last;
+static int64_t stor_budget_mb(void) {
+    static int64_t mb; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("TOTK_STOR_IDLE_MB"); char *end = NULL;
+        const int off = e && !strcmp(e, "off"), set = e && *e && !off;
+        const long long v = set ? strtoll(e, &end, 10) : 256;
+        const int bad = set && (*end || v < 0 || v > (1LL << 24));
+        mb = off ? -1 : bad ? 256 : v;
+        if (mb < 0) MLOG("[storage-budget] off (TOTK_STOR_IDLE_MB=off): storage nobody holds goes after %d submissions", STOR_IDLE_SUBMITS);
+        else MLOG("[storage-budget] storage nobody holds: budget %lld MiB (TOTK_STOR_IDLE_MB%s)", (long long)mb, bad ? " ignored: a number of MiB up to 16777216, or off" : "");
+    });
+    return mb;
+}
+static void stor_budget_pass(uint64_t fence, uint64_t idle) {
+    static uint64_t last;
+    const int64_t mb = stor_budget_mb();
+    if (mb < 0 || idle <= ((uint64_t)mb << 20) || fence < last + 8) return;
+    last = fence;
+    const uint64_t budget = (uint64_t)mb << 20;
+    pthread_mutex_lock(&g_smu);
+    const size_t cap = g_by_storage.cap ? g_by_storage.cap : 1;
+    storb_ent *a = malloc(cap * sizeof *a); void **picks = malloc(cap * sizeof *picks);
+    if (!a || !picks) { pthread_mutex_unlock(&g_smu); free(a); free(picks); return; }   // no memory now: the next pass tries again
+    int n = 0;
+    for (uint32_t i = 0; i < g_by_storage.cap; i++) {
+        stor_ent *e = g_by_storage.vals[i]; if (!e) continue;
+        int keep = e->resv > 0;
+        for (int d = 0; !keep && !e->nser && d < g_stor_ndet; d++) keep = !memcmp(&g_stor_det[d]->k, &e->k, sizeof e->k);
+        a[n++] = (storb_ent){ .lo = e->k.mem, .hi = e->k.mem + e->k.size, .acq = e->acq, .idle_fence = e->idle_fence, .bytes = e->bytes, .held = e->nser > 0, .keep = keep, .ref = e };
+    }
+    storb_result r; const int np = storb_pick(a, n, fence, budget, STORB_MIN_IDLE, picks, &r);
+    for (int i = 0; i < np; i++) { stor_ent *e = picks[i]; stor_gone_note(e, fence); stor_drop_locked(e); }
+    const uint64_t pass = ++g_storb_passes; g_storb_n += (uint64_t)np; g_storb_bytes += r.picked; g_storb_last = r;
+    if (r.idle - r.picked > budget) g_storb_over++;   // what is left over the budget is young, uncovered or kept
+    pthread_mutex_unlock(&g_smu);
+    free(a); free(picks);
+    if (pass <= 8) MLOG("[storage-budget] frame %llu, pass %llu: nobody holds %llu MiB (budget %lld MiB); dropped %d entries / %llu MiB that newer held layouts cover; kept %llu MiB young, %llu MiB uncovered, %llu MiB handed out or with a detached twin",
+                        (unsigned long long)mtl_present_count(), (unsigned long long)pass, (unsigned long long)(r.idle >> 20), (long long)mb, np, (unsigned long long)(r.picked >> 20),
+                        (unsigned long long)(r.young >> 20), (unsigned long long)(r.uncovered >> 20), (unsigned long long)(r.kept >> 20));
+}
+#endif
 static void stor_sweep(uint64_t fence) {
+#if STOR_BUDGET
+    __block uint64_t idle = 0;   // bytes nobody holds after the age rule (stor_budget_pass)
+    stor_collect_drop(^int(const stor_ent *e) { int drop = !e->nser && fence > e->idle_fence + STOR_IDLE_SUBMITS; if (!drop && !e->nser) idle += e->bytes; return drop; }, &g_stor_swept);
+#else
     stor_collect_drop(^int(const stor_ent *e) { return !e->nser && fence > e->idle_fence + STOR_IDLE_SUBMITS; }, &g_stor_swept);
+#endif
     stor_det_sweep(^int(const stor_ent *e) { return !e->nser && fence > e->idle_fence + STOR_IDLE_SUBMITS; }, &g_stor_swept);
+#if STOR_BUDGET
+    stor_budget_pass(fence, idle);
+#endif
 }
 /* Opt-in exact ownership inventory for GPU memory failures. A memory total
    cannot distinguish live guest storage from the no-holder retention window.
@@ -5755,6 +5952,17 @@ static void stor_memory_report(uint64_t frame) {
     MLOG("[storage] entries taken again after nobody held them, by submissions idle: 0-1 %llu, 2-4 %llu, 5-16 %llu, 17-64 %llu, 65-256 %llu, more %llu; a migration released %llu idle entries",
          (unsigned long long)g_stor_again[0], (unsigned long long)g_stor_again[1], (unsigned long long)g_stor_again[2], (unsigned long long)g_stor_again[3],
          (unsigned long long)g_stor_again[4], (unsigned long long)g_stor_again[5], (unsigned long long)g_alias_migrate_released);
+#if STOR_BUDGET
+    { pthread_mutex_lock(&g_smu);   // the submit thread writes them
+      const storb_result l = g_storb_last; const uint64_t passes = g_storb_passes, over = g_storb_over, n = g_storb_n, bytes = g_storb_bytes, cleared = g_storb_gone_cleared;
+      uint64_t re[4]; memcpy(re, g_storb_remade, sizeof re);
+      const int64_t mb = stor_budget_mb(); char mbs[24]; snprintf(mbs, sizeof mbs, "%lld", (long long)mb);
+      pthread_mutex_unlock(&g_smu);
+      MLOG("[storage-budget] budget %s MiB: %llu passes (%llu left more than the budget), dropped %llu entries / %llu MiB; made again after a drop, by submissions without a holder: 0-64 %llu, 65-256 %llu, 257-%d %llu, more %llu (key list cleared %llu times); last pass: nobody held %llu MiB = young %llu + uncovered %llu + handed out or detached twin %llu + covered %llu MiB",
+           mb < 0 ? "off" : mbs, (unsigned long long)passes, (unsigned long long)over, (unsigned long long)n, (unsigned long long)(bytes >> 20),
+           (unsigned long long)re[0], (unsigned long long)re[1], STOR_IDLE_SUBMITS, (unsigned long long)re[2], (unsigned long long)re[3], (unsigned long long)cleared,
+           (unsigned long long)(l.idle >> 20), (unsigned long long)(l.young >> 20), (unsigned long long)(l.uncovered >> 20), (unsigned long long)(l.kept >> 20), (unsigned long long)(l.covered >> 20)); }
+#endif
     totk_texture_lifetime_flush();
     static int init; static const char *path;
     if (!init) { init = 1; path = getenv("OOT_STORAGE_MEMORY_FILE"); }
@@ -5782,8 +5990,11 @@ static void stor_memory_report(uint64_t frame) {
             fputc('\t', file);
             for (int s = 0; s < e->nser; s++) fprintf(file, "%s%d", s ? "," : "", totk_serial_has(&g_dead_serial, e->ser[s]));
             id<MTLHeap> heap = texture.heap;
-            fprintf(file, "\t%llu\t%llu\t%llu\n", (unsigned long long)(uintptr_t)(__bridge void *)heap,
-                    (unsigned long long)heap.size, (unsigned long long)texture.heapOffset);
+            /* Last column: storage acquisitions since the game last made a texture of this entry. A held entry that is
+               old under a newer entry at the same guest memory is a render target the game may have replaced. */
+            fprintf(file, "\t%llu\t%llu\t%llu\t%llu\n", (unsigned long long)(uintptr_t)(__bridge void *)heap,
+                    (unsigned long long)heap.size, (unsigned long long)texture.heapOffset,
+                    (unsigned long long)(g_stor_acq_seq - e->acq));
         }
     }
     pthread_mutex_unlock(&g_smu);
@@ -5796,6 +6007,9 @@ static void stor_memory_report(uint64_t frame) {
 static void stor_drop_range(uintptr_t lo, uintptr_t hi) {
     stor_collect_drop(^int(const stor_ent *e) { return e->k.mem >= lo && e->k.mem < hi; }, &g_stor_dropped);
     stor_det_sweep(^int(const stor_ent *e) { return e->k.mem >= lo && e->k.mem < hi; }, &g_stor_dropped);
+#if STOR_BUDGET
+    pthread_mutex_lock(&g_smu); stor_gone_drop_range(lo, hi); pthread_mutex_unlock(&g_smu);
+#endif
 }
 /* Storage diagnostic accounting (g_smu held). */
 typedef struct {
@@ -6442,6 +6656,75 @@ static id<MTLTexture> reup_take(const reup_key *k) {
     if (hit) g_reup_reused++;
     return hit;
 }
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+/* Memory governor (see g_mg): the recycle pool, g_smu then g_reup_lk as in reup_take. At normal, entries unused for more than
+   REUP_IDLE submissions go; at warn and critical, every entry the GPU has finished with. Retired as reup_take retires them. */
+static void reup_trim(int level, uint64_t *eligible, uint64_t *queued) {
+    *eligible = *queued = 0;
+    const uint64_t done = __atomic_load_n(&g_done, __ATOMIC_ACQUIRE);
+    /* Called after the submission's commit, and the GPU has finished with every entry it takes: they retire at the fence
+       just submitted, so the idle drain frees them when no submission follows. */
+    const uint64_t saved_cut = t_retire_cut; t_retire_cut = g_fence + 1;
+    pthread_mutex_lock(&g_smu);
+    os_unfair_lock_lock(&g_reup_lk);
+    for (int i = 0; i < g_nreup; i++) {
+        if (g_reup[i].fence > done || (!level && g_reup[i].fence + REUP_IDLE >= done)) continue;
+        const uint64_t bytes = [(__bridge id<MTLTexture>)g_reup[i].tex allocatedSize];
+        *eligible += bytes; *queued += bytes;
+        defer_obj_release(CFBridgingRelease(g_reup[i].tex)); g_reup[i--] = g_reup[--g_nreup];
+    }
+    os_unfair_lock_unlock(&g_reup_lk);
+    pthread_mutex_unlock(&g_smu);
+    t_retire_cut = saved_cut;
+}
+/* Upload staging, submit thread, no open batch: pops the idle blocks from the highest index and stops at the first block
+   in flight or in the open batch's mask (a lower idle block stays), never below floor blocks. Returns the bytes released. */
+static uint64_t up_pool_trim(__strong id<MTLBuffer> *pool, _Atomic int *busy, int *npool, int floor, uint32_t mask, uint64_t *eligible) {
+    uint64_t freed = 0;
+    for (int i = floor; i < *npool; i++) if (!atomic_load(&busy[i]) && !(mask >> i & 1)) *eligible += pool[i].allocatedSize;
+    while (*npool > floor) {
+        const int i = *npool - 1;
+        if (atomic_load(&busy[i]) || (mask >> i & 1)) break;
+        freed += pool[i].allocatedSize; res_remove(pool[i]); pool[i] = nil; (*npool)--;
+    }
+    return freed;
+}
+/* Upload command allocators (not in the residency set): the idle ones from the highest slot, three stay. */
+static uint64_t up_alloc_trim(uint64_t *eligible) {
+    uint64_t freed = 0;
+    for (int i = 3; i < g_up_alloc_n; i++) if (!atomic_load(&g_up_alloc_busy[i])) *eligible += [g_up_alloc4[i] allocatedSize];
+    while (g_up_alloc_n > 3 && !atomic_load(&g_up_alloc_busy[g_up_alloc_n - 1])) { freed += [g_up_alloc4[g_up_alloc_n - 1] allocatedSize]; g_up_alloc4[--g_up_alloc_n] = nil; }
+    return freed;
+}
+/* Submission end, after pkg_evict_sweep (which stepped the controller; the texture copies were handled there). At normal the
+   recycle pool shrinks every REUP_IDLE submissions; at warn and critical, when the controller says trim now, the pool, the
+   upload staging and the upload allocators shrink. One residency commit, none under g_smu. */
+static uint64_t g_arena_bytes_released;   // defined with arena_trim
+static void memgov_submit_end(void) {
+    const int level = g_mg.level;
+    if (!level) {
+        static uint64_t last;
+        if (!g_mg.enabled || g_sub_serial - last < REUP_IDLE) return;
+        last = g_sub_serial;
+        uint64_t e, q; reup_trim(0, &e, &q);
+        if (q) MLOG("[memgov] recycle pool (normal): eligible %llu KB, released 0 KB, queued for deferred release %llu KB", (unsigned long long)(e >> 10), (unsigned long long)(q >> 10));
+        return;
+    }
+    if (!g_mg.trim) return;
+    uint64_t re, rq, pe = 0, se = 0, ae = 0, pf = 0, sf = 0, af = 0;
+    reup_trim(level, &re, &rq);
+    if (!g_up_cb) {
+        pf = up_pool_trim(g_up_pool, g_up_pool_busy, &g_up_pool_n, 2, g_up_batch_pool, &pe);
+        sf = up_pool_trim(g_up_spool, g_up_spool_busy, &g_up_spool_n, 2, g_up_batch_spool, &se);
+        af = up_alloc_trim(&ae);
+        if (pf + sf) res_commit();
+    }
+    /* A pass with nothing eligible logs only at a level change: pressure can last for hours. */
+    if (g_mg.changed || re || pe || se || ae) MLOG("[memgov] level %d trim: recycle pool eligible %llu KB, released 0, queued %llu KB; upload staging eligible %llu MB, released %llu MB, queued 0 (%d private + %d shared blocks kept); upload allocators eligible %llu MB, released %llu MB (%d kept); so far main allocators released %llu, arena blocks released %llu MB",
+         level, (unsigned long long)(re >> 10), (unsigned long long)(rq >> 10), (unsigned long long)((pe + se) >> 20), (unsigned long long)((pf + sf) >> 20), g_up_pool_n, g_up_spool_n,
+         (unsigned long long)(ae >> 20), (unsigned long long)(af >> 20), g_up_alloc_n, (unsigned long long)g_alloc_trimmed, (unsigned long long)(g_arena_bytes_released >> 20));
+}
+#endif
 /* Optional Mac diagnostic: Metal copies of large mipmapped CPU-pool textures leave out the top level: a quarter of the memory. The
    game samples them with normalised coordinates, so a texture one level smaller is drawn from what was its level 1 (on
    the 720p handheld screen most of them are minified anyway). Texture-ID views shift their level range (tex_by_id);
@@ -9983,8 +10266,18 @@ static void pkg_evict_sweep(void) {
        down to a power of two between 4 and 256 (128 for 6,000): a copy goes at most 3 % later. */
     static uint64_t every;
     if (!every) { every = 4; if (mode == 3) while (every < 256 && every * 2 <= idle_age / 32) every *= 2; }
-    if (!mode || (g_sub_serial & (every - 1))) return;
-    uint64_t avail = 0, want = 0;
+    /* TOTK2 on the Mac, memory governor: under macOS memory pressure (or the flag memgov) the copies idle for press_idle
+       submissions go as well, on a pass of their own that scans even when mode is 0 or this is not the mode's cycle; a
+       scan on the mode's cycle serves both. press_idle is decided before the return below. */
+    uint64_t press_idle = 0;
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+    const int press_due = memgov_copy_pass(&press_idle);
+#else
+    const int press_due = 0;
+#endif
+    const int normal_scan = mode && !(g_sub_serial & (every - 1));
+    if (!normal_scan && !press_due) return;
+    uint64_t avail = 0, want = 0, press_elig = 0, press_elig_n = 0; (void)press_elig; (void)press_elig_n;
     if (mode == 1) {
         avail = evict_available();
         const uint64_t over = res_over_working_set();
@@ -10025,13 +10318,19 @@ static void pkg_evict_sweep(void) {
         { NSUInteger pf = pk->tex.pixelFormat; int j = 0; for (; j < nfmt && fmt_pf[j] != pf; j++) {} if (j == nfmt && nfmt < 16) { fmt_pf[nfmt] = pf; fmt_b[nfmt] = 0; fmt_n[nfmt++] = 0; } if (j < 16) { fmt_b[j] += bytes; fmt_n[j]++; } }
         /* TOTK_TEX_EVICT_BACKOFF=1 (off by default, measured above): each time a copy was dropped and uploaded again
            doubles how long it may stay idle, up to 16 times the age. */
-        if (pk->used + (mode == 3 && evict_backoff_on() ? idle << MIN(pk->restores, 4) : idle) > g_sub_serial) continue;
+        const int normal_ok = normal_scan && pk->used + (mode == 3 && evict_backoff_on() ? idle << MIN(pk->restores, 4) : idle) <= g_sub_serial;
+        /* The pressure age doubles for each earlier drop and restore of the copy, up to 16 times, as the back-off above:
+           without it a copy the game uses every few seconds went and came back on every pass (R4: 12 copies, 7+ times). */
+        const int press_ok = press_idle && pk->used + (press_idle << MIN(pk->restores, 4)) <= g_sub_serial;
+        if (!normal_ok && !press_ok) continue;
+        if (press_ok) { press_elig += bytes; press_elig_n++; }
         if (n == cap) { cap = cap ? cap * 2 : 1024; c = realloc(c, cap * sizeof *c); if (!c) MDIE("evict candidates"); }
         uint64_t ser; memcpy(&ser, g_by_serial.keys + (size_t)i * g_by_serial.klen, 8);
         c[n++] = (evict_cand){(__bridge void *)pk, pk->used, bytes, ser};
     }
     if (mode == 2) want = total > budget ? total - budget / 10 * 9 : 0;
     if (mode == 3) want = UINT64_MAX;
+    if (press_idle) want = UINT64_MAX;   // the pressure age takes every copy that is old enough
     uint64_t freed = 0, k = 0;
     if (want && n) {
         qsort(c, n, sizeof *c, evict_cmp);
@@ -10048,6 +10347,11 @@ static void pkg_evict_sweep(void) {
     pthread_mutex_unlock(&g_smu);
     registry_unlock();
     free(c);
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+    if (press_idle && (g_mg.changed || press_elig_n)) MLOG("[memgov] copies (level %d, idle >= %llu submissions): eligible %llu MB (%llu), released 0 MB, queued for deferred release %llu MB (%llu); %llu copies / %llu MB kept",
+                         g_mg.level, (unsigned long long)press_idle, (unsigned long long)(press_elig >> 20), (unsigned long long)press_elig_n, (unsigned long long)(freed >> 20), (unsigned long long)k,
+                         (unsigned long long)(total_n - k), (unsigned long long)((total - freed) >> 20));
+#endif
     if (k) {
         g_pkg_evicted += k; g_pkg_evicted_mb_x += freed >> 20; g_evict_sweeps++;
         if (g_evict_sweeps <= 5 || g_evict_sweeps % 20 == 0)
@@ -10061,7 +10365,7 @@ static void pkg_evict_sweep(void) {
         MLOG("[copy-restore] uploaded again after a drop, by submissions since the last use: <6k %llu, <12k %llu, <24k %llu, <48k %llu, <96k %llu, <192k %llu, <384k %llu, more %llu; by earlier restores of the same copy: 0 %llu, 1 %llu, 2 %llu, 3 %llu, 4 %llu, 5 %llu, 6 %llu, 7+ %llu; %llu MB of guest bytes",
              (unsigned long long)g_pkg_gap[0], (unsigned long long)g_pkg_gap[1], (unsigned long long)g_pkg_gap[2], (unsigned long long)g_pkg_gap[3], (unsigned long long)g_pkg_gap[4], (unsigned long long)g_pkg_gap[5], (unsigned long long)g_pkg_gap[6], (unsigned long long)g_pkg_gap[7],
              (unsigned long long)g_pkg_gap_r[0], (unsigned long long)g_pkg_gap_r[1], (unsigned long long)g_pkg_gap_r[2], (unsigned long long)g_pkg_gap_r[3], (unsigned long long)g_pkg_gap_r[4], (unsigned long long)g_pkg_gap_r[5], (unsigned long long)g_pkg_gap_r[6], (unsigned long long)g_pkg_gap_r[7], (unsigned long long)(g_pkg_gap_bytes >> 20)); } }
-    if (k) {} else if (want && mode != 3) {   // mode 3 wants every idle copy: none idle is the normal case, not a shortfall
+    if (k) {} else if (want && mode != 3 && !press_idle) {   // mode 3 wants every idle copy: none idle is the normal case, not a shortfall
         static uint64_t last; if (g_sub_serial - last >= 300) { last = g_sub_serial;
             MLOG("贴图副本淘汰：可用 %llu MB，想释放 %llu MB，但没有闲置的副本（副本 %llu 张 / %llu MB）", (unsigned long long)(avail >> 20), (unsigned long long)(want >> 20), (unsigned long long)total_n, (unsigned long long)(total >> 20)); }
     }
@@ -10534,7 +10838,7 @@ static void arena_trim(uint64_t fence) {
     uint64_t done = __atomic_load_n(&g_done, __ATOMIC_ACQUIRE);
     for (NSInteger i = (NSInteger)g_arenas.count - 1; i >= 0; i--) {
         NvArena *it = g_arenas[(NSUInteger)i];
-        if (!it->fence || it->fence > done || it->fence + STOR_IDLE_SUBMITS >= fence) continue;
+        if (!it->fence || it->fence > done || it->fence + MG_ARENA_IDLE() >= fence) continue;
         if (it->fence > g_pend_reuse_done) continue;   // stricter than reuse: freed memory must not be read by a pending CPU write
         g_arenas_released++; g_arena_bytes_released += it->capacity;
         res_remove(it->buf); [g_arenas removeObjectAtIndex:(NSUInteger)i];
@@ -13234,6 +13538,9 @@ static void warm_worker(NSArray<NSString *> *paths, NSArray<NSString *> *files,
         par_miss_summary("预热结束");
     }
     par_flush_thread(); g_variant_bg = 0; par_write_in_place = 0;   // a queue thread: other work may run on it next
+#ifdef GAME_TOTK2
+    if (!g_compute_archive_tool) par_close_all("预热结束");
+#endif
     atomic_store(&g_warm_running, 0);
     if (runtime_warm_done) runtime_warm_done();
 }
@@ -13457,6 +13764,9 @@ static void warm_fill_archive(NSArray<NSString *> *paths, dispatch_semaphore_t d
         }
         [dict removeAllObjects];
         par_flush_thread(); atomic_store(&par_filling, 0); par_write_in_place = 0;
+#ifdef GAME_TOTK2
+        if (!g_compute_archive_tool) par_close_all("填充完成");
+#endif
         uint64_t nr = atomic_load(&fc->nr), nc = atomic_load(&fc->nc), nm = atomic_load(&fc->nm), nhave = atomic_load(&fc->nhave), nfail = atomic_load(&fc->nfail);
         free(fc);
         g_fill_last.render = nr; g_fill_last.compute = nc; g_fill_last.mesh = nm; g_fill_last.have = nhave; g_fill_last.failed = nfail; g_fill_last.seconds = (bp_now() - t0) / 1e9;
@@ -13584,7 +13894,12 @@ static void warm_start(void) {
     if (g_warm_started++) return;
     warm_filled();
     const char *e = getenv("DM_PSO_MANIFEST");
-    if (e && !strcmp(e, "off")) { warm_light(); play_base_take(); if (runtime_audio_hold) runtime_audio_hold(0); return; }
+    if (e && !strcmp(e, "off")) {
+#ifdef GAME_TOTK2
+        if (!g_compute_archive_tool) par_close_all("没有预热");   // no warm-up: the open-file limit starts now
+#endif
+        warm_light(); play_base_take(); if (runtime_audio_hold) runtime_audio_hold(0); return;
+    }
     NSString *dir = g_shmap_path.stringByDeletingLastPathComponent;
     NSString *title = [dir stringByAppendingPathComponent:@"pso_title.tsv"];
     NSString *user = device_list();   // this device's one list (totk_device_list.h): the "user" list of warm_resident_lists
