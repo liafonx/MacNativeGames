@@ -5,9 +5,12 @@
   caps how much of it the game can touch in long play. The heap size is stored atomically: the drop recorder's heap row
   reads it on its own thread (runtime_guest_regions).
 - Pipeline archives: the start-up warm-up keeps every archive file it opens; when it ends, par_close_all closes them all
-  and starts the open-file limit (totk_pipeline_archive.h). The packaging tool keeps its files."""
+  and starts the open-file limit (totk_pipeline_archive.h). The packaging tool keeps its files.
+- Memory governor (totk_mem_gov.h, nvn_mtl.m, GAME_TOTK2 on the Mac only): the level controller runs in tests/test_mem_gov.c;
+  the source checks below pin where each cache trim takes its level."""
 import re
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -86,6 +89,92 @@ class StorageAge(unittest.TestCase):
         row_end = report[report.index('id<MTLHeap> heap = texture.heap;'):]
         self.assertIn('"\\t%llu\\t%llu\\t%llu\\t%llu\\n"', row_end)
         self.assertIn('(unsigned long long)(g_stor_acq_seq - e->acq));', row_end)
+
+
+class MemoryGovernor(unittest.TestCase):
+    src = (NVN / 'nvn_mtl.m').read_text()
+
+    def test_the_level_controller(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / 'mem_gov'
+            subprocess.run(['xcrun', 'clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
+                            '-fno-sanitize-recover=all', str(ROOT / 'tests/test_mem_gov.c'), '-o', str(exe)], check=True)
+            run = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn('mem_gov: ok', run.stdout)
+
+    def test_only_the_tk2_mac_build_has_the_governor(self):
+        guard = '#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE\n'
+        self.assertIn(guard + '/* Memory governor (Tears of the Kingdom NS2, Mac).', self.src)
+        self.assertTrue(self.src.index(guard + '/* Memory governor') < self.src.index('#include "totk_mem_gov.h"'))
+        # every other build keeps the old thresholds and has no hook
+        other = self.src[self.src.index('#define MG_ALLOC_IDLE() memgov_alloc_idle(g_mg.level)'):]
+        other = other[other.index('#else\n'):other.index('#endif\n')]
+        self.assertIn('#define MG_ALLOC_IDLE() ALLOC_IDLE_SUBS', other)
+        self.assertIn('#define MG_ARENA_IDLE() STOR_IDLE_SUBMITS', other)
+        self.assertIn('#define memgov_submit_end() ((void)0)', other)
+        start = self.src.index(guard + '/* Memory governor (see g_mg): the recycle pool')
+        end = self.src.index('static void memgov_submit_end(void) {')
+        for tail in ('static void reup_trim(', 'static uint64_t up_pool_trim(', 'static uint64_t up_alloc_trim('):
+            self.assertTrue(start < self.src.index(tail) < end)
+        self.assertTrue(self.src[end:].split('\n}\n', 1)[1].startswith('#endif\n'))
+        self.assertEqual(self.src.count('DISPATCH_SOURCE_TYPE_MEMORYPRESSURE'), 1)
+        self.assertIn('dispatch_queue_create("dm.nvn.memgov"', self.src)   # its own queue, not the Metal feedback queue
+        self.assertIn('if (!strcmp(name, "memgov")) {', self.src)
+
+    def test_the_hook_follows_the_copy_sweep(self):
+        commit = body(self.src, 'uint64_t mtl_sub_commit(void) {')
+        self.assertRegex(commit, r'\n    pkg_evict_sweep\(\);[^\n]*\n    memgov_submit_end\(\);')
+
+    def test_the_pressure_pass_is_decided_before_the_early_return(self):
+        sweep = body(self.src, 'static void pkg_evict_sweep(void) {')
+        due = sweep.index('memgov_copy_pass(&press_idle)')
+        ret = sweep.index('if (!normal_scan && !press_due) return;')
+        self.assertLess(due, ret)
+        self.assertLess(ret, sweep.index('treg_merge_used_locked();'))
+        self.assertNotIn('if (!mode || (g_sub_serial & (every - 1))) return;', sweep)
+        # the pressure age applies at candidate selection, after the merge; the restore back-off lengthens both ages
+        pick = sweep[sweep.index('treg_merge_used_locked();'):]
+        self.assertIn('pk->used + (mode == 3 && evict_backoff_on() ? idle << MIN(pk->restores, 4) : idle) <= g_sub_serial;', pick)
+        self.assertIn('press_idle && pk->used + (press_idle << MIN(pk->restores, 4)) <= g_sub_serial;', pick)
+        self.assertIn('if (!pk->tex || pk->owned || pk->hashed) continue;', pick)
+        self.assertIn('if (!normal_ok && !press_ok) continue;', pick)
+        # TOTK_TEX_EVICT=0 also stops the pressure pass
+        copy = body(self.src, 'static int memgov_copy_pass(uint64_t *idle) {')
+        self.assertIn('memgov_copy_off()', copy)
+        self.assertIn('getenv("TOTK_TEX_EVICT")', body(self.src, 'static int memgov_copy_off(void) {'))
+
+    def test_the_trims_pop_only_the_idle_tail_and_keep_their_floors(self):
+        pool = body(self.src, 'static uint64_t up_pool_trim(')
+        self.assertIn('while (*npool > floor) {', pool)
+        self.assertIn('if (atomic_load(&busy[i]) || (mask >> i & 1)) break;', pool)
+        self.assertLess(pool.index('res_remove(pool[i])'), pool.index('pool[i] = nil'))
+        alloc = body(self.src, 'static uint64_t up_alloc_trim(')
+        self.assertIn('while (g_up_alloc_n > 3 && !atomic_load(&g_up_alloc_busy[g_up_alloc_n - 1]))', alloc)
+        self.assertNotIn('res_remove', alloc)   # upload allocators are not in the residency set
+        end = body(self.src, 'static void memgov_submit_end(void) {')
+        self.assertIn('if (!g_up_cb) {', end)
+        self.assertIn('up_pool_trim(g_up_pool, g_up_pool_busy, &g_up_pool_n, 2, g_up_batch_pool, &pe)', end)
+        self.assertIn('up_pool_trim(g_up_spool, g_up_spool_busy, &g_up_spool_n, 2, g_up_batch_spool, &se)', end)
+        self.assertEqual(end.count('res_commit();'), 1)
+        self.assertLess(end.index('reup_trim(level, &re, &rq);'), end.index('res_commit();'))   # none inside the pool's locks
+
+    def test_the_recycle_pool_takes_its_locks_in_order(self):
+        reup = body(self.src, 'static void reup_trim(')
+        self.assertLess(reup.index('pthread_mutex_lock(&g_smu);'), reup.index('os_unfair_lock_lock(&g_reup_lk);'))
+        self.assertIn('if (g_reup[i].fence > done || (!level && g_reup[i].fence + REUP_IDLE >= done)) continue;', reup)
+        self.assertIn('defer_obj_release(CFBridgingRelease(g_reup[i].tex));', reup)
+        self.assertNotIn('g_mu', reup)
+        end = body(self.src, 'static void memgov_submit_end(void) {')
+        self.assertIn('g_sub_serial - last < REUP_IDLE', end)   # normal level: every REUP_IDLE submissions
+
+    def test_the_other_trims_keep_their_predicates_and_take_the_level(self):
+        begin = body(self.src, 'void mtl_sub_begin(void) {')
+        self.assertIn('g_alloc_fence[g_alloc_n - 1] <= done && g_alloc_subs - g_alloc_used[g_alloc_n - 1] > MG_ALLOC_IDLE())', begin)
+        arena = body(self.src, 'static void arena_trim(uint64_t fence) {')
+        self.assertIn('if (!it->fence || it->fence > done || it->fence + MG_ARENA_IDLE() >= fence) continue;', arena)
+        self.assertIn('if (it->fence > g_pend_reuse_done) continue;', arena)
+        self.assertIn('#define STOR_IDLE_SUBMITS 600\n', self.src)
 
 
 if __name__ == '__main__':

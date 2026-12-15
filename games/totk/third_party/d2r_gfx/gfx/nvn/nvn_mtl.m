@@ -1879,6 +1879,64 @@ static _Atomic int g_cg_on = -1; static int g_cg_force_layers, g_cg_cur, g_cg_pe
 static void cg_flush(void); static int cg_op_safe(unsigned op); static int cg_rt_match(const p_set_rt *r); static void cg_stats_line(void);
 static void skv_set(int on); static int skv_retest(void);   // invisible-draw skipping: runtime switch (flag skip_invisible) and the retest period
 static uint64_t g_sub_serial;   // 第几次提交（并行预编「每次提交只预测一次」用） | Submission index (used by the parallel precompile's 'predict only once per submission')
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+/* Memory governor (Tears of the Kingdom NS2, Mac). totk_mem_gov.h picks the level: the macOS memory-pressure level, or the
+   level of the in-game flag "memgov <0|1|2>", whichever is higher. Each cache trim keeps its own predicates and takes the
+   level for its idle threshold: texture copies (pkg_evict_sweep), the re-upload recycle pool (reup_trim), upload staging
+   and upload allocators (up_trim), main command allocators (mtl_sub_begin) and argument arenas (arena_trim). The trims run
+   on the submit thread at submission end (memgov_submit_end), so they run only while the game submits. TOTK_MEMGOV=0 turns
+   the governor off. Render-target storage and the c1 banks are not trimmed. */
+#include "totk_mem_gov.h"
+static memgov_t g_mg;   // replay thread only
+static _Atomic int g_mg_src, g_mg_force; static _Atomic uint64_t g_mg_src_ns;   // the pressure source's level and its time; the flag's level
+static double g_mg_rate;   // submissions a second over the last two seconds, the rate mode 3 of pkg_evict_sweep uses for TOTK_TEX_EVICT_SECONDS
+static void memgov_submit_end(void);
+static void memgov_source_start(void) {
+    dispatch_queue_t q = dispatch_queue_create("dm.nvn.memgov", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, q);
+    if (!src) { MLOG("[memgov] the memory-pressure source was not made; only the flag forces a level"); return; }
+    dispatch_source_set_event_handler(src, ^{   // only stores: the trims run on the submit thread
+        atomic_store(&g_mg_src_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+        atomic_store(&g_mg_src, memgov_level_from_dispatch(dispatch_source_get_data(src)));
+    });
+    dispatch_resume(src);
+}
+/* Once a submission (pkg_evict_sweep calls it first): follow the sources, log a level change. */
+static void memgov_tick(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        memgov_init(&g_mg, getenv("TOTK_MEMGOV"));
+        if (g_mg.enabled) memgov_source_start();
+        MLOG("[memgov] %s (warn: copies idle 10 s, allocators 240 and arenas 60 submissions; critical: 2 s, 60 and 60; TOTK_MEMGOV=0 off)", g_mg.enabled ? "on" : "off");
+    });
+    if (!g_mg.enabled) return;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    static uint64_t t0, s0;
+    if (!t0) { t0 = now; s0 = g_sub_serial; }
+    else if (now - t0 >= 2000000000ull) { g_mg_rate = (double)(g_sub_serial - s0) * 1e9 / (double)(now - t0); t0 = now; s0 = g_sub_serial; }
+    const int src = atomic_load(&g_mg_src), frc = atomic_load(&g_mg_force), old = g_mg.level;
+    memgov_step(&g_mg, src, frc, now);
+    if (g_mg.changed) {
+        const uint64_t sn = atomic_load(&g_mg_src_ns);
+        MLOG("[memgov] level %d -> %d (source %d, flag %d; the source's last event was %.1f s before this submission)", old, g_mg.level, src, frc, sn ? (double)(now - sn) / 1e9 : -1.0);
+    }
+}
+static int memgov_copy_off(void) { static int off = -1; if (off < 0) { const char *e = getenv("TOTK_TEX_EVICT"); off = e && !atoi(e); } return off; }
+/* Steps the controller. 1 when a pressure pass over the texture copies is due now; *idle: the age in submissions for it. */
+static int memgov_copy_pass(uint64_t *idle) {
+    memgov_tick();
+    *idle = 0;
+    if (!g_mg.trim || memgov_copy_off()) return 0;
+    *idle = (uint64_t)(g_mg_rate * memgov_copy_age_s(g_mg.level));
+    return *idle != 0;
+}
+#define MG_ALLOC_IDLE() memgov_alloc_idle(g_mg.level)
+#define MG_ARENA_IDLE() memgov_arena_idle(g_mg.level)
+#else
+#define MG_ALLOC_IDLE() ALLOC_IDLE_SUBS
+#define MG_ARENA_IDLE() STOR_IDLE_SUBMITS
+#define memgov_submit_end() ((void)0)
+#endif
 static void pt_apply_request(void);
 static int g_sub_chunks; static uint64_t g_chunk_mark, g_stat_draw; static void chunk_cfg(void);   // mid-submission commits, defined before mtl_sub_commit
 static int g_nupd, g_nshadow; static inline int upd_guard(uint64_t lo, uint64_t hi);   // renamed uniform updates, defined with mtl_sub_update
@@ -1908,7 +1966,7 @@ void mtl_sub_begin(void) {
     // pick an allocator the GPU has finished with; if all are in use create a new one; only at the cap wait for the oldest one. How far ahead it runs is bounded by the wait where the game acquires the swapchain texture, same as the old interface.
     int alloc_i = -1; uint64_t done = g_done;
     g_alloc_subs++;
-    while (g_alloc_n > 3 && alloc_trim_on() && g_alloc_fence[g_alloc_n - 1] <= done && g_alloc_subs - g_alloc_used[g_alloc_n - 1] > ALLOC_IDLE_SUBS) {
+    while (g_alloc_n > 3 && alloc_trim_on() && g_alloc_fence[g_alloc_n - 1] <= done && g_alloc_subs - g_alloc_used[g_alloc_n - 1] > MG_ALLOC_IDLE()) {
         g_alloc4[--g_alloc_n] = nil; g_alloc_fence[g_alloc_n] = 0; g_alloc_trimmed++;
         if (g_alloc_trimmed <= 3 || !(g_alloc_trimmed & (g_alloc_trimmed - 1))) MLOG("[alloc] released an idle command allocator (%llu so far); %d kept", (unsigned long long)g_alloc_trimmed, g_alloc_n);
     }
@@ -4108,6 +4166,7 @@ uint64_t mtl_sub_commit(void) {
     treg_sweep_replaced();   // descriptor caches must not retain replaced CPU-uploaded storage indefinitely
     type_views_sweep_retired();
     pkg_evict_sweep();   // TOTK (iPhone): drop long-unused copies of CPU-pool textures under memory pressure
+    memgov_submit_end();   // TOTK2 (Mac): the governor's trims of the other caches
     pkg_orphan_report();
     g_alloc_fence[g_alloc_cur] = fence;
     g_cb = nil;
@@ -4756,6 +4815,12 @@ void dm_gfx_set_flag(const char *name, int v) {
         MLOG("[flag] frag_skip = %d (from the next pass begin; measurement)", v); return;
     }
     if (!strcmp(name, "draw_barriers_stats")) { atomic_store_explicit(&g_oot_bar_dump, 1, memory_order_relaxed); return; }
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+    if (!strcmp(name, "memgov")) {   // 0 no force, 1 warn, 2 critical: the governor takes the higher of this and the system's level
+        if (v < 0 || v > 2) { MLOG("[flag] memgov requires 0|1|2"); return; }
+        atomic_store(&g_mg_force, v); MLOG("[flag] memgov = %d (applies from the next submission)", v); return;
+    }
+#endif
     if (!strcmp(name, "pass_gpu")) {
         if (v < 0 || v > 120) { MLOG("[flag] pass_gpu requires 0..120 frames"); return; }
         atomic_store_explicit(&g_pt_request, v, memory_order_relaxed);
@@ -6445,6 +6510,72 @@ static id<MTLTexture> reup_take(const reup_key *k) {
     if (hit) g_reup_reused++;
     return hit;
 }
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+/* Memory governor (see g_mg): the recycle pool, g_smu then g_reup_lk as in reup_take. At normal, entries unused for more than
+   REUP_IDLE submissions go; at warn and critical, every entry the GPU has finished with. Retired as reup_take retires them. */
+static void reup_trim(int level, uint64_t *eligible, uint64_t *queued) {
+    *eligible = *queued = 0;
+    if (!g_nreup) return;
+    const uint64_t done = __atomic_load_n(&g_done, __ATOMIC_ACQUIRE);
+    pthread_mutex_lock(&g_smu);
+    os_unfair_lock_lock(&g_reup_lk);
+    for (int i = 0; i < g_nreup; i++) {
+        if (g_reup[i].fence > done || (!level && g_reup[i].fence + REUP_IDLE >= done)) continue;
+        const uint64_t bytes = [(__bridge id<MTLTexture>)g_reup[i].tex allocatedSize];
+        *eligible += bytes; *queued += bytes;
+        defer_obj_release(CFBridgingRelease(g_reup[i].tex)); g_reup[i--] = g_reup[--g_nreup];
+    }
+    os_unfair_lock_unlock(&g_reup_lk);
+    pthread_mutex_unlock(&g_smu);
+}
+/* Upload staging, submit thread, no open batch: pops the idle blocks from the highest index and stops at the first block
+   in flight or in the open batch's mask (a lower idle block stays), never below floor blocks. Returns the bytes released. */
+static uint64_t up_pool_trim(__strong id<MTLBuffer> *pool, _Atomic int *busy, int *npool, int floor, uint32_t mask, uint64_t *eligible) {
+    uint64_t freed = 0;
+    for (int i = floor; i < *npool; i++) if (!atomic_load(&busy[i]) && !(mask >> i & 1)) *eligible += pool[i].allocatedSize;
+    while (*npool > floor) {
+        const int i = *npool - 1;
+        if (atomic_load(&busy[i]) || (mask >> i & 1)) break;
+        freed += pool[i].allocatedSize; res_remove(pool[i]); pool[i] = nil; (*npool)--;
+    }
+    return freed;
+}
+/* Upload command allocators (not in the residency set): the idle ones from the highest slot, three stay. */
+static uint64_t up_alloc_trim(uint64_t *eligible) {
+    uint64_t freed = 0;
+    for (int i = 3; i < g_up_alloc_n; i++) if (!atomic_load(&g_up_alloc_busy[i])) *eligible += [g_up_alloc4[i] allocatedSize];
+    while (g_up_alloc_n > 3 && !atomic_load(&g_up_alloc_busy[g_up_alloc_n - 1])) { freed += [g_up_alloc4[g_up_alloc_n - 1] allocatedSize]; g_up_alloc4[--g_up_alloc_n] = nil; }
+    return freed;
+}
+/* Submission end, after pkg_evict_sweep (which stepped the controller; the texture copies were handled there). At normal the
+   recycle pool shrinks every REUP_IDLE submissions; at warn and critical, when the controller says trim now, the pool, the
+   upload staging and the upload allocators shrink. One residency commit, none under g_smu. */
+static uint64_t g_arena_bytes_released;   // defined with arena_trim
+static void memgov_submit_end(void) {
+    const int level = g_mg.level;
+    if (!level) {
+        static uint64_t last;
+        if (!g_mg.enabled || g_sub_serial - last < REUP_IDLE) return;
+        last = g_sub_serial;
+        uint64_t e, q; reup_trim(0, &e, &q);
+        if (q) MLOG("[memgov] recycle pool (normal): eligible %llu KB, released 0 KB, queued for deferred release %llu KB", (unsigned long long)(e >> 10), (unsigned long long)(q >> 10));
+        return;
+    }
+    if (!g_mg.trim) return;
+    uint64_t re, rq, pe = 0, se = 0, ae = 0, pf = 0, sf = 0, af = 0;
+    reup_trim(level, &re, &rq);
+    if (!g_up_cb) {
+        pf = up_pool_trim(g_up_pool, g_up_pool_busy, &g_up_pool_n, 2, g_up_batch_pool, &pe);
+        sf = up_pool_trim(g_up_spool, g_up_spool_busy, &g_up_spool_n, 2, g_up_batch_spool, &se);
+        af = up_alloc_trim(&ae);
+        if (pf + sf) res_commit();
+    }
+    /* A pass with nothing eligible logs only at a level change: pressure can last for hours. */
+    if (g_mg.changed || re || pe || se || ae) MLOG("[memgov] level %d trim: recycle pool eligible %llu KB, released 0, queued %llu KB; upload staging eligible %llu MB, released %llu MB, queued 0 (%d private + %d shared blocks kept); upload allocators eligible %llu MB, released %llu MB (%d kept); so far main allocators released %llu, arena blocks released %llu MB",
+         level, (unsigned long long)(re >> 10), (unsigned long long)(rq >> 10), (unsigned long long)((pe + se) >> 20), (unsigned long long)((pf + sf) >> 20), g_up_pool_n, g_up_spool_n,
+         (unsigned long long)(ae >> 20), (unsigned long long)(af >> 20), g_up_alloc_n, (unsigned long long)g_alloc_trimmed, (unsigned long long)(g_arena_bytes_released >> 20));
+}
+#endif
 /* Optional Mac diagnostic: Metal copies of large mipmapped CPU-pool textures leave out the top level: a quarter of the memory. The
    game samples them with normalised coordinates, so a texture one level smaller is drawn from what was its level 1 (on
    the 720p handheld screen most of them are minified anyway). Texture-ID views shift their level range (tex_by_id);
@@ -9986,8 +10117,18 @@ static void pkg_evict_sweep(void) {
        down to a power of two between 4 and 256 (128 for 6,000): a copy goes at most 3 % later. */
     static uint64_t every;
     if (!every) { every = 4; if (mode == 3) while (every < 256 && every * 2 <= idle_age / 32) every *= 2; }
-    if (!mode || (g_sub_serial & (every - 1))) return;
-    uint64_t avail = 0, want = 0;
+    /* TOTK2 on the Mac, memory governor: under macOS memory pressure (or the flag memgov) the copies idle for press_idle
+       submissions go as well, on a pass of their own that scans even when mode is 0 or this is not the mode's cycle; a
+       scan on the mode's cycle serves both. press_idle is decided before the return below. */
+    uint64_t press_idle = 0;
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+    const int press_due = memgov_copy_pass(&press_idle);
+#else
+    const int press_due = 0;
+#endif
+    const int normal_scan = mode && !(g_sub_serial & (every - 1));
+    if (!normal_scan && !press_due) return;
+    uint64_t avail = 0, want = 0, press_elig = 0, press_elig_n = 0; (void)press_elig; (void)press_elig_n;
     if (mode == 1) {
         avail = evict_available();
         const uint64_t over = res_over_working_set();
@@ -10028,13 +10169,19 @@ static void pkg_evict_sweep(void) {
         { NSUInteger pf = pk->tex.pixelFormat; int j = 0; for (; j < nfmt && fmt_pf[j] != pf; j++) {} if (j == nfmt && nfmt < 16) { fmt_pf[nfmt] = pf; fmt_b[nfmt] = 0; fmt_n[nfmt++] = 0; } if (j < 16) { fmt_b[j] += bytes; fmt_n[j]++; } }
         /* TOTK_TEX_EVICT_BACKOFF=1 (off by default, measured above): each time a copy was dropped and uploaded again
            doubles how long it may stay idle, up to 16 times the age. */
-        if (pk->used + (mode == 3 && evict_backoff_on() ? idle << MIN(pk->restores, 4) : idle) > g_sub_serial) continue;
+        const int normal_ok = normal_scan && pk->used + (mode == 3 && evict_backoff_on() ? idle << MIN(pk->restores, 4) : idle) <= g_sub_serial;
+        /* The pressure age doubles for each earlier drop and restore of the copy, up to 16 times, as the back-off above:
+           without it a copy the game uses every few seconds went and came back on every pass (R4: 12 copies, 7+ times). */
+        const int press_ok = press_idle && pk->used + (press_idle << MIN(pk->restores, 4)) <= g_sub_serial;
+        if (!normal_ok && !press_ok) continue;
+        if (press_ok) { press_elig += bytes; press_elig_n++; }
         if (n == cap) { cap = cap ? cap * 2 : 1024; c = realloc(c, cap * sizeof *c); if (!c) MDIE("evict candidates"); }
         uint64_t ser; memcpy(&ser, g_by_serial.keys + (size_t)i * g_by_serial.klen, 8);
         c[n++] = (evict_cand){(__bridge void *)pk, pk->used, bytes, ser};
     }
     if (mode == 2) want = total > budget ? total - budget / 10 * 9 : 0;
     if (mode == 3) want = UINT64_MAX;
+    if (press_idle) want = UINT64_MAX;   // the pressure age takes every copy that is old enough
     uint64_t freed = 0, k = 0;
     if (want && n) {
         qsort(c, n, sizeof *c, evict_cmp);
@@ -10051,6 +10198,11 @@ static void pkg_evict_sweep(void) {
     pthread_mutex_unlock(&g_smu);
     registry_unlock();
     free(c);
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+    if (press_idle && (g_mg.changed || press_elig_n)) MLOG("[memgov] copies (level %d, idle >= %llu submissions): eligible %llu MB (%llu), released 0 MB, queued for deferred release %llu MB (%llu); %llu copies / %llu MB kept",
+                         g_mg.level, (unsigned long long)press_idle, (unsigned long long)(press_elig >> 20), (unsigned long long)press_elig_n, (unsigned long long)(freed >> 20), (unsigned long long)k,
+                         (unsigned long long)(total_n - k), (unsigned long long)((total - freed) >> 20));
+#endif
     if (k) {
         g_pkg_evicted += k; g_pkg_evicted_mb_x += freed >> 20; g_evict_sweeps++;
         if (g_evict_sweeps <= 5 || g_evict_sweeps % 20 == 0)
@@ -10064,7 +10216,7 @@ static void pkg_evict_sweep(void) {
         MLOG("[copy-restore] uploaded again after a drop, by submissions since the last use: <6k %llu, <12k %llu, <24k %llu, <48k %llu, <96k %llu, <192k %llu, <384k %llu, more %llu; by earlier restores of the same copy: 0 %llu, 1 %llu, 2 %llu, 3 %llu, 4 %llu, 5 %llu, 6 %llu, 7+ %llu; %llu MB of guest bytes",
              (unsigned long long)g_pkg_gap[0], (unsigned long long)g_pkg_gap[1], (unsigned long long)g_pkg_gap[2], (unsigned long long)g_pkg_gap[3], (unsigned long long)g_pkg_gap[4], (unsigned long long)g_pkg_gap[5], (unsigned long long)g_pkg_gap[6], (unsigned long long)g_pkg_gap[7],
              (unsigned long long)g_pkg_gap_r[0], (unsigned long long)g_pkg_gap_r[1], (unsigned long long)g_pkg_gap_r[2], (unsigned long long)g_pkg_gap_r[3], (unsigned long long)g_pkg_gap_r[4], (unsigned long long)g_pkg_gap_r[5], (unsigned long long)g_pkg_gap_r[6], (unsigned long long)g_pkg_gap_r[7], (unsigned long long)(g_pkg_gap_bytes >> 20)); } }
-    if (k) {} else if (want && mode != 3) {   // mode 3 wants every idle copy: none idle is the normal case, not a shortfall
+    if (k) {} else if (want && mode != 3 && !press_idle) {   // mode 3 wants every idle copy: none idle is the normal case, not a shortfall
         static uint64_t last; if (g_sub_serial - last >= 300) { last = g_sub_serial;
             MLOG("贴图副本淘汰：可用 %llu MB，想释放 %llu MB，但没有闲置的副本（副本 %llu 张 / %llu MB）", (unsigned long long)(avail >> 20), (unsigned long long)(want >> 20), (unsigned long long)total_n, (unsigned long long)(total >> 20)); }
     }
@@ -10537,7 +10689,7 @@ static void arena_trim(uint64_t fence) {
     uint64_t done = __atomic_load_n(&g_done, __ATOMIC_ACQUIRE);
     for (NSInteger i = (NSInteger)g_arenas.count - 1; i >= 0; i--) {
         NvArena *it = g_arenas[(NSUInteger)i];
-        if (!it->fence || it->fence > done || it->fence + STOR_IDLE_SUBMITS >= fence) continue;
+        if (!it->fence || it->fence > done || it->fence + MG_ARENA_IDLE() >= fence) continue;
         if (it->fence > g_pend_reuse_done) continue;   // stricter than reuse: freed memory must not be read by a pending CPU write
         g_arenas_released++; g_arena_bytes_released += it->capacity;
         res_remove(it->buf); [g_arenas removeObjectAtIndex:(NSUInteger)i];
