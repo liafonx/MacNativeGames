@@ -1913,7 +1913,10 @@ static void memgov_tick(void) {
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     static uint64_t t0, s0;
     if (!t0) { t0 = now; s0 = g_sub_serial; }
-    else if (now - t0 >= 2000000000ull) { g_mg_rate = (double)(g_sub_serial - s0) * 1e9 / (double)(now - t0); t0 = now; s0 = g_sub_serial; }
+    else if (now - t0 >= 2000000000ull) {   // a window longer than 4 s spans a pause: the rate before it stays
+        if (now - t0 <= 4000000000ull) g_mg_rate = (double)(g_sub_serial - s0) * 1e9 / (double)(now - t0);
+        t0 = now; s0 = g_sub_serial;
+    }
     const int src = atomic_load(&g_mg_src), frc = atomic_load(&g_mg_force), old = g_mg.level;
     memgov_step(&g_mg, src, frc, now);
     if (g_mg.changed) {
@@ -1926,8 +1929,9 @@ static int memgov_copy_off(void) { static int off = -1; if (off < 0) { const cha
 static int memgov_copy_pass(uint64_t *idle) {
     memgov_tick();
     *idle = 0;
-    if (!g_mg.trim || memgov_copy_off()) return 0;
-    *idle = (uint64_t)(g_mg_rate * memgov_copy_age_s(g_mg.level));
+    if (!g_mg.trim || memgov_copy_off() || !g_mg_rate) return 0;   // no copy pass before the first rate sample
+    /* At least 30 submissions a second: a window of a few slow frames would make the age a few submissions. */
+    *idle = (uint64_t)((g_mg_rate < 30 ? 30 : g_mg_rate) * memgov_copy_age_s(g_mg.level));
     return *idle != 0;
 }
 #define MG_ALLOC_IDLE() memgov_alloc_idle(g_mg.level)
@@ -6515,8 +6519,10 @@ static id<MTLTexture> reup_take(const reup_key *k) {
    REUP_IDLE submissions go; at warn and critical, every entry the GPU has finished with. Retired as reup_take retires them. */
 static void reup_trim(int level, uint64_t *eligible, uint64_t *queued) {
     *eligible = *queued = 0;
-    if (!g_nreup) return;
     const uint64_t done = __atomic_load_n(&g_done, __ATOMIC_ACQUIRE);
+    /* Called after the submission's commit, and the GPU has finished with every entry it takes: they retire at the fence
+       just submitted, so the idle drain frees them when no submission follows. */
+    const uint64_t saved_cut = t_retire_cut; t_retire_cut = g_fence + 1;
     pthread_mutex_lock(&g_smu);
     os_unfair_lock_lock(&g_reup_lk);
     for (int i = 0; i < g_nreup; i++) {
@@ -6527,6 +6533,7 @@ static void reup_trim(int level, uint64_t *eligible, uint64_t *queued) {
     }
     os_unfair_lock_unlock(&g_reup_lk);
     pthread_mutex_unlock(&g_smu);
+    t_retire_cut = saved_cut;
 }
 /* Upload staging, submit thread, no open batch: pops the idle blocks from the highest index and stops at the first block
    in flight or in the open batch's mask (a lower idle block stays), never below floor blocks. Returns the bytes released. */

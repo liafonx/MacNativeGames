@@ -165,6 +165,15 @@ class MemoryGovernor(unittest.TestCase):
         self.assertIn('if (g_reup[i].fence > done || (!level && g_reup[i].fence + REUP_IDLE >= done)) continue;', reup)
         self.assertIn('defer_obj_release(CFBridgingRelease(g_reup[i].tex));', reup)
         self.assertNotIn('g_mu', reup)
+        self.assertNotIn('if (!g_nreup) return;', reup)   # the count is read under the locks
+        # committed submission: the entries retire at its fence, and the cut is restored
+        self.assertLess(reup.index('t_retire_cut = g_fence + 1;'), reup.index('pthread_mutex_lock(&g_smu);'))
+        self.assertLess(reup.index('pthread_mutex_unlock(&g_smu);'), reup.index('t_retire_cut = saved_cut;'))
+        copy = body(self.src, 'static int memgov_copy_pass(uint64_t *idle) {')
+        self.assertIn('(g_mg_rate < 30 ? 30 : g_mg_rate) * memgov_copy_age_s(g_mg.level)', copy)   # no near-zero age after slow frames
+        self.assertIn('|| !g_mg_rate) return 0;', copy)   # no copy pass before the first rate sample
+        tick = body(self.src, 'static void memgov_tick(void) {')
+        self.assertIn('if (now - t0 <= 4000000000ull) g_mg_rate =', tick)   # a window across a pause keeps the old rate
         end = body(self.src, 'static void memgov_submit_end(void) {')
         self.assertIn('g_sub_serial - last < REUP_IDLE', end)   # normal level: every REUP_IDLE submissions
 
