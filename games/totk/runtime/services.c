@@ -111,7 +111,14 @@ int runtime_botw_hd_heaps(void);   /* TOTK_BOTW_HD_HEAPS=1 (game_patches_botw.c)
    profile: 10, which is taken; neither measured on the console): with a
    Switch 1 pool (3.2 GiB) Bananza's heaps did not fit (AudioSystemHeap creation returned null). Address space only until
    the game maps it. */
+#ifdef GAME_TOTK2
+/* Tears of the Kingdom NS2 Edition: the console's 9 GiB budget. The game asks for the whole pool as its heap (SetHeapSize),
+   so the pool caps how much of it the game can touch in long play; its GPU pools and heaps fit in 9 GiB. The render-target
+   extra (runtime_output_res_extra_bytes) comes on top. */
+#define APP_POOL_DEFAULT 0x240000000ULL
+#else
 #define APP_POOL_DEFAULT 0x280000000ULL
+#endif
 #else
 #define APP_POOL_DEFAULT (dram_8gb()?0x1b3400000ULL:0xcd500000ULL)
 #endif
@@ -547,7 +554,7 @@ uint64_t runtime_svc(unsigned num,uint64_t *r,const char *module,uint64_t offset
  case 0x01:{size_t size=r[1];if(getenv("TOTK_MEM_LOG"))fprintf(stderr,"[totk-mem] SetHeapSize %#zx (image=%#llx alias=%#llx pool=%#llx)\n",size,(unsigned long long)runtime_image_bytes(),(unsigned long long)alias_bytes,(unsigned long long)APP_POOL);
   if(size>HEAP_CAP||size%0x200000||size+runtime_image_bytes()>APP_POOL){r[0]=0xd401;return r[0];}
   if(size>heap_size&&mprotect(heap+heap_size,size-heap_size,PROT_READ|PROT_WRITE))runtime_fail("commit heap");
-  if(size<heap_size&&mprotect(heap+size,heap_size-size,PROT_NONE))runtime_fail("decommit heap");heap_size=size;r[0]=0;r[1]=(uintptr_t)heap;return 0;}
+  if(size<heap_size&&mprotect(heap+size,heap_size-size,PROT_NONE))runtime_fail("decommit heap");__atomic_store_n(&heap_size,size,__ATOMIC_RELAXED);r[0]=0;r[1]=(uintptr_t)heap;return 0;}
  case 0x0c: r[0]=0;r[1]=44;return 0;
  case 0x0e: r[0]=0;r[1]=0;r[2]=15;return 0;
  case 0x25: {uint64_t id;pthread_threadid_np(NULL,&id);r[0]=0;r[1]=id;return 0;}
