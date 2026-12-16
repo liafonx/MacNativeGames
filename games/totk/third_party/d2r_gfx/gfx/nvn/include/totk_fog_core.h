@@ -4,6 +4,8 @@
 
    - Grids: 3 layers (0 sky, 1 surface, 2 depths) of TFOG_GW x TFOG_GH bytes, TFOG_CELL m per cell, over x -6000..6000
      and z -5000..5000 (the map tiles: 12 x 10 cells of 1 km). 0 = never seen, 255 = clear; painting only raises values.
+     Link can reach only the field, x -5000..5000 and z -4000..4000 (the 40 x 32 tiles of 250 m of the surface navmesh
+     and collision); the 1 km margin around it is scenery, so the region and Lightroot shares count field cells only.
    - Map tile (col, row): world x = -6000 + 1000 col, z = -5000 + 1000 row; pixel row 0 = the smallest z.
    - totk_fog.bin (dev-data/totk/keep/local-patches/tools/make_totk_fog_table.py): tile keys (first 8 bytes of the
      SHA-256 of a tile's image, as a little-endian u64) -> layer, cell, zoom; the places and towers; one tower region
@@ -34,6 +36,7 @@
 enum {
     TFOG_CELL = 16, TFOG_X0 = -6000, TFOG_Z0 = -5000, TFOG_GW = 12000 / TFOG_CELL, TFOG_GH = 10000 / TFOG_CELL,
     TFOG_LAYERS = 3, TFOG_ZOOMS = 5, TFOG_NCELLS = TFOG_GW * TFOG_GH,
+    TFOG_FIELD_X = 5000, TFOG_FIELD_Z = 4000,   /* m: the reachable field is |x| < 5000 and |z| < 4000 (see above) */
     TFOG_SHRINE_NEAR = 24,     /* m: a shrine shows once a cell this close to it is > 0 (about 1.25 x the fog circle) */
     TFOG_RING = 256, TFOG_TEXT_CAP = 41,
     TFOG_KIND_SHRINE = 0, TFOG_KIND_CAVE = 1, TFOG_KIND_CHASM = 2, TFOG_KIND_DEPTHS = 3,
@@ -217,13 +220,19 @@ static inline uint64_t tfog_key(const void *p, size_t n) {
     return tfog_u64(h);
 }
 
+/* 1 when the centre of cell (i, j) lies in the reachable field: -5000 <= x < 5000 and -4000 <= z < 4000. */
+static inline int tfog_in_field(int i, int j) {
+    int x = TFOG_X0 + i * TFOG_CELL + TFOG_CELL / 2, z = TFOG_Z0 + j * TFOG_CELL + TFOG_CELL / 2;
+    return x >= -TFOG_FIELD_X && x < TFOG_FIELD_X && z >= -TFOG_FIELD_Z && z < TFOG_FIELD_Z;
+}
+
 /* ---------- shrines and towers ---------- */
-/* Visited share of each tower region: surface cells >= 128 / land cells (the region map holds land only). */
+/* Visited share of each tower region: surface cells >= 128 / land cells in the field (the region map holds land only). */
 static inline void tfog_shares(const tfog_table *t, const uint8_t *surface, double *share) {
     uint32_t vis[256] = {0}, land[256] = {0};
     for (size_t i = 0; i < TFOG_NCELLS; i++) {
         uint8_t r = t->region[i];
-        if (r == TFOG_NO_TOWER) continue;
+        if (r == TFOG_NO_TOWER || !tfog_in_field((int)(i % TFOG_GW), (int)(i / TFOG_GW))) continue;
         land[r]++;
         if (surface[i] >= 128) vis[r]++;
     }
@@ -274,7 +283,7 @@ static inline int tfog_site_takes(int site, int kind) {
 }
 
 /* ---------- Lightroot areas ---------- */
-/* Visited share (cells >= 128) of the cells whose centre is within r m of (x, z), inside the grid; 0 for none. */
+/* Visited share (cells >= 128) of the field cells whose centre is within r m of (x, z); 0 for none. */
 static inline double tfog_disc_share(const uint8_t *g, float x, float z, float r) {
     if (!isfinite(x) || !isfinite(z) || !(r > 0)) return 0;
     float cx = (x - TFOG_X0) / TFOG_CELL, cz = (z - TFOG_Z0) / TFOG_CELL, rc = r / TFOG_CELL;
@@ -282,7 +291,7 @@ static inline double tfog_disc_share(const uint8_t *g, float x, float z, float r
     uint32_t n = 0, v = 0;
     for (int j = j0 < 0 ? 0 : j0; j <= j1 && j < TFOG_GH; j++) for (int i = i0 < 0 ? 0 : i0; i <= i1 && i < TFOG_GW; i++) {
         float dx = i + 0.5f - cx, dz = j + 0.5f - cz;
-        if (dx * dx + dz * dz > rc * rc) continue;
+        if (dx * dx + dz * dz > rc * rc || !tfog_in_field(i, j)) continue;
         n++;
         if (g[(size_t)j * TFOG_GW + i] >= 128) v++;
     }
