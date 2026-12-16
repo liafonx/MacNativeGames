@@ -139,6 +139,9 @@ int main(void) {
     CHECK(tfog_disc_share(dg, 0, 0, 160) == 0.5);
     *cell(dg, -8, 8) = 127; CHECK(tfog_disc_share(dg, 0, 0, 160) < 0.5); *cell(dg, -8, 8) = 255;          /* 127 is not visited */
     CHECK(tfog_disc_share(dg, -20000, 0, 160) == 0 && tfog_disc_share(dg, -100, 0, 0) == 0);
+    for (int j = 0; j < TFOG_GH; j++) for (int i = 0; i < TFOG_GW; i++) if (!tfog_in_field(i, j)) dg[(size_t)j * TFOG_GW + i] = 0;
+    CHECK(tfog_disc_share(dg, -5000, 0, 160) == 1 && tfog_disc_share(dg, -4000, -4000, 160) == 1);   /* the unvisited margin is not counted */
+    CHECK(tfog_disc_share(dg, -5500, 0, 160) == 0);                                                   /* a disc wholly in the margin */
     /* reveal bits: bit 0 the region, bit i + 1 cover root i visited enough; only those roots are asked if lit */
     uint8_t ok[3] = {1, 0, 1}, c3[3] = {1, 0, 2};
     CHECK(tfog_root_bits(c3, 3, ok) == (4 | 8) && tfog_root_bits(c3, 0, ok) == 0);
@@ -163,6 +166,14 @@ int main(void) {
     for (int j = 0; j < 7; j++) for (int i = 0; i < 10; i++) grids[1][(size_t)(5000 / 16 + j) * TFOG_GW + 6000 / 16 + i] = 200;
     tfog_shares(&t, grids[1], share);
     CHECK(fabs(share[0] - 0.7) < 1e-9);
+    /* field edge: cell centres x -5000 and 4984, z -4000 and 3984 are in; x -5016 and 5000, z 4000 are out */
+    CHECK(tfog_in_field(62, 62) && tfog_in_field(TFOG_GW - 64, TFOG_GH - 64));
+    CHECK(!tfog_in_field(61, 100) && !tfog_in_field(TFOG_GW - 63, 100) && !tfog_in_field(100, TFOG_GH - 63));
+    uint8_t *reg = tb + (t.region - tb);
+    for (int j = 0; j < 10; j++) reg[(size_t)(100 + j) * TFOG_GW + 10] = 0;   /* margin land at x -5832, never reachable */
+    tfog_shares(&t, grids[1], share);
+    CHECK(fabs(share[0] - 0.7) < 1e-9);
+    for (int j = 0; j < 10; j++) reg[(size_t)(100 + j) * TFOG_GW + 10] = 255;
     tfog_shrine near = {1, 2000, 2000, 1, 0, 255, TFOG_KIND_SHRINE};
     CHECK(!tfog_shrine_revealed(&grids[0][0], &near, share, 65));
     *cell(grids[1], 2020, 2000) = 1;                                /* 20 m away, other layer first */
