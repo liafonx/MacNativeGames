@@ -880,7 +880,7 @@ NVN(nvnQueueFenceSync, void, NVNqueue *q, NVNsync *s, NVNsyncCondition c, int f)
 // and calls whose fence was the newest committed one (a full drain of the queue).
 _Atomic uint64_t g_sw_calls[2], g_sw_blocked[2], g_sw_ns[2], g_sw_newest[2];
 static int synclog_env(void) { static int on = -1; if (on < 0) on = getenv("TOTK_SYNC_LOG") != NULL; return on; }
-/* TOTK_SYNC_LAG=1 (runtime "flag sync_lag 0|1"; off by default): the game's main thread waits every frame for the GPU to
+/* TOTK_SYNC_LAG=1 (runtime "flag sync_lag 0|1"; default: SYNC_LAG_DEFAULT below): the game's main thread waits every frame for the GPU to
    finish the frame it has just submitted (SyncWait on the newest fence, from observed_main; ~7 ms a frame in a heavy
    world scene on an M4 Air), so the game's CPU frame and the GPU frame never overlap. With the switch such a wait settles
    for the submission before it: the main thread computes frame N+1 while the GPU still draws frame N. A wait for any older
@@ -892,9 +892,13 @@ static _Atomic int g_sync_lag = -1;
    wait), settles for the one before under TOTK_SYNC_LAG. */
 static _Atomic uint64_t g_sub_fence_last, g_sub_fence_prev;
 void nvn_set_sync_lag(int on) { atomic_store(&g_sync_lag, on != 0); LOG("[flag] sync_lag = %d", on != 0); }
-/* Breath of the Wild has it on by default (user 2026-10-28; 1.6.0 Hebra: 8.78 -> 7.29 ms a frame with p95 unchanged, where
-   Tears of the Kingdom's p95 went up to 22 ms and stays off); TOTK_SYNC_LAG=0 turns it off. */
+/* On by default in Breath of the Wild (1.6.0 Hebra: 8.78 -> 7.29 ms a frame with p95 unchanged) and in Tears of the Kingdom
+   NS2, where the next frame's replay then overlaps the GPU tail of the last one (Lookout Landing at the game's own dynamic
+   resolution: 56-59 -> 66-69 fps, p99 20-30 -> 17-19 ms, at the same GPU cost and a higher 3D scale). Off in Tears of the
+   Kingdom 1.4.3, where its p95 went up to 22 ms. TOTK_SYNC_LAG=0|1 overrides the default. */
 #ifdef GAME_BOTW
+#define SYNC_LAG_DEFAULT 1
+#elif defined(GAME_TOTK2)
 #define SYNC_LAG_DEFAULT 1
 #else
 #define SYNC_LAG_DEFAULT 0
