@@ -44,6 +44,9 @@ compiled without game files against a module image laid out as the NS2 main that
   TOTK_FOG_CAVES=0 or TOTK_FOG_SHRINE_PCT=0, the Depths icon call patched only for a table with Depths icons and
   Lightroots and not with TOTK_FOG_DEPTHS=0 or TOTK_FOG_SHRINE_PCT=0, TOTK_FOG_SHRINES=0 patching the Hero's Path call
   alone, and no table or TOTK_FOG=0 leaving all of it as shipped.
+- Sale-list guard (tk2_sale_guard.h): the for-sale list's count call goes through a veneer that goes on to the count
+  with a ForSale node and, without one, to the host's hook, which logs the target and gives a count of 0. Checked: the
+  call, the veneer, the words it relies on, the hook's count, and TOTK_SALE_GUARD=0 leaving all of it as shipped.
 - TOTK_PCHTXT (pchtxt.h, as on 1.4.3): a line is applied before the patches; a line on a site of tk2_pchtxt_sites.h
   stops the start. That table is kept equal to the rewriter's signed jump tables for this build (scripts/patch_sites.py)
   and every word the patches check (this harness's SITES).
@@ -66,7 +69,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TOTK = ROOT / 'games/totk'
 SWITCHES = ('TOTK_PCHTXT', 'TOTK_REALTIME', 'TOTK_HIGHFPS_FIX', 'TOTK_FADE_FIX', 'TOTK_EXCL_ACQUIRE', 'TOTK_OUTPUT_RES',
             'TOTK_ROMFS_PATCHES_OUT', 'TOTK_ASPECT', 'TOTK_ASPECT_VERT', 'TOTK_TELESCOPE_REALTIME', 'TOTK_FIXED_RES',
-            'TOTK_DRS_TARGET_MS', 'TOTK_DRS_STEPS', 'TOTK_SUIT_EQUIP', 'TOTK_FOG', 'TOTK_FOG_TABLE', 'TOTK_FOG_SHRINES',
+            'TOTK_DRS_TARGET_MS', 'TOTK_DRS_STEPS', 'TOTK_SUIT_EQUIP', 'TOTK_SALE_GUARD', 'TOTK_FOG', 'TOTK_FOG_TABLE', 'TOTK_FOG_SHRINES',
             'TOTK_FOG_CAVES', 'TOTK_FOG_DEPTHS', 'TOTK_FOG_ROOT_RADIUS', 'TOTK_FOG_SHRINE_DIM', 'TOTK_FOG_SHRINE_PCT', 'TOTK_FOG_RADIUS', 'TOTK_FOG_DARK', 'TOTK_FOG_LOG', 'TOTK_PROFILE_DIR')
 ASPECT_LINE = ('Tears of the Kingdom NS2 aspect ratio: the settings panel picks 16:9 / 16:10 / 21:9 / 32:9, starts at %s; '
                '4 site(s), vertical view kept below 16:9')
@@ -123,6 +126,8 @@ class Tk2Patches(unittest.TestCase):
         self.assertIn('event-skip sound stop also at an immediate duck release (4 words)', result.stderr)
         self.assertIn('fixed resolution: the dynamic resolution scale is held at 100 %', result.stderr)
         self.assertIn('suit auto-equip hook enabled (main+0x221a160', result.stderr)
+        self.assertIn('sale-list guard enabled (main+0x21d8374', result.stderr)
+        self.assertIn('sale-list guard: Test_Actor (record ', result.stderr)
         self.assertIn('fog map off: table user-data/fog-map/totk_fog.bin: missing', result.stderr)
 
     def fog_table(self, content=None, cave=False, depths=False):
@@ -178,7 +183,8 @@ class Tk2Patches(unittest.TestCase):
         self.assertIn('fog map off: table', result.stderr)
         self.assertIn(': not a fog table', result.stderr)
         result = self.assert_passes('as-shipped', TOTK_FOG='0', TOTK_FOG_TABLE=table, TOTK_REALTIME='0', TOTK_HIGHFPS_FIX='0',
-                                    TOTK_OUTPUT_RES='0', TOTK_TELESCOPE_REALTIME='0', TOTK_SUIT_EQUIP='0')
+                                    TOTK_OUTPUT_RES='0', TOTK_TELESCOPE_REALTIME='0', TOTK_SUIT_EQUIP='0',
+                                    TOTK_SALE_GUARD='0')
         self.assertIn('fog map off (TOTK_FOG=0)', result.stderr)
 
     def test_dynamic_resolution(self):
@@ -285,7 +291,7 @@ class Tk2Patches(unittest.TestCase):
 
     def test_the_switches_leave_the_game_as_shipped(self):
         self.assert_passes('as-shipped', TOTK_REALTIME='0', TOTK_HIGHFPS_FIX='0', TOTK_OUTPUT_RES='0', TOTK_TELESCOPE_REALTIME='0',
-                           TOTK_SUIT_EQUIP='0')
+                           TOTK_SUIT_EQUIP='0', TOTK_SALE_GUARD='0')
         self.assert_passes('realtime-only', TOTK_HIGHFPS_FIX='0')
         self.assert_passes('no-fade', TOTK_FADE_FIX='0')
         self.assert_passes('no-canvas', TOTK_OUTPUT_RES='0')
@@ -315,7 +321,9 @@ class Tk2Patches(unittest.TestCase):
                               ('mismatch-fog-c', 'fog map code differs from verified 1.4.3'),
                               ('mismatch-fog-d', 'fog map code differs from verified 1.4.3'),
                               ('mismatch-fog-e', 'fog map code differs from verified 1.4.3'),
-                              ('fog-tail-in-use', 'fog map veneer space in use')):
+                              ('fog-tail-in-use', 'fog map veneer space in use'),
+                              ('mismatch-sale', 'sale-list code differs from the verified program'),
+                              ('sale-tail-in-use', 'sale-list guard veneer space in use')):
             with self.subTest(mode):
                 env = {'TOTK_FIXED_RES': '0'} if mode in ('mismatch-drs', 'mismatch-levels', 'levels-tail-in-use') else {}
                 if mode in ('mismatch-fog', 'mismatch-fog-c', 'mismatch-fog-d', 'mismatch-fog-e', 'fog-tail-in-use'):

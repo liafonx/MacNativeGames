@@ -9,7 +9,8 @@
    fog, fog-no-shrines, fog-caves, fog-depths and fog-depths-only: the caller names a fog table in TOTK_FOG_TABLE (sets
    TOTK_FOG_SHRINES=0 for the second; gives a table with a cave for the third, a table with a cave, a Depths icon and a
    Lightroot for the fourth, and sets TOTK_FOG_CAVES=0 with that table for the fifth); mismatch-fog, mismatch-fog-c,
-   mismatch-fog-d, mismatch-fog-e and fog-tail-in-use: refusals, with a table. */
+   mismatch-fog-d, mismatch-fog-e and fog-tail-in-use: refusals, with a table. mismatch-sale and sale-tail-in-use:
+   refusals of the sale-list guard (as-shipped also sets TOTK_SALE_GUARD=0). */
 #include "runtime.h"
 #include "game_patches.h"
 #include <math.h>
@@ -81,6 +82,9 @@ static const struct { uint64_t off; uint32_t original; } SITES[] = {
     {0xfbe0, 0xd503237f}, {0x3b7234, 0xd503237f}, {0x2193db8, 0xf9400828}, {0x688bf0, 0x34000262}, {0x7e1894, 0xd503237f},
     {0x4fabd8, 0xd503237f}, {0x219c9a0, 0xb9410262}, {0x219c9a8, 0xf000c829}, {0x219c9b0, 0xd10013a1}, {0x219c9b4, 0xf940d529},
     {0xf2390, 0x340007c2},
+    /* sale-list guard (tk2_sale_guard.h): the count call, then the words the veneer relies on */
+    {0x21d8374, 0x9428361b}, {0x21d834c, 0xaa0003f6}, {0x21d8364, 0xaa1503e1}, {0x21d8378, 0x7100041f}, {0x21d837c, 0x54000c4b},
+    {0x2be5be0, 0xaa0003e8},
 };
 enum { STEP_SITES = 12, BOUNCE_SITES = 3, FADE_SITES = 8, CANVAS_SITES = 11, CANVAS_BRANCHES = 3, ASPECT_SITES = 8,
        ASPECT_BRANCHES = 4, FADE_VENEER = BLOCK + 32, CANVAS_OWN = BLOCK + 112, CANVAS_CHECK = BLOCK + 144,
@@ -88,8 +92,8 @@ enum { STEP_SITES = 12, BOUNCE_SITES = 3, FADE_SITES = 8, CANVAS_SITES = 11, CAN
        ASPECT_RATIO = 56 /* the ratio's float on the data page */ };
 enum { CANVAS_FROM = STEP_SITES + BOUNCE_SITES + FADE_SITES, ASPECT_FROM = CANVAS_FROM + CANVAS_SITES,
        TELESCOPE_FROM = ASPECT_FROM + ASPECT_SITES, SKIP_FROM = TELESCOPE_FROM + 5, DRS_FROM = SKIP_FROM + 6,
-       LEVELS_FROM = DRS_FROM + 10, SUIT_FROM = LEVELS_FROM + 10, FOG_FROM = SUIT_FROM + 13, FOG_CALLS = 6, SITES_END = FOG_FROM + 25,
-       TELESCOPE_VENEER = BLOCK + 992, DRS_VENEER = BLOCK + 1008, LEVELS_VENEER = BLOCK + 1040, SUIT_VENEER = BLOCK + 1120, FOG_VENEER = BLOCK + 1136, VENEERS_END = BLOCK + 1152,
+       LEVELS_FROM = DRS_FROM + 10, SUIT_FROM = LEVELS_FROM + 10, FOG_FROM = SUIT_FROM + 13, FOG_CALLS = 6, SALE_FROM = FOG_FROM + 25, SITES_END = SALE_FROM + 6,
+       TELESCOPE_VENEER = BLOCK + 992, DRS_VENEER = BLOCK + 1008, LEVELS_VENEER = BLOCK + 1040, SUIT_VENEER = BLOCK + 1120, FOG_VENEER = BLOCK + 1136, SALE_VENEER = BLOCK + 1152, VENEERS_END = BLOCK + 1184,
        DRS_SLOT = 128 /* GPU ms / target on the data page */ };
 /* The levels veneer calls the host through the host-stack thunk (hle_stack.c); here the function itself. */
 void *runtime_hle_wrap_named(void *fn, const char *name) { (void)name; return fn; }
@@ -669,10 +673,10 @@ static void check_suit(int on) {
    TOTK_FOG_CAVES=0 with Depths icons, the Hero's Path, shrine icon, tower name and Depths icon calls. The words the hook
    relies on stay in every case. */
 static void check_fog(int on) {
-    check_unchanged(FOG_FROM + FOG_CALLS, SITES_END, "fog map");
+    check_unchanged(FOG_FROM + FOG_CALLS, SALE_FROM, "fog map");
     if (!on) {
         check_unchanged(FOG_FROM, FOG_FROM + FOG_CALLS, "no fog map");
-        CHECK(empty(FOG_VENEER, VENEERS_END), "no fog map: the veneer was written");
+        CHECK(empty(FOG_VENEER, SALE_VENEER), "no fog map: the veneer was written");
         CHECK(fog_gfx_starts == 0, "no fog map: the Metal side started");
         return;
     }
@@ -687,11 +691,35 @@ static void check_fog(int on) {
     CHECK(word_at(FOG_VENEER) == 0x58000050 && word_at(FOG_VENEER + 4) == 0xd61f0200, "fog veneer: ldr x16, #8; br x16");
     uint64_t hook; memcpy(&hook, m.base + FOG_VENEER + 8, 8);
     CHECK(hook != 0, "fog veneer: no hook address");
-    CHECK(empty(FOG_VENEER + 16, VENEERS_END), "the fog veneer is longer than its row");
     struct stat st;
     const char *table = getenv("TOTK_FOG_TABLE");
     CHECK(table && !stat(table, &st) && fog_gfx_starts == 1 && fog_gfx_table_size == (size_t)st.st_size,
           "fog map: the Metal side started %u time(s) with %zu bytes, not the table's", fog_gfx_starts, fog_gfx_table_size);
+}
+/* Sale-list guard (tk2_sale_guard.h): the count call goes to the veneer, which goes on to the count with a node and
+   jumps to the host's hook through its literal without one; the words the veneer relies on stay, and the hook gives a
+   count of 0. on = 0: TOTK_SALE_GUARD=0 leaves the call and the veneer alone. */
+static void check_sale(int on) {
+    if (!on) {
+        check_unchanged(SALE_FROM, SITES_END, "TOTK_SALE_GUARD=0");
+        CHECK(empty(SALE_VENEER, VENEERS_END), "TOTK_SALE_GUARD=0 wrote the sale-list veneer");
+        return;
+    }
+    const uint32_t bl = word_at(0x21d8374), b = word_at(SALE_VENEER + 4);
+    int64_t imm = bl & 0x3ffffff; if (imm & (1 << 25)) imm -= 1 << 26;
+    int64_t bimm = b & 0x3ffffff; if (bimm & (1 << 25)) bimm -= 1 << 26;
+    CHECK((bl & 0xfc000000u) == 0x94000000u && 0x21d8374 + imm * 4 == SALE_VENEER, "sale-list call: %#x is not a BL to its veneer", bl);
+    CHECK(word_at(SALE_VENEER) == 0xb4000041, "sale-list veneer: %#x is not cbz x1, +8", word_at(SALE_VENEER));
+    CHECK((b & 0xfc000000u) == 0x14000000u && (int64_t)SALE_VENEER + 4 + bimm * 4 == 0x2be5be0, "sale-list veneer: %#x is not a B to the count", b);
+    CHECK(word_at(SALE_VENEER + 8) == 0xaa1603e0 && word_at(SALE_VENEER + 12) == 0x58000070 && word_at(SALE_VENEER + 16) == 0xd61f0200,
+          "sale-list veneer: mov x0, x22; ldr x16, #12; br x16");
+    check_unchanged(SALE_FROM + 1, SITES_END, "sale-list guard");
+    uint64_t hook; memcpy(&hook, m.base + SALE_VENEER + 24, 8);
+    CHECK(hook != 0, "sale-list veneer: no hook address");
+    if (!hook) return;
+    uint32_t (*miss)(const char *const *) = (uint32_t (*)(const char *const *))(uintptr_t)hook;
+    const char *name = "Test_Actor";
+    CHECK(miss(&name) == 0 && miss(NULL) == 0, "sale-list hook: a count other than 0");
 }
 /* The layout table (tk2_layout.h): no two rows of one space overlap, the block fits the verified tail and this image's. */
 static void check_layout(void) {
@@ -752,6 +780,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "mismatch-fog-d")) memcpy(m.base + 0x8f32c0, &odd, 4);
     if (!strcmp(mode, "mismatch-fog-e")) memcpy(m.base + 0x219c9a0, &odd, 4);
     if (!strcmp(mode, "fog-tail-in-use")) m.base[FOG_VENEER + 12] = 1;
+    if (!strcmp(mode, "mismatch-sale")) memcpy(m.base + 0x21d837c, &odd, 4);
+    if (!strcmp(mode, "sale-tail-in-use")) m.base[SALE_VENEER + 20] = 1;
     runtime_game_patches(&m);
 
     if (!strcmp(mode, "pchtxt")) CHECK(word_at(0x100000) == 0xd503201f, "TOTK_PCHTXT's line: main+0x100000 is %#x", word_at(0x100000));
@@ -767,6 +797,7 @@ int main(int argc, char **argv) {
         check_drs_fixed();
         check_suit(0);
         check_fog(0);
+        check_sale(0);
     } else if (!strcmp(mode, "fog") || !strcmp(mode, "fog-no-shrines") || !strcmp(mode, "fog-caves") || !strcmp(mode, "fog-depths")
                || !strcmp(mode, "fog-depths-only")) {
         check_fog(!strcmp(mode, "fog") ? 1 : !strcmp(mode, "fog-no-shrines") ? 2 : !strcmp(mode, "fog-caves") ? 3 : !strcmp(mode, "fog-depths") ? 4 : 5);
@@ -816,6 +847,7 @@ int main(int argc, char **argv) {
         check_drs_fixed();
         check_suit(1);
         check_fog(0);   /* no table: the mod is off */
+        check_sale(1);
         check_resolution(!strcmp(mode, "overlay"));
         check_aspect(0);
         check_aspect_ratios();
