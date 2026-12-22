@@ -113,14 +113,14 @@ static void patch_suit(Module *m, uint64_t block) {
     const uint64_t stub = block + TK2_SUIT;
     /* the call, and the first word of every function the hook calls (equipArmor, the game-data readers and the list
        helpers): the NS2 Edition's own, as found by their shape and checked word by word against 1.4.3's */
-    const Tk2Word words[] = {
+    const EditionWord words[] = {
         {TK2_SUIT_CALL, dl_branch(TK2_SUIT_CALL, TK2_SUIT_EQUIP, 1), dl_branch(TK2_SUIT_CALL, stub, 1)},
         {TK2_SUIT_EQUIP, 0xd503237f, 0}, {TK2_SUIT_EQUIP + 4, 0xa9be7bfd, 0}, {TK2_SUIT_EQUIP_ARMOR, 0xd503237f, 0},
         {TK2_SUIT_COUNT, 0xd503237f, 0}, {TK2_SUIT_ARRAY_ELEM, 0x34000563, 0}, {TK2_SUIT_GET_STRUCT, 0x34000823, 0},
         {TK2_SUIT_GET_INT, 0xd503237f, 0}, {TK2_SUIT_GET_STRING, 0xd503237f, 0}, {TK2_SUIT_ACTOR_INFO, 0xd503237f, 0},
         {TK2_SUIT_LIST_INIT, 0xf900001f, 0}, {TK2_SUIT_LIST_VALID, 0x39403008, 0}, {TK2_SUIT_LIST_COUNT, 0x39403008, 0},
     };
-    tk2_check(m, words, sizeof words / sizeof *words, "Tears of the Kingdom NS2: suit auto-equip code differs from verified 1.4.3");
+    edition_check(m, words, sizeof words / sizeof *words, "Tears of the Kingdom NS2: suit auto-equip code differs from verified 1.4.3");
     uint8_t *b = m->base;
     tk2_suit.base = b;
     tk2_suit.equip = (void *)(b + TK2_SUIT_EQUIP);
@@ -137,8 +137,8 @@ static void patch_suit(Module *m, uint64_t block) {
     uint32_t code[4] = {0x58000050, 0xd61f0200, 0, 0};   /* ldr x16, #8; br x16; .quad the hook */
     void *hook = runtime_hle_wrap_named((void *)tk2_suit_equip, "suit auto-equip");
     memcpy(code + 2, &hook, sizeof hook);
-    tk2_place(m, stub, code, sizeof code, "Tears of the Kingdom NS2: suit auto-equip veneer space in use");
-    tk2_write(m, words, 1);
+    edition_place(m, stub, code, sizeof code, "Tears of the Kingdom NS2: suit auto-equip veneer space in use");
+    edition_write(m, words, 1);
     fprintf(stderr, "[totk-mod] suit auto-equip hook enabled (main+%#x -> veneer main+%#llx; TOTK_SUIT_EQUIP=0 turns it off)\n",
             TK2_SUIT_CALL, (unsigned long long)stub);
 }

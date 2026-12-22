@@ -18,6 +18,7 @@
 #endif
 #endif
 #include "runtime.h"
+#include "exit_reason.h"   /* mng_close_because: the close command names itself */
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_WONDER)
 #else
 #if defined(GAME_XC3)
@@ -1885,7 +1886,12 @@ static void disconnected_state(NpadState *out,const uint32_t *id){disconnected_s
 #endif
 #endif
 static void mouse_state(MouseState *out){mouse_states(out,1);}
+#if defined(GAME_JAMBOREE)
+static int activation_mode;
+static void handheld_activation(int mode){activation_mode=mode;}
+#else
 static void handheld_activation(int mode){(void)mode;}
+#endif
 static void initialize_touch(void){}
 /* TouchScreenState<N>: {int64 sampling, int32 count, int32 reserved, TouchState[N] of 0x28 bytes}; count 0. */
 static void touch_states_1(uint8_t *out){if(!out)runtime_fail("touch output pointer");pthread_mutex_lock(&inputLock);memset(out,0,16+1*0x28);int64_t n=++sample;memcpy(out,&n,8);pthread_mutex_unlock(&inputLock);}
@@ -2076,8 +2082,15 @@ static int gesture_states(void *out,int max){(void)out;(void)max;return 0;}
 #endif
 #endif
 #endif
+#if defined(GAME_JAMBOREE)
+#include "jamboree_pad.h"
+#endif
 #endif
 void *runtime_input_override(const char *name){
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+ void *runtime_dave_hid_override(const char *);
+ void *dave=runtime_dave_hid_override(name);if(dave)return dave;
+#endif
 #if defined(GAME_ORI)
  void *settings=controller_settings(name);if(settings)return settings;
 #endif
@@ -2086,6 +2099,16 @@ void *runtime_input_override(const char *name){
  void *lm3=public_feedback(name);if(lm3)return lm3;
 #endif
  static const struct{const char *name;void *fn;} entries[]={
+#if defined(GAME_JAMBOREE)
+ {"_ZN2nn3hid27BindNpadStyleSetUpdateEventERKjPNS_2os15SystemEventTypeENS3_14EventClearModeE",bind_style_event},
+ {"_ZN2nn8irsensor17GetIrCameraHandleERKj",jamboree_ir_handle},
+ {"_ZN2nn8irsensor10InitializeERKNS0_14IrCameraHandleE",jamboree_ir_inactive},
+ {"_ZN2nn8irsensor8FinalizeERKNS0_14IrCameraHandleE",jamboree_ir_inactive},
+ {"_ZN2nn8irsensor17GetIrCameraStatusERKNS0_14IrCameraHandleE",jamboree_ir_status},
+ {"_ZN2nn3hid24ShowControllerStrapGuideEv",jamboree_strap_guide},
+ {"_ZN2nn3hid29GetNpadHandheldActivationModeEv",jamboree_activation},
+ {"_ZN2nn3hid22GetNpadControllerColorEPNS0_19NpadControllerColorES2_RKj",jamboree_colors},
+#endif
  {"_ZN2nn3hid14InitializeNpadEv",initialize},{"_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm",supported_ids},{"_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE",supported_styles},
  {"_ZN2nn3hid15GetNpadStyleSetERKj",style},{"_ZN2nn3hid13GetNpadStatesEPNS0_16NpadFullKeyStateEiRKj",full_states},
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_WONDER)
@@ -2532,7 +2555,7 @@ static void *input_file(void *arg) {
 #endif
         } else if (!strcmp(line, "threads\n")) {   /* every guest thread's wait state and guest return chain, now (a hang: what is each thread waiting for) */
             runtime_dump_threads();
-        } else if (!strcmp(line, "close\n")) { runtime_front_request_close(); break; }
+        } else if (!strcmp(line, "close\n")) { mng_close_because("the input file's close command"); runtime_front_request_close(); break; }
         else runtime_fail("invalid diagnostic input command");
     }
     fclose(f); return NULL;
@@ -2665,7 +2688,7 @@ static void *input_file(void *arg) {
         } else if (!strcmp(line, "threads\n")) {   /* every guest thread's wait state and guest return chain, now (a hang: what is each thread waiting for) */
             runtime_dump_threads();
         } else if (!strncmp(line,"control ",8)) { if(runtime_front_control_test)runtime_front_control_test(line+8);
-        } else if (!strcmp(line, "close\n")) { runtime_front_request_close(); break; }
+        } else if (!strcmp(line, "close\n")) { mng_close_because("the input file's close command"); runtime_front_request_close(); break; }
         else runtime_fail("invalid diagnostic input command");
     }
     fclose(f); return NULL;
@@ -2758,7 +2781,7 @@ static void *input_file(void *arg) {
         } else if (!strcmp(line, "threads\n")) {   /* every guest thread's wait state and guest return chain, now (a hang: what is each thread waiting for) */
             runtime_dump_threads();
         } else if (!strncmp(line,"control ",8)) { if(runtime_front_control_test)runtime_front_control_test(line+8);
-        } else if (!strcmp(line, "close\n")) { runtime_front_request_close(); break; }
+        } else if (!strcmp(line, "close\n")) { mng_close_because("the input file's close command"); runtime_front_request_close(); break; }
         else runtime_fail("invalid diagnostic input command");
     }
     fclose(f); return NULL;
@@ -2850,7 +2873,7 @@ static void *input_file(void *arg) {
             runtime_frame_step_pin(ms);
         } else if (!strcmp(line, "threads\n")) {   /* every guest thread's wait state and guest return chain, now (a hang: what is each thread waiting for) */
             runtime_dump_threads();
-        } else if (!strcmp(line, "close\n")) { runtime_front_request_close(); break; }
+        } else if (!strcmp(line, "close\n")) { mng_close_because("the input file's close command"); runtime_front_request_close(); break; }
         else runtime_fail("invalid diagnostic input command");
     }
     fclose(f); return NULL;
@@ -2975,7 +2998,7 @@ static void *input_file(void *arg) {
         } else if (!strncmp(line, "mscan ", 6) && runtime_mem_scan_command(line + 6)) {   /* results in memscan.txt */
         } else if (!strcmp(line, "threads\n")) {   /* every guest thread's wait state and guest return chain, now (a hang: what is each thread waiting for) */
             runtime_dump_threads();
-        } else if (!strcmp(line, "close\n")) { runtime_front_request_close(); break; }
+        } else if (!strcmp(line, "close\n")) { mng_close_because("the input file's close command"); runtime_front_request_close(); break; }
         else runtime_fail("invalid diagnostic input command");
     }
     fclose(f); return NULL;
@@ -3071,7 +3094,7 @@ static void *input_file(void *arg) {
             runtime_frame_step_pin(ms);
         } else if (!strcmp(line, "threads\n")) {   /* every guest thread's wait state and guest return chain, now (a hang: what is each thread waiting for) */
             runtime_dump_threads();
-        } else if (!strcmp(line, "close\n")) { runtime_front_request_close(); break; }
+        } else if (!strcmp(line, "close\n")) { mng_close_because("the input file's close command"); runtime_front_request_close(); break; }
         else runtime_fail("invalid diagnostic input command");
     }
     fclose(f); return NULL;
@@ -3196,7 +3219,7 @@ static void *input_file(void *arg) {
         } else if (!strncmp(line, "mscan ", 6) && runtime_mem_scan_command(line + 6)) {   /* results in memscan.txt */
         } else if (!strcmp(line, "threads\n")) {   /* every guest thread's wait state and guest return chain, now (a hang: what is each thread waiting for) */
             runtime_dump_threads();
-        } else if (!strcmp(line, "close\n")) { runtime_front_request_close(); break; }
+        } else if (!strcmp(line, "close\n")) { mng_close_because("the input file's close command"); runtime_front_request_close(); break; }
         else runtime_fail("invalid diagnostic input command");
     }
     fclose(f); return NULL;
@@ -3377,7 +3400,7 @@ static void *input_file(void *arg) {
             runtime_frame_step_pin(ms);
         } else if (!strcmp(line, "threads\n")) {   /* every guest thread's wait state and guest return chain, now (a hang: what is each thread waiting for) */
             runtime_dump_threads();
-        } else if (!strcmp(line, "close\n")) { runtime_front_request_close(); break; }
+        } else if (!strcmp(line, "close\n")) { mng_close_because("the input file's close command"); runtime_front_request_close(); break; }
         else runtime_fail("invalid diagnostic input command");
     }
     fclose(f); return NULL;
@@ -3496,7 +3519,7 @@ static void *input_file(void *arg) {
                 }
             }
 #endif
-        } else if (!strcmp(line, "close\n")) { runtime_front_request_close(); break; }
+        } else if (!strcmp(line, "close\n")) { mng_close_because("the input file's close command"); runtime_front_request_close(); break; }
         else runtime_fail("invalid diagnostic input command");
     }
     fclose(f); return NULL;
@@ -3652,7 +3675,7 @@ static void *input_file(void *arg) {
 #endif
         } else if (!strcmp(line, "threads\n")) {   /* every guest thread's wait state and guest return chain, now (a hang: what is each thread waiting for) */
             runtime_dump_threads();
-        } else if (!strcmp(line, "close\n")) { runtime_front_request_close(); break; }
+        } else if (!strcmp(line, "close\n")) { mng_close_because("the input file's close command"); runtime_front_request_close(); break; }
         else runtime_fail("invalid diagnostic input command");
     }
     fclose(f); return NULL;
@@ -3775,7 +3798,7 @@ static void *input_file(void *arg) {
 #endif
         } else if (!strcmp(line, "threads\n")) {   /* every guest thread's wait state and guest return chain, now (a hang: what is each thread waiting for) */
             runtime_dump_threads();
-        } else if (!strcmp(line, "close\n")) { runtime_front_request_close(); break; }
+        } else if (!strcmp(line, "close\n")) { mng_close_because("the input file's close command"); runtime_front_request_close(); break; }
         else runtime_fail("invalid diagnostic input command");
     }
     fclose(f); return NULL;
@@ -4023,7 +4046,7 @@ static void *input_file(void *arg) {
         } else if (!strncmp(line, "mscan ", 6) && runtime_mem_scan_command(line + 6)) {   /* results in memscan.txt */
         } else if (!strcmp(line, "threads\n")) {   /* every guest thread's wait state and guest return chain, now (a hang: what is each thread waiting for) */
             runtime_dump_threads();
-        } else if (!strcmp(line, "close\n")) { runtime_front_request_close(); break; }
+        } else if (!strcmp(line, "close\n")) { mng_close_because("the input file's close command"); runtime_front_request_close(); break; }
         else runtime_fail("invalid diagnostic input command");
     }
     fclose(f); return NULL;
@@ -4105,7 +4128,7 @@ static void *input_file(void *arg) {
             runtime_frame_step_pin(ms);
         } else if (!strcmp(line, "threads\n")) {   /* every guest thread's wait state and guest return chain, now (a hang: what is each thread waiting for) */
             runtime_dump_threads();
-        } else if (!strcmp(line, "close\n")) { runtime_front_request_close(); break; }
+        } else if (!strcmp(line, "close\n")) { mng_close_because("the input file's close command"); runtime_front_request_close(); break; }
         else runtime_fail("invalid diagnostic input command");
     }
     fclose(f); return NULL;
@@ -4188,7 +4211,7 @@ static void *input_file(void *arg) {
             runtime_frame_step_pin(ms);
         } else if (!strcmp(line, "threads\n")) {   /* every guest thread's wait state and guest return chain, now (a hang: what is each thread waiting for) */
             runtime_dump_threads();
-        } else if (!strcmp(line, "close\n")) { runtime_front_request_close(); break; }
+        } else if (!strcmp(line, "close\n")) { mng_close_because("the input file's close command"); runtime_front_request_close(); break; }
         else runtime_fail("invalid diagnostic input command");
     }
     fclose(f); return NULL;
@@ -4276,7 +4299,7 @@ static void *input_file(void *arg) {
             runtime_frame_step_pin(ms);
         } else if (!strcmp(line, "threads\n")) {   /* every guest thread's wait state and guest return chain, now (a hang: what is each thread waiting for) */
             runtime_dump_threads();
-        } else if (!strcmp(line, "close\n")) { runtime_front_request_close(); break; }
+        } else if (!strcmp(line, "close\n")) { mng_close_because("the input file's close command"); runtime_front_request_close(); break; }
         else runtime_fail("invalid diagnostic input command");
     }
     fclose(f); return NULL;

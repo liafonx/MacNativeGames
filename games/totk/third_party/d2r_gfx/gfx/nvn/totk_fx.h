@@ -38,7 +38,14 @@ static const fx_effect k_fx[] = {
 static const fx_effect k_fx[] = {
     {"ao", "环境光遮蔽", "Ambient occlusion", {0}, {0}},   // totk_ssao.h
     {"shadow", "阴影", "Shadows", {0}, {0}},   // every shadow-map comparison reads lit (nvn_mtl.m) and the shadow pre-pass's term too (totk_ssao.h: its far terrain shadow compares by hand)
+#ifdef GAME_TOTK2
+    /* The NS2 Edition (2026-12-12, field save, tk2feat/fx_keys.py run k1): its shaders are 1.4.3's programs built for its
+       GPU, so each key is the one whose MSL matches 1.4.3's (scratch match/shape.py) and that a frame draws in the same
+       place; left out, the blades go and the short grass stays, as with 33099f8c. */
+    {"grass", "草", "Grass", {"585529d8feb23086"}, {0}},
+#else
     {"grass", "草", "Grass", {"33099f8c133950f5"}, {0}},   // the field's grass blades (2026-10-30 survey, v143-grass)
+#endif
     /* The extra light the game puts on Link (61315f715cdf30ed) had a switch until 2026-10-31; the user: "角色补光 去掉 默认开
        不能关". It is always drawn; a "charlight" left in graphics-effects.txt is a word no effect has, so it is ignored. */
     /* The fog of the air: the scattering images at 1/8 and 1/16 of the screen (240x135 / 120x67 at 1080p) take additive
@@ -47,8 +54,17 @@ static const fx_effect k_fx[] = {
        texture read each); the same fragment shaders also write a 480x270 image in full with other vertex shaders, which
        stays, so these entries name the vertex shader too ("fragment/vertex"). Leaving out an additive draw leaves the
        images without that light (they are cleared each frame). */
+#ifdef GAME_TOTK2
+    /* The NS2 Edition's (the same frame): the scattering images are 256x144 and 128x72 at its 2048x1152; each takes the
+       ray-marched light 09580d2d (a full-screen additive triangle, 1,330 lines with the same loops, two textures and one
+       sample as 3231347c) and then the two layers, whose fragment shaders are 1.4.3's c7df2e96 / f459822d line for line,
+       with their own vertex shaders; the same two write the 512x288 image in full with others (bd6de8f9 / 5348bd2a). */
+    {"vfog", "体积雾", "Volumetric fog", {"09580d2dc100914e"}, {0}},
+    {"fog", "雾效", "Fog", {"c0c7e790027dc8ec/852152c41dc0b7e0", "02f9ff22cd06b25e/98d33884371af567"}, {0}},
+#else
     {"vfog", "体积雾", "Volumetric fog", {"3231347c1ef88f06"}, {0}},
     {"fog", "雾效", "Fog", {"c7df2e9641b1ee60/4c68cebf72d716f1", "f459822d1a4e71ab/da1c7d4fcff1d416"}, {0}},
+#endif
 };
 #endif
 enum { FX_N = sizeof k_fx / sizeof *k_fx, FX_AO = 0, FX_SHADOW = 1, FX_GRASS = 2 };

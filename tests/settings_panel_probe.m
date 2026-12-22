@@ -150,8 +150,14 @@ void vr_set_eye_spring_ms(int ms) { (void)ms; }
 int vr_6dof(void) { return 0; }
 int vr_motion(void) { return 0; }
 void vr_set_motion(int on) { (void)on; }
-void vr_panel_image(const void *p, int w, int h, int s) { (void)p; (void)w; (void)h; (void)s; }
-int vr_panel_in_headset(void) { return 0; }
+/* What VR shows of the panel (settings_vr_capture), kept as a picture. */
+static int fakeHeadset;
+static CIImage *headsetPicture;
+int vr_panel_in_headset(void) { return fakeHeadset; }
+void vr_panel_image(const void *p, int w, int h, int s) {
+    headsetPicture = p ? [NSClassFromString(@"CIImage") imageWithBitmapData:[NSData dataWithBytes:p length:(NSUInteger)h * (NSUInteger)s]
+        bytesPerRow:(size_t)s size:CGSizeMake(w, h) format:kCIFormatBGRA8 colorSpace:NULL] : nil;
+}
 void vr_set_6dof(int on) { (void)on; }
 int vr_afr(void) { return 0; }
 void vr_set_afr(int on) { (void)on; }
@@ -271,6 +277,22 @@ int runtime_triggers_locked(void) { return fakeTriggersLocked; }
 int runtime_triggers_choice(void) { return fakeTriggers; }
 void runtime_triggers_choose(int on) { fakeTriggers = !!on; }
 void runtime_triggers_release(void) {}
+/* runtime/gamepad_core.h's L2 dead zone without a controller. */
+static int fakeL2 = 10, fakeL2Locked;
+int runtime_l2_deadzone(void) { return fakeL2; }
+int runtime_l2_deadzone_locked(void) { return fakeL2Locked; }
+void runtime_l2_deadzone_set(int percent) { fakeL2 = percent; }
+/* runtime/dualsense_haptics.h's switch without a controller. */
+static int fakeHaptics = 1, fakeHapticsLocked, fakeHapticsAvailable = 1;
+int runtime_haptics_available(void) { return fakeHapticsAvailable; }
+int runtime_haptics_locked(void) { return fakeHapticsLocked; }
+int runtime_haptics_choice(void) { return fakeHaptics; }
+void runtime_haptics_choose(int on) { fakeHaptics = !!on; }
+static int fakeMoves = 1, fakeMovesLocked;
+int runtime_moves_available(void) { return TOTK_V143; }
+int runtime_moves_locked(void) { return fakeMovesLocked; }
+int runtime_moves_choice(void) { return fakeMoves; }
+void runtime_moves_choose(int on) { fakeMoves = !!on; }
 /* A window key is the user's input (runtime/input.c user_input): it stops a survey and an auto-load, neither here. */
 void runtime_survey_cancel_user(void) {}
 void runtime_autoload_user_input(void) {}
@@ -1857,6 +1879,8 @@ static void blueprints_probe(void) {
     settings_show(0);
 }
 #endif
+#include "phone_rows_probe.h"
+
 int main(int argc, const char **argv) { @autoreleasepool {
     setenv("TOTK_BOARD_URL", "http://127.0.0.1:9/v1/board", 1);   /* the 排行榜 page reads no real board in a test */
     setenv("TOTK_SHOT_URL", "http://127.0.0.1:9/v1/shots", 1);    /* nor the 截图分享 page real pictures */
@@ -1918,6 +1942,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     if (argc == 2 && !strcmp(argv[1], "shots")) { shots_probe(); puts(getenv("SHOTS_TEST_URL") ? "pass: screenshots page with pictures" : "pass: screenshots page"); return 0; }
     if (argc == 2 && !strcmp(argv[1], "nick")) { nick_probe(); puts(getenv("NICK_TEST_URL") ? "pass: nickname with the server" : "pass: nickname"); return 0; }
     if (argc == 2 && !strcmp(argv[1], "contrib")) { contrib_probe(); puts(getenv("CONTRIB_TEST_URL") ? "pass: contribution page with the server" : "pass: contribution page"); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "phone")) { phone_rows_probe(); puts("pass: phone controller on the input page"); return 0; }
     if (argc == 2 && !strcmp(argv[1], "dsu")) {
         window=probe_window();window.contentView=[[TOTKInputView alloc] initWithFrame:NSMakeRect(0,0,1280,720)];
         g_settings_page=SETTINGS_PAGE_INPUT;settings_show(1);
@@ -2001,8 +2026,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
     runtime_input_key_synthetic(18, 1); runtime_input_key_synthetic(18, 1); tick(); runtime_input_key_synthetic(18, 0); tick();
     assert(settingsOpen && fakeSettingsCapture && settingsPanel && !settingsPanel.hidden && settingsPanel.superview == window.contentView);
     assert(NSContainsRect(window.contentView.bounds, settingsPanel.frame));
-    assert(settingsPanel.allRows.count == 37 + 3*TOTK_V143 + 3*BOTW_V190 + 4*SETTINGS_HAS_CLARITY + ((TOTK_V143 || BOTW_V190) && totk_hdr_available() ? SETTINGS_HDR_ROWS : 0));   /* + the HDR rows (PR #1129; BotW 1.9.0), + the 画面清晰度 page's four (1.4.3) */   /* 17 (anisotropy last on the display page, controller
-                                                                 background input on the input page), the user page's
+    assert(settingsPanel.allRows.count == 40 + 4*TOTK_V143 + 3*BOTW_V190 + 4*SETTINGS_HAS_CLARITY + ((TOTK_V143 || BOTW_V190) && totk_hdr_available() ? SETTINGS_HDR_ROWS : 0));   /* + the HDR rows (PR #1129; BotW 1.9.0), + the 画面清晰度 page's four (1.4.3) */   /* 18 (anisotropy last on the display page, the phone controller and
+                                                                 controller background input on the input page), the user page's
                                                                  two, then the effects page: FOV, two distances, shadows,
                                                                  depth of field, FXAA, sharpening and effect switches
                                                                  (1.4.3, and Breath of the Wild 1.9.0 with its shadow
@@ -2371,6 +2396,28 @@ int main(int argc, const char **argv) { @autoreleasepool {
     assert(!menu(@"DualSense bow trigger").enabled && [menu(@"DualSense bow trigger").titleOfSelectedItem isEqualToString:@"Not in this version"]);
     press(18); fakeTriggersAvailable = 1; fakeTriggers = 1; press(18); assert(settingsOpen && switched(@"DualSense bow trigger"));
 
+    /* L2's dead zone: a menu, at once; a hand-written one joins it; greyed out while TOTK_L2_DEADZONE decides. */
+    shows(@"L2 (ZL) deadzone", @"10%"); pick(@"L2 (ZL) deadzone", @"20%"); assert(fakeL2 == 20);
+    pick(@"L2 (ZL) deadzone", @"Off"); assert(fakeL2 == 0);
+    press(18); fakeL2 = 12; press(18); shows(@"L2 (ZL) deadzone", @"12%");
+    press(18); fakeL2Locked = 1; press(18); assert(!menu(@"L2 (ZL) deadzone").enabled);
+    press(18); fakeL2Locked = 0; fakeL2 = 10; press(18); shows(@"L2 (ZL) deadzone", @"10%");
+
+    /* The DualSense haptics switch, likewise; without the feature (iPhone, iPad) the row says so. */
+    assert(switched(@"DualSense haptics")); flip(@"DualSense haptics", NO); assert(!fakeHaptics && !switched(@"DualSense haptics"));
+    flip(@"DualSense haptics", YES); assert(fakeHaptics);
+    press(18); fakeHapticsLocked = 1; fakeHaptics = 0; press(18);
+    assert(!menu(@"DualSense haptics").enabled && [menu(@"DualSense haptics").titleOfSelectedItem isEqualToString:@"Off"]);
+    press(18); fakeHapticsLocked = 0; fakeHapticsAvailable = 0; press(18); shows(@"DualSense haptics", @"Not in this version");
+    press(18); fakeHapticsAvailable = 1; fakeHaptics = 1; press(18); assert(settingsOpen && switched(@"DualSense haptics"));
+
+#if TOTK_V143
+    /* The rumble of Link's moves. */
+    assert(switched(@"Rumble for Link")); flip(@"Rumble for Link", NO); assert(!fakeMoves); flip(@"Rumble for Link", YES); assert(fakeMoves);
+    press(18); fakeMovesLocked = 1; fakeMoves = 0; press(18); assert(!menu(@"Rumble for Link").enabled);
+    press(18); fakeMovesLocked = 0; fakeMoves = 1; press(18); assert(settingsOpen && switched(@"Rumble for Link"));
+#endif
+
     /* Controller type: auto names the controller it sees. */
     shows(@"Controller type", @"Auto (PlayStation)");
     pick(@"Controller type", @"Switch"); assert(fakePadType == GAMEPAD_TYPE_SWITCH);
@@ -2532,7 +2579,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     settingsPanel.versionLabel.stringValue = versionText; settingsPanel.versionLabel.frame = NSMakeRect(18, 9, 230, 16);
     [settingsPanel selectPage:SETTINGS_PAGE_INPUT];
     assert(!starButton.hidden && settingsPanel.controllerTargets.lastObject == starButton);   /* every page */
-    assert(settingsPanel.rows.count == 12 + TOTK_V143 && !settingsPanel.pages[SETTINGS_PAGE_INPUT].hidden && settingsPanel.pages[SETTINGS_PAGE_DISPLAY].hidden);   /* the screenshot folder is on the 截图分享 page */
+    assert(settingsPanel.rows.count == 15 + 2*TOTK_V143 && !settingsPanel.pages[SETTINGS_PAGE_INPUT].hidden && settingsPanel.pages[SETTINGS_PAGE_DISPLAY].hidden);   /* the screenshot folder is on the 截图分享 page */
     assert(settingsPanel.tabs.selectedSegment == SETTINGS_PAGE_INPUT);
     press(18); press(18); assert(settingsOpen && settingsPanel.page == SETTINGS_PAGE_INPUT);
 

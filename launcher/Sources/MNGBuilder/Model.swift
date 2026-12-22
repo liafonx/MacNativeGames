@@ -51,6 +51,8 @@ final class Model: ObservableObject {
     /// The game a build from the Build page just made: the home page opens with its case in the middle (user 2026-11-18:
     /// "安装 完了 不返回首页").
     @Published var homeGame: String?
+    // Consumed once when leaving the add-game wizard. A completed build takes precedence.
+    var returnCase: (game: String, filter: ShelfFilter, query: String, firstTile: Int)?
     private var jobGameId: String?       // the running job's game (its 'plan' event)
     @Published var buildFor: String?     // the game a card's plus chose for the Build page (its files go to step 1)
     @Published var quickStart = false    // 快速启动: build with only the title's shaders (Model.quickGames)
@@ -117,6 +119,8 @@ final class Model: ObservableObject {
     static let gamePages: [String: [String]] = [
         "totk": ["settings", "mods", "controls", "storage", "saves"],
         "botw": ["settings", "mods", "controls", "storage", "saves"],
+        "tk2": ["settings", "mods", "controls", "storage", "saves"],   // the Switch 1 game's pages (2026-12-12)
+        "bw2": ["controls", "storage", "saves"],   // Settings and Mods once its panel has been checked in play (2026-12-16)
         "oot": ["mods", "controls", "storage", "saves"],   // Mods: 2026-12-04 (user: "做 12")
         "fefw": ["controls", "storage", "saves"],   // its settings are the game's own panel (key 1)
         "acnh": ["controls", "storage", "saves"],   // its settings are the game's own panel (key 1)
@@ -135,6 +139,9 @@ final class Model: ObservableObject {
         "lm3": ["controls", "storage", "saves"],   // key bindings since PR #2353
         "p5r": ["storage", "saves"],
         "mk8dx": ["controls", "storage", "saves"],   // Odyssey's runtime: its settings panel's key bindings
+        "ark": ["controls", "storage", "saves"],
+        "splr": ["controls", "storage", "saves"],   // its settings are the game's own panel (key 1)
+        "jamboree": ["controls", "storage", "saves"],   // its settings are the game's own panel (key 1)
     ]
     static func pages(_ game: String?) -> [String] { game.flatMap { gamePages[$0] } ?? [] }
     /// The installed apps the pages besides building serve.

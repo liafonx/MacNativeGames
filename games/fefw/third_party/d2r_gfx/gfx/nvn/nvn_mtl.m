@@ -166,7 +166,7 @@ static int guarded_memcmp(const void *a, const void *b, size_t n, int *differ, c
     runtime_fault_guard = &jb; *differ = memcmp(a, b, n) != 0; runtime_fault_guard = prev;
     return 1;
 }
-#define MDIE(...) do { MLOG("FATAL " __VA_ARGS__); abort(); } while (0)
+#define MDIE(...) do { char mdie_[600]; snprintf(mdie_, sizeof mdie_, __VA_ARGS__); MLOG("FATAL %s", mdie_); mng_abort("exit-metal-fatal", "%s", mdie_); } while (0)
 #include "nvn_gpu_error.h"
 #define TOTK_SERIAL_SET_FAIL() MDIE("serial history: out of memory")
 #include "fefw_serial_set.h"
@@ -288,9 +288,11 @@ static void treg_drop_serial(uint64_t serial);
 static void treg_sweep_replaced(void);
 static uint64_t g_treg_replaced_views;
 static void type_views_sweep_retired(void);
+static void mip_views_sweep(void);
 static void pkg_evict_sweep(void);
 static void pkg_orphan_report(void);
 static uint64_t g_type_retired_views;
+static uint64_t g_mip_views_made, g_mip_views_let_go;
 static void tp_note_fs(const char *key, uint64_t ser, const tex_t *t);
 static _Atomic int g_q4_inflight;        // game command buffers committed and not yet completed (GPU keep-alive, keepalive_start)
 static dispatch_semaphore_t g_ka_idle;   // signalled when g_q4_inflight drops to 0
@@ -1351,15 +1353,22 @@ void mtl_pool_add(const void *mem, uint64_t size) {
     id<MTLBuffer> buf = [g_dev newBufferWithBytesNoCopy:(void *)a length:b - a options:MTLResourceStorageModeShared deallocator:nil];
     /* TOTK (2026-10-24, crash at boot 12:36): Metal refused the zero-copy buffer while pipelining had pages of the range
        write-protected (a guest thread was faulting on one at the same moment). Retry with the tracked pages writable for
-       the call (nvn_dirty_gpu_write_begin / _end restore them), then a few more times before giving up. */
-    for (int k = 0; !buf && k < 8; k++) {
+       the call (nvn_dirty_gpu_write_begin / _end restore them), then a few more times before giving up.
+       A pool longer than the device's maxBufferLength never gets one (an M6 with 16 GiB: 8.88 GiB; exactly that length
+       made a buffer, 64 KiB more none), so it is not retried, and the failure says this Mac's limits: four reports of
+       Tears of the Kingdom NS2 on an 8 GB M1 (2026-12-14) ended at a 4.4 GiB pool and said only its size. */
+    int too_long = !buf && b - a > g_dev.maxBufferLength;
+    for (int k = 0; !buf && !too_long && k < 8; k++) {
         void *tok = nvn_dirty_tracked((void *)a, b - a) ? nvn_dirty_gpu_write_begin((void *)a, b - a) : NULL;
         buf = [g_dev newBufferWithBytesNoCopy:(void *)a length:b - a options:MTLResourceStorageModeShared deallocator:nil];
         nvn_dirty_gpu_write_end(tok);
         MLOG("【红】内存池 %p+%#llx 零拷贝缓冲第 %d 次重试%s（保护页 %s）", mem, (unsigned long long)size, k + 1, buf ? "成功" : "失败", tok ? "临时解开" : "无");
         if (!buf) usleep(2000 << k);
     }
-    if (!buf) MDIE("内存池 %p+%#llx 建零拷贝缓冲失败", mem, (unsigned long long)size);
+    if (!buf) MDIE("内存池 %p+%#llx 建零拷贝缓冲失败：%s（这台 Mac：Metal 单个缓冲最多 %llu MiB，推荐工作集 %llu MiB，已分配 %llu MiB，内存 %llu MiB）",
+                   mem, (unsigned long long)size, too_long ? "比 Metal 单个缓冲的上限还长" : "重试 8 次仍被拒绝",
+                   (unsigned long long)(g_dev.maxBufferLength >> 20), (unsigned long long)(g_dev.recommendedMaxWorkingSetSize >> 20),
+                   (unsigned long long)(g_dev.currentAllocatedSize >> 20), (unsigned long long)(NSProcessInfo.processInfo.physicalMemory >> 20));
     pthread_mutex_lock(&g_mu);
     int over = pidx_overlaps(&g_pools, lo, hi);
     if (over) { static int said; if (said++ < 8) MLOG("memory pool %p+%#llx overlaps a registered pool (%d live)", mem, (unsigned long long)size, g_pools.n); }
@@ -1811,7 +1820,7 @@ static void up_owner_check(const char *where) {
     char name[64] = ""; pthread_getname_np(pthread_self(), name, sizeof name);
     MLOG("【红】上传批只属于提交线程：%s 在线程「%s」上被调用", where, name);
     void *bt[32]; int n = backtrace(bt, 32); backtrace_symbols_fd(bt, n, 2);
-    abort();
+    mng_abort("exit-upload-thread", "an upload batch was used off the submit thread: %s, on thread \"%s\"", where, name);
 }
 // 回放 / 上传批之外另建命令缓冲一律经它。提交线程上：先冲刷本批上传，保证随后读写这些贴图的命令排在上传之后；
 // 别的线程（出图线程等）另建命令缓冲不碰批：它们不读写本批上传的贴图；需要这些贴图的命令都在本次回放提交之后（批在其前冲刷）
@@ -3652,10 +3661,15 @@ static void gpu_hang_guard(NSError *error) {
     NSString *d = error.description ?: @"";
     int hang = gpu_error_is_hang(error);
     if (!hang) return;
+    /* A submission the GPU had no memory for fails as a timeout with OutOfMemory under it (report 77 of 2026-12-14): it
+       stops the game the same way, said as what it is, with the memory the game held (nvn_gpu_error.h) */
+    int oom = gpu_error_is_out_of_memory(error);
     int n = atomic_fetch_add(&hangs, 1) + 1;
-    MLOG("【红】GPU 超时 / 挂起（第 %d 次）：%s", n, d.UTF8String);
+    if (oom) MLOG("【红】GPU 内存不足（第 %d 次，%s）：%s", n, gpu_memory_words().UTF8String, d.UTF8String);
+    else MLOG("【红】GPU 超时 / 挂起（第 %d 次）：%s", n, d.UTF8String);
     mtk_ring_dump();
     if (n == 1) mtk_scratch_hang_report();   // the first hang: the mesh stage memory as the GPU left it
+    if (n >= 2 && oom) MDIE("GPU 内存不足（Metal：Insufficient Memory），停止游戏；%s：%s", gpu_memory_words().UTF8String, d.UTF8String);
     if (n >= 2) MDIE("GPU 连续超时 / 挂起，停止游戏以保护系统（WindowServer 看门狗会让整机重启）：%s", d.UTF8String);
 }
 static void rp_flush_(int from);
@@ -3931,6 +3945,7 @@ uint64_t mtl_sub_commit(void) {
     stor_sweep(fence);   // TOTK: storage-shared textures nobody held for a while
     treg_sweep_replaced();   // descriptor caches must not retain replaced CPU-uploaded storage indefinitely
     type_views_sweep_retired();
+    mip_views_sweep();
     pkg_evict_sweep();   // TOTK (iPhone): drop long-unused copies of CPU-pool textures under memory pressure
     pkg_orphan_report();
     g_alloc_fence[g_alloc_cur] = fence;
@@ -6770,6 +6785,7 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
          (unsigned long long)atomic_load_explicit(&g_draw_ubo_hits, memory_order_relaxed),
          (unsigned long long)atomic_load_explicit(&g_draw_ubo_misses, memory_order_relaxed));
     MLOG("贴图类型缓存已回收退役视图 %llu 个", (unsigned long long)g_type_retired_views);
+    MLOG("[mip-views] made %llu, let go %llu", (unsigned long long)g_mip_views_made, (unsigned long long)g_mip_views_let_go);
     buffer_reuse_report();
     pthread_mutex_lock(&g_rt_heap_mu); MLOG("[heap-reuse] made %llu reused %llu freed %llu waiting %u / %llu bytes", (unsigned long long)g_rt_heap_made, (unsigned long long)g_rt_heap_reused, (unsigned long long)g_rt_heap_freed, g_rt_heap_n, (unsigned long long)g_rt_heap_bytes); pthread_mutex_unlock(&g_rt_heap_mu);
     res_site_report(8);
@@ -8881,7 +8897,7 @@ static void variant_record(NSData *raw) {
     NSString *dir = [totk_rt_dir() stringByAppendingPathComponent:@"variants"], *path = [dir stringByAppendingFormat:@"/%s.metal", hex];
     if ([NSFileManager.defaultManager fileExistsAtPath:path]) return;
     [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    if (![raw writeToFile:path atomically:YES]) { static int said; if (!said++) MLOG("【红】补丁变体的源码存不下：%s", path.UTF8String); }
+    if (!dm_write_file(raw, path)) { static int said; if (!said++) MLOG("【红】补丁变体的源码存不下：%s：%s", path.UTF8String, dm_file_why()); }
 }
 #endif
 /* The seed's libraries are the device's (iOS; on the Mac TOTK_SHADER_DEVICE_LIBS=1, the pipeline-archive mode). */
@@ -9707,6 +9723,16 @@ typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view
 /* TOTK: view_tt / view_parent: textureType and parentTexture of view, read once when it is stored (a Metal texture never
    changes either). view_parent is only compared, never messaged; the view retains its parent while it is stored. */
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -9761,7 +9787,9 @@ static void samp_depth_read_drop(int sid) {
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* TOTK: the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -9795,8 +9823,12 @@ static _Atomic int g_border_custom_any;   // set once such a sampler is register
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; atomic_store_explicit(&g_nsreg_atomic, n, memory_order_release); }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) { g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX; atomic_store_explicit(&g_nsreg_atomic, g_nsreg, memory_order_release); }
     if (g_sview[id_]) { defer_obj_unref((__bridge id)g_sview[id_]); CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
 #ifdef GAME_OOT
     samp_depth_read_drop(id_);
@@ -14358,6 +14390,35 @@ static void writer_boundary_seal(void) {
 }
 // useResource 在同一编码器内对同一（资源, 用法, 阶段）是幂等的：记下本渲染编码器已声明过的，重复的跳过（计算编码器每次派发新建，不去重）
 // useResource is idempotent for the same (resource, usage, stage) within one encoder: remember what this render encoder has already declared and skip repeats (a compute encoder is created anew for each dispatch, no dedup)
+/* The views mip_feedback_view made. A view keeps its root texture alive, so a view stays here only while passes use it: one no pass
+   used for 64 submissions is let go once the last submission is done (a pass binds its textures again, so nothing encoded later holds
+   it). It has no residency registration of its own, as tex_type_view's have none: its memory is the root's, which is resident. Until
+   2026-12-15 each view was registered and never removed, which kept every re-uploaded root for good (Tears of the Kingdom, Switch 2
+   Edition: 38,505 views after 17 minutes, 1,870 MB of textures the game had replaced). */
+@interface NvMipView : NSObject { @public id<MTLTexture> view; uint64_t used; } @end
+@implementation NvMipView @end
+static NSMutableDictionary<NSString *, NvMipView *> *g_mip_views;
+static id<MTLTexture> mip_view_take(id<MTLTexture> root, MTLPixelFormat pf, MTLTextureType ty, NSRange levels, NSRange slices) {
+    if (!g_mip_views) g_mip_views = [NSMutableDictionary dictionary];
+    NSString *key = [NSString stringWithFormat:@"%p/%lu/%lu/%lu/%lu/%lu/%lu", (__bridge void *)root, (unsigned long)levels.location, (unsigned long)levels.length,
+                     (unsigned long)ty, (unsigned long)pf, (unsigned long)slices.location, (unsigned long)slices.length];
+    NvMipView *e = g_mip_views[key];
+    if (!e) {
+        id<MTLTexture> v = [root newTextureViewWithPixelFormat:pf textureType:ty levels:levels slices:slices];
+        if (!v) return nil;
+        e = [NvMipView new]; e->view = v; g_mip_views[key] = e; g_mip_views_made++;
+    }
+    e->used = g_sub_serial;
+    return e->view;
+}
+static void mip_views_sweep(void) {
+    if (g_sub_serial & 63) return;
+    for (NSString *key in g_mip_views.allKeys) {
+        NvMipView *e = g_mip_views[key];
+        if (g_sub_serial - e->used < 64) continue;
+        defer_obj_unref(e->view); [g_mip_views removeObjectForKey:key]; g_mip_views_let_go++;
+    }
+}
 /* A mip-chain pass: it renders level n of a texture while its shader samples another level of it through a view covering the
    whole chain. NVIDIA's GPU reads that level only. Reading level n - 1 with a linear mip filter, Metal may also fetch level n,
    at weight 0 but fetched, and an attached level read through a texture holds no defined data on Apple's GPUs: 0 x NaN is NaN.
@@ -14410,17 +14471,9 @@ static id<MTLTexture> mip_feedback_view(id<MTLTexture> t, uint64_t serial, const
         NSUInteger slices = ty == MTLTextureTypeCube ? 6 : ty == MTLTextureTypeCubeArray ? t.arrayLength * 6 : t.arrayLength;
         if (ty == MTLTextureType3D) slices = 1;
         NSUInteger first = t.parentTexture ? t.parentRelativeSlice : 0;
-        static NSMutableDictionary *cache; if (!cache) cache = [NSMutableDictionary dictionary];
-        NSString *key = [NSString stringWithFormat:@"%p/%d/%d/%lu/%lu/%lu/%lu", (__bridge void *)root, from, count,
-                         (unsigned long)ty, (unsigned long)t.pixelFormat, (unsigned long)first, (unsigned long)slices];
-        id<MTLTexture> v = cache[key];
-        if (!v) {
-            if (cache.count > 512) [cache removeAllObjects];
-            v = [root newTextureViewWithPixelFormat:t.pixelFormat textureType:ty levels:NSMakeRange((NSUInteger)from, (NSUInteger)count) slices:NSMakeRange(first, slices)];
-            if (!v) { RED_ONCE(100, "mip-chain feedback view failed (levels %d+%d)", from, count); return nil; }
-            res_add(v); cache[key] = v;
-            static int once; if (!once++) MLOG("[totk] a mip-chain pass samples the texture it renders level %d of: the draw reads levels %d..%d only", lv, from, from + count - 1);
-        }
+        id<MTLTexture> v = mip_view_take(root, t.pixelFormat, ty, NSMakeRange((NSUInteger)from, (NSUInteger)count), NSMakeRange(first, slices));
+        if (!v) { RED_ONCE(100, "mip-chain feedback view failed (levels %d+%d)", from, count); return nil; }
+        static int once; if (!once++) MLOG("[totk] a mip-chain pass samples the texture it renders level %d of: the draw reads levels %d..%d only", lv, from, from + count - 1);
         return v;
     }
     return nil;
@@ -20699,13 +20752,29 @@ static int fefw_font_box(float box[4]) {
     box[0] = x0; box[1] = x1; box[2] = y0; box[3] = y1;
     return 1;
 }
-static void fefw_uw_wide_ui(const char *vs, NSUInteger tw, NSUInteger th, double *ux, double *uy, int *edge, int *vedge) {
+static void fefw_uw_wide_ui(const char *vs, const char *fs, NSUInteger tw, NSUInteger th, double *ux, double *uy, int *edge, double *anchor_y) {
     static int off = -1; if (off < 0) { const char *e = getenv("TOTK_UI_SQUEEZE"); off = e && !strcmp(e, "0"); }
-    if (off || !tw || !th || !(uw_ratio() > 0) || !S.color.blend_en || uw_on_canvas() || !fefw_ui_vs(vs)) return;
+    if (off || !tw || !th || !S.color.blend_en || uw_on_canvas()) return;
+    double ratio = uw_ratio();
+    if (!(ratio > 0)) return;
+    /* The animated dialogue portrait is composited from a square offscreen
+       texture. Only its final quad needs correction. Keep its cropped lower
+       edge flush with the screen while the dialogue controls stay centred. */
+    if (fefw_dialogue_portrait(vs, fs)) {
+        fefw_portrait_layout(ratio, th, uy, anchor_y);
+        if (atomic_load(&g_draw_log) > 0)
+            MLOG("[uw-fefw] F%llu portrait vs %.16s fs %.16s uy %.3f ay %.1f", (unsigned long long)atomic_load(&g_cur_frame), vs, fs, *uy, *anchor_y);
+        return;
+    }
+    if (!vs || (!fefw_ui_vs(vs) &&
+        strncmp(vs, "48cc074e0e8da0d1", 16) &&
+        strncmp(vs, "48b5b0562a1c487c", 16) &&
+        strncmp(vs, "518ecd3371e498d5", 16) &&
+        strncmp(vs, "0f298bf307071f2b", 16)))
+        return;
     float box[4] = {0}; int have_box = 0;
     if (!strncmp(vs, "fbac6156b763e218", 16)) have_box = fefw_font_box(box);
     else if (ui2d_quad_covers_screen() >= 0) { memcpy(box, g_ui2d_box, sizeof box); have_box = 1; }
-    totk_ui_squeeze(uw_ratio(), ux, uy);
     if (R.has_sc && (R.sc.x > 0 || R.sc.y > 0 || R.sc.w < (int)tw || R.sc.h < (int)th)) {
         float sx0 = 2.0f * R.sc.x / tw - 1.0f;
         float sx1 = 2.0f * (R.sc.x + R.sc.w) / tw - 1.0f;
@@ -20717,39 +20786,73 @@ static void fefw_uw_wide_ui(const char *vs, NSUInteger tw, NSUInteger th, double
             box[2] = fmaxf(box[2], sy0); box[3] = fminf(box[3], sy1);
         }
     }
-    if (!have_box) return;
-    /* Keep text/icons drawn inside a centered panel (e.g. dialogue box, speaker name plate, modal)
-       locked to that panel instead of pulling narrow left/right sub-draws toward screen edges. */
+    if (!have_box) {
+        if (atomic_load(&g_draw_log) > 0)
+            MLOG("[uw-fefw] F%llu no_box vs %.16s fs %.16s nattr %u stride %u vbsz %u ux %.3f uy %.3f",
+                 (unsigned long long)atomic_load(&g_cur_frame), vs, fs ? fs : "-",
+                 (unsigned)S.nattr, (unsigned)S.stream[0].stride, (unsigned)S.vbuf[0].size, *ux, *uy);
+        return;
+    }
+    totk_ui_squeeze(ratio, ux, uy);
+    /* Keep text/icons drawn inside a panel locked to that panel's horizontal
+       centre (when centered) and vertical anchor (top/centre/bottom). */
     static uint64_t panel_fr;
-    static float panels[16][4];
-    static int npanels;
+    static float panels[32][4];
+    static int8_t panel_edge[32], panel_vedge[32];
+    static int npanels, have_tr_hud;
     uint64_t fr = atomic_load(&g_cur_frame);
-    if (panel_fr != fr) { panel_fr = fr; npanels = 0; }
-    int in_centered_panel = 0;
+    if (panel_fr != fr) { panel_fr = fr; npanels = 0; have_tr_hud = 0; }
+    int in_centered_panel = 0, vedge = 0, have_panel_vedge = 0;
     float cx = 0.5f * (box[0] + box[1]), cy = 0.5f * (box[2] + box[3]);
     for (int i = 0; i < npanels; i++) {
         if (cx >= panels[i][0] - 0.04f && cx <= panels[i][1] + 0.04f &&
-            cy >= panels[i][2] && cy <= panels[i][3]) {
-            in_centered_panel = 1;
+            cy >= panels[i][2] - 0.02f && cy <= panels[i][3] + 0.02f) {
+            if (panel_edge[i] == 0 && panels[i][1] - panels[i][0] < 1.85f) in_centered_panel = 1;
+            vedge = panel_vedge[i];
+            have_panel_vedge = 1;
             break;
         }
     }
-    if (box[0] <= -0.95f && box[1] >= 0.95f) {
+    int full_w = (box[0] <= -0.95f && box[1] >= 0.95f);
+    int full_h = (box[2] <= -0.95f && box[3] >= 0.95f);
+    if (full_w) {
         *ux = 1;
         if (box[3] - box[2] > 1.5f) *uy = 1;
+    } else if (full_h && (box[0] <= -0.95f || box[1] >= 0.95f)) {
+        *uy = 1;
+        if (box[0] <= -0.95f && box[1] < 0.95f) *edge = -1;
+        else if (box[1] >= 0.95f && box[0] > -0.95f) *edge = 1;
     } else if (!in_centered_panel && box[1] < -0.15f) {
         *edge = -1;
     } else if (!in_centered_panel && box[0] > 0.15f) {
         *edge = 1;
-    } else if (!in_centered_panel && strncmp(vs, "fbac6156b763e218", 16) != 0 &&
-               box[1] - box[0] >= 0.25f && box[1] - box[0] < 1.85f && box[3] - box[2] < 1.5f &&
-               npanels < 16) {
-        memcpy(panels[npanels++], box, sizeof box);
+    }
+    if (*uy != 1 && !have_panel_vedge && !in_centered_panel) {
+        if (full_w && box[3] >= 0.85f && box[2] > 0.0f) vedge = -1;
+        else if (full_w && box[2] <= -0.85f && box[3] < 0.0f) vedge = 1;
+        else if (box[3] >= 0.90f && box[2] > 0.40f) {
+            vedge = -1;
+            if (!full_w && box[0] > 0.55f) have_tr_hud = 1;
+        }
+        else if (have_tr_hud && box[0] > 0.55f && box[2] > 0.40f) vedge = -1;
+        else if (box[2] <= -0.95f && box[3] <= -0.50f) vedge = 1;
+        else if (*edge != 0 && box[2] <= -0.85f && box[3] <= -0.50f) vedge = 1;
     }
     if (*uy != 1) {
-        if (box[2] > 0.42f) *vedge = -1;
-        else if (box[3] < -0.45f) *vedge = 1;
+        if (vedge == -1) *anchor_y = S.has_vp ? S.vp[0][1] : 0;
+        else if (vedge == 1) *anchor_y = S.has_vp ? S.vp[0][1] + S.vp[0][3] : (double)th;
     }
+    if (!have_panel_vedge && !in_centered_panel && strncmp(vs, "fbac6156b763e218", 16) != 0 &&
+        box[1] - box[0] >= 0.25f && box[3] - box[2] < 1.5f &&
+        (full_w ? vedge != 0 : box[1] - box[0] < 1.85f) && npanels < 32) {
+        memcpy(panels[npanels], box, sizeof box);
+        panel_edge[npanels] = (int8_t)*edge;
+        panel_vedge[npanels] = (int8_t)vedge;
+        npanels++;
+    }
+    if (atomic_load(&g_draw_log) > 0)
+        MLOG("[uw-fefw] F%llu vs %.16s fs %.16s box [%.3f..%.3f, %.3f..%.3f] icp %d ux %.3f uy %.3f edge %d vedge %d ay %.1f",
+             (unsigned long long)fr, vs, fs ? fs : "-", box[0], box[1], box[2], box[3], in_centered_panel, *ux, *uy, *edge, vedge, *anchor_y);
 }
 #endif
 static void totk_uw_wide_ui(NvProg *pr, const p_draw *dw, const p_draw_idx *di, NSUInteger tw, NSUInteger th,
@@ -21643,17 +21746,19 @@ frz_plain:;
     int world = 0;   // 1: the map's picture, squeezed but not cut to the middle 16:9 (totk_uw_wide_ui)
     int edge = 0;   // a frame's side strip: squeezed, but kept against the left (-1) / right (1) edge of the canvas; +-2: a quad
                     // from that edge past the middle, stretched from the canvas edge to where its inner side is squeezed to
-    int vedge = 0;  // -1: top edge, 1: bottom edge, 0: center (for 16:10 vertical squeeze)
     int map_screen = 0;   // TOTK's map is shown: a scissor of the whole canvas is not squeezed (its markers reach the sides)
     uw_ui_squeeze(pr && pr->sh[0] ? pr->sh[0]->key : NULL, pr && pr->sh[1] ? pr->sh[1]->key : NULL, dw, di, tw, th, &ux, &uy);
 #ifdef GAME_FEFW
-    fefw_uw_wide_ui(pr && pr->sh[0] ? pr->sh[0]->key : NULL, tw, th, &ux, &uy, &edge, &vedge);
+    fefw_uw_wide_ui(pr && pr->sh[0] ? pr->sh[0]->key : NULL, pr && pr->sh[1] ? pr->sh[1]->key : NULL,
+                    tw, th, &ux, &uy, &edge, &cy);
 #elif !defined(GAME_BOTW)
     totk_uw_wide_ui(pr, dw, di, tw, th, &ux, &uy, &edge, &world, &map_screen);
 #endif
     double vx = S.has_vp ? S.vp[0][0] : 0, vw = S.has_vp ? S.vp[0][2] : tw, vy = S.has_vp ? S.vp[0][1] + vo : vo, vh = S.has_vp ? S.vp[0][3] * vs : th * vs;
     double ax = edge == -1 ? vx : edge == 1 ? vx + vw : cx, kx = 1 / ux;   // across: x -> ax + (x - ax) * kx (the centre, or a side strip's own edge)
-    double ay = vedge == -1 ? vy : vedge == 1 ? vy + vh : cy;
+    /* FEFW draws a menu, its labels and its cursor separately. Use the same
+       vertical origin for all menu viewports and scissors. At 16:10, anchoring
+       even one quad to the top instead moves it by 5% of the screen. */
     if (ux != 1 && (edge == -2 || edge == 2)) {   // the outer side stays at the canvas edge, the inner side goes where the squeeze puts it
         double X0 = vx + (g_ui2d_box[0] + 1) / 2 * vw, X1 = vx + (g_ui2d_box[1] + 1) / 2 * vw;
         if (X1 - X0 > 1) { ax = edge < 0 ? X0 : X1; kx = edge < 0 ? (cx + (X1 - cx) / ux - X0) / (X1 - X0) : (X1 - cx - (X0 - cx) / ux) / (X1 - X0); }
@@ -21662,7 +21767,7 @@ frz_plain:;
     if (world && ux != 1) { float r = fmaxf(-g_ui2d_box[0], g_ui2d_box[1]); if (r > 1) { xs = 1 / r; kx /= xs; } }
     if (xs != g_ui_xs) { g_ui_xs = xs; args_dirty_stage(0); }
     if (ux != 1) { vx = ax + (vx - ax) * kx; vw *= kx; }
-    if (uy != 1) { vy = ay + (vy - ay) / uy; vh /= uy; }
+    if (uy != 1) { vy = cy + (vy - cy) / uy; vh /= uy; }
     if ((atomic_load(&g_uw_log) > 0 && uw_on_canvas()) || atomic_load(&g_draw_log) > 0)
         MLOG("[uw] F%llu pass %llu ui %d squeeze %.3f/%.3f vs %.16s fs %.16s count %u inst %d vp %s%g,%g,%g,%g sc %s%d,%d,%d,%d blend %#x tex %ux%u fmt %#x ser %llu bl %u,%u,%u/%u,%u,%u cm %#x prim %d",
              (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass, g_uw_ui, ux, uy, pr && pr->sh[0] ? pr->sh[0]->key : "-", pr && pr->sh[1] ? pr->sh[1]->key : "-",
@@ -21726,7 +21831,7 @@ frz_plain:;
         long sx0 = R.sc.x, sx1 = (long)R.sc.x + R.sc.w;
         if (ux != 1 && !world && (!map_screen || sx0 > 0 || sx1 < (long)tw)) { sx0 = lround(ax + (sx0 - ax) * kx); sx1 = lround(ax + (sx1 - ax) * kx); }   // as the viewport, or a side strip is cut away
         long x0 = sx0 < 0 ? 0 : sx0, y0 = R.sc.y <= 0 ? 0 : R.sc.y + so, x1 = sx1, y1 = vs != 1 ? (long)th : (long)R.sc.y + R.sc.h + so;
-        if (uy != 1) { y0 = lround(ay + (R.sc.y - ay) / uy); y1 = lround(ay + ((long)R.sc.y + R.sc.h - ay) / uy); if (y0 < 0) y0 = 0; }   // the Mac only: so = 0, vs = 1
+        if (uy != 1) { y0 = lround(cy + (R.sc.y - cy) / uy); y1 = lround(cy + ((long)R.sc.y + R.sc.h - cy) / uy); if (y0 < 0) y0 = 0; }   // the Mac only: so = 0, vs = 1
         if (x1 > (long)tw) x1 = tw; if (y1 > (long)th) y1 = th;
         if (x1 <= x0 || y1 <= y0) { g_draw_skip[10]++; return; }
         sc = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
@@ -25171,13 +25276,14 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
             res_remove(buf); }]; }
     if (game_buf) { void (^g)(CGImageRef) = grab_game; id<MTLBuffer> buf = game_buf; size_t w = game_w, h = game_h;
         int bgra = src.pixelFormat == MTLPixelFormatBGRA8Unorm || src.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;   // 字节序同 shot_body | the byte order as shot_body
+        double shown_as = runtime_aspect_now ? runtime_aspect_now() : 0;   // the ratio this present shows the frame in (nvn_capture_give)
         [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
             CGImageRef img = NULL; CGContextRef ctx = NULL; CGColorSpaceRef cs = NULL;
             if (!f.error) { cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
                 CGBitmapInfo bi = bgra ? (kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little) : (CGBitmapInfo)kCGImageAlphaNoneSkipLast;
                 ctx = CGBitmapContextCreate(buf.contents, w, h, 8, w * 4, cs, bi);
                 img = ctx ? CGBitmapContextCreateImage(ctx) : NULL; }
-            g(img);
+            nvn_capture_give(img, shown_as, g);
             if (img) CGImageRelease(img); if (ctx) CGContextRelease(ctx); if (cs) CGColorSpaceRelease(cs);
             res_remove(buf); }]; }
     if (grab_buf) { void (^g)(CGImageRef) = grab; void (^gg)(CGImageRef) = grab_game && !game_sdr ? grab_game : nil; id<MTLBuffer> buf = grab_buf; size_t w = grab_w, h = grab_h;
@@ -25425,14 +25531,18 @@ static void *link_main(void *arg) {   // 显示节拍线程：切到节拍模式
     return NULL;
 }
 static void link_sync(void) {   // 游戏出图线程每帧调：把节拍对象的状态对齐到 g_dm_present_link 与省电模式（运行中可改） | Called every frame by the game's present thread: aligns the display link object's state to g_dm_present_link and the power-saving mode (can change at run time)
-    static int applied;
+    static int applied, applied_hz;
     if (g_rescue_mode && now_ns() >= g_rescue_back_at) {   // rescue period over: back to the display link (stall timing starts afresh)
         pthread_mutex_lock(&g_pq_mu); g_dm_present_link = g_rescue_mode; g_rescue_mode = 0; g_stall_t0 = 0; g_link_tick_ns = now_ns(); pthread_mutex_unlock(&g_pq_mu);
         MLOG("显示节拍：抢救期满，换回节拍模式 %d 再试（帧 %llu）", g_dm_present_link, (unsigned long long)atomic_load(&g_cur_frame)); }
     int want = g_dm_present_link;
     if (want < 0 || want > 2) { g_dm_present_link = applied == 3 ? 1 : applied; return; }
     if (want && mtl_fps_target() == 30) want = 3;   // 省电模式：显示节拍 30 Hz | Power-saving mode: display link at 30 Hz
-    if (want == applied) return;
+    /* The window's display changed rate (moved from a 60 Hz monitor to a 120 Hz MacBook, or back): the link asks for the
+       new one. It kept the rate it was made with, while hle_nvn.c counted refreshes at the new: a 60 fps lock waited for
+       two of 60 calls a second and ran at 30 (2026-12-20). */
+    int hz = mtl_display_hz(), moved = applied == 1 && want == 1 && g_link && hz != applied_hz;
+    if (want == applied && !moved) return;
     g_link_mode = want;
     if (!g_link_started) {
         if (!want) { applied = 0; return; }
@@ -25444,7 +25554,8 @@ static void link_sync(void) {   // 游戏出图线程每帧调：把节拍对象
     if (want) link.preferredFrameRateRange = link_range(want);
     else { CFRunLoopRef rl = g_link_rl; g_link = nil; CFRunLoopPerformBlock(rl, kCFRunLoopDefaultMode, ^{ [link invalidate]; pthread_mutex_lock(&g_pq_mu); g_link_owns_layer = 0; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu); CFRunLoopStop(rl); }); CFRunLoopWakeUp(rl); }
     MLOG("出图节拍模式 %d → %d（帧 %llu）", applied, want, (unsigned long long)atomic_load(&g_cur_frame));
-    applied = want;
+    if (moved) MLOG("[pace] the display link asks for %d Hz, was %d (frame %llu)", hz, applied_hz, (unsigned long long)atomic_load(&g_cur_frame));
+    applied = want; applied_hz = hz;
     pthread_mutex_lock(&g_pq_mu); pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
 }
 // 进后台前（mtl_drain）：显示节拍驱动出图时，排着队还没上屏的帧只能由节拍回调取走，而后台里系统不再回调——
@@ -28889,7 +29000,7 @@ void runtime_shader_seed(const char *path, const char *list) { @autoreleasepool 
     if (vout && *vout) {
         uint64_t kept = 0, dropped = 0; NSArray<NSString *> *v = totk_rt_seed_verified(&kept, &dropped);
         NSString *text = v.count ? [[v componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"] : @"";
-        if (![text writeToFile:@(vout) atomically:YES encoding:NSUTF8StringEncoding error:nil]) MDIE("seed-shaders: cannot write %s", vout);
+        if (!dm_write_file([text dataUsingEncoding:NSUTF8StringEncoding], @(vout))) MDIE("seed-shaders: cannot write %s: %s", vout, dm_file_why());
         MLOG("[seed] requests checked: %lu variants for this runtime, %llu cached ones kept, %llu made again", (unsigned long)v.count,
              (unsigned long long)kept, (unsigned long long)dropped);
     }

@@ -1,3 +1,4 @@
+#include "exit_reason.h"   /* every way out says why (each game's part below) */
 #if defined(GAME_LM3)
 /* Luigi's Mansion 3's part of the settings panel (shared/runtime/settings_panel.h reads it, SETTINGS_GAME_PART 1 and 2), as
    the Zelda games have it: key 1 (or Command-,) opens and closes it. It replaces the "Game Controls" window and its F1-F4
@@ -45,6 +46,7 @@ static void (*const totk_sr_settings)(int open) = NULL;
 
 /* The DSU rows of the input page (runtime/dsu_client.h in gamepad.m): a server to read a controller's motion and buttons from. */
 #include "dsu_settings_rows.h"
+#include "phone_settings_rows.h"
 /* A picture setting: set, saved and applied at once (controls_apply: render size, pacing, frame generation, the window). */
 static void settings_display_changed(void) { display_save(); controls_apply(); }
 /* The effects page: MetalFX upscaling. */
@@ -86,6 +88,7 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
   ^int{return controlCap;},^(int v){controlCap=v;settings_display_changed();})];
  [rows addObject:settings_row(settings_text("补帧（MetalFX）","Frame generation (MetalFX)"),nil,nil,^int{return controlFI;},^(int v){controlFI=v;settings_display_changed();})];
  NSUInteger display=rows.count;
+ settings_phone_rows(rows);   /* first on the input page: phone_settings_rows.h */
  /* Input */
  TOTKSettingRow *pad=settings_row(settings_text("手柄类型","Controller type"),@[settings_pad_auto_text(),@"Xbox",@"PlayStation",@"Switch"],
   @[@(GAMEPAD_TYPE_AUTO),@(GAMEPAD_TYPE_XBOX),@(GAMEPAD_TYPE_PLAYSTATION),@(GAMEPAD_TYPE_SWITCH)],
@@ -230,6 +233,7 @@ static void (*const totk_sr_settings)(int open) = NULL;
 
 /* The DSU rows of the input page (runtime/dsu_client.h in gamepad.m): a server to read a controller's motion and buttons from. */
 #include "dsu_settings_rows.h"
+#include "phone_settings_rows.h"
 /* The effects page: this game's picture row. */
 static void settings_effect_rows(NSMutableArray<TOTKSettingRow *> *rows) {
  NSString *picture=settings_text("画面","Picture");
@@ -258,6 +262,7 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
  [rows addObject:settings_fixed(settings_text("帧率上限","Frame rate"),settings_text("60 帧（游戏自己的节奏）","60 fps (the game's own pace)"))];
  [rows addObject:settings_fixed(settings_text("补帧（MetalFX）","Frame interpolation (MetalFX)"),settings_text("这个游戏暂不支持","Not available in this game yet"))];
  NSUInteger display=rows.count;
+ settings_phone_rows(rows);   /* first on the input page: phone_settings_rows.h */
  /* Input */
  TOTKSettingRow *pad=settings_row(settings_text("手柄类型","Controller type"),@[settings_pad_auto_text(),@"Xbox",@"PlayStation",@"Switch"],
   @[@(GAMEPAD_TYPE_AUTO),@(GAMEPAD_TYPE_XBOX),@(GAMEPAD_TYPE_PLAYSTATION),@(GAMEPAD_TYPE_SWITCH)],
@@ -566,6 +571,7 @@ static TOTKSettingRow *settings_language_row(void) {
 
 /* The DSU rows of the input page (runtime/dsu_client.h in gamepad.m): a server to read a controller's motion and buttons from. */
 #include "dsu_settings_rows.h"
+#include "phone_settings_rows.h"
 /* The effects page (2026-11-17: as the Zelda games): this game's picture row, moved from Display. */
 static void settings_effect_rows(NSMutableArray<TOTKSettingRow *> *rows) {
  NSString *picture=settings_text("画面","Picture");
@@ -613,7 +619,7 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
    if(runtime_frame_rate_active()==runtime_frame_rate_choice()){settings_footer_note(settings_text("已经是这个帧率","Already at this frame rate"),NO);return;}
    runtime_setting_save("restart-requested.txt","frame rate","restart");
    fprintf(stderr,"[acnh-fps] restart requested for %d FPS\n",runtime_frame_rate_choice());
-   runtime_front_request_close();};
+   mng_close_because("the settings page's restart (the frame rate)");runtime_front_request_close();};
   [rows addObject:restart];
  } else {
   [rows addObject:settings_fixed(settings_text("帧率上限","Frame rate"),
@@ -625,6 +631,7 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
  [rows addObject:settings_fixed(settings_text("补帧（MetalFX）","Frame interpolation (MetalFX)"),settings_text("这个游戏暂不支持","Not available in this game yet"))];
  [rows addObject:settings_language_row()];
  NSUInteger display=rows.count;
+ settings_phone_rows(rows);   /* first on the input page: phone_settings_rows.h */
  /* Input */
  TOTKSettingRow *pad=settings_row(settings_text("手柄类型","Controller type"),@[settings_pad_auto_text(),@"Xbox",@"PlayStation",@"Switch"],
   @[@(GAMEPAD_TYPE_AUTO),@(GAMEPAD_TYPE_XBOX),@(GAMEPAD_TYPE_PLAYSTATION),@(GAMEPAD_TYPE_SWITCH)],
@@ -788,6 +795,7 @@ static void (*const totk_sr_settings)(int open) = NULL;
 
 /* The DSU rows of the input page (runtime/dsu_client.h in gamepad.m): a server to read a controller's motion from. */
 #include "dsu_settings_rows.h"
+#include "phone_settings_rows.h"
 /* The effects page (user 2026-11-17: as the Zelda games): the picture filters of odyssey_gfx.h (graphics.txt) and edge
    smoothing (graphics-taa.txt). */
 static void settings_effect_rows(NSMutableArray<TOTKSettingRow *> *rows) {
@@ -840,6 +848,10 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
  }
  [rows addObject:settings_row(settings_text("输出分辨率（缩放）","Output resolution (scaled)"),outputs,outputValues,
   ^int{return front_output_resolution();},^(int v){front_output_resolution_set(v);})];
+#if defined(GAME_JAMBOREE)
+ /* Scaling the output is live. The game manages its own scene render targets. */
+ [rows addObject:settings_fixed(settings_text("渲染分辨率","Render resolution"),settings_text("游戏控制","Game controlled"))];
+#else
  unsigned maxW,maxH;runtime_scene_resolution_max(&maxW,&maxH);
  static const unsigned sceneSizes[][2]={{1600,900},{1920,1080},{2240,1260},{2560,1440}};
  NSMutableArray<NSString *> *scenes=[NSMutableArray array];NSMutableArray<NSNumber *> *sceneValues=[NSMutableArray array];
@@ -855,6 +867,7 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
  [rows addObject:settings_row(sceneTitle,scenes,sceneValues,^int{
   unsigned w,h;runtime_scene_resolution(&w,&h);for(int i=0;i<4;i++)if(sceneSizes[i][0]==w&&sceneSizes[i][1]==h)return i;return 0;
  },^(int v){dm_gfx_opt_set(GX_RES,v);})];
+#endif
  NSString *aspect=settings_text("画面比例","Aspect ratio");
  if(!(runtime_aspect_ratio()>0))[rows addObject:settings_fixed(aspect,@"16:9")];
  else{NSMutableArray<NSNumber *> *ratios=[@[@(16.0/9),@(16.0/10),@(21.0/9),@(32.0/9)] mutableCopy];
@@ -872,6 +885,7 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
   ^int{return window&&(window.styleMask&NSWindowStyleMaskFullScreen)?0:1;},
   ^(int v){runtime_setting_save("display.txt",v?"window":"fullscreen","display");
    if(window&&(!!(window.styleMask&NSWindowStyleMaskFullScreen))!=(v==0))[window toggleFullScreen:nil];})];
+#if !defined(GAME_JAMBOREE)
  /* The session limit (session-minutes.txt, 0 = none; the launcher reads it again while the game runs): the copied
     renderer has caused GPU driver panics in long sessions, so 20 minutes stays the default. */
  [rows addObject:settings_row(settings_text("单次游玩时长","Session limit"),
@@ -879,7 +893,9 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
     settings_text("120 分钟","120 minutes"),settings_text("不限","No limit")],@[@20,@60,@90,@120,@0],
   ^int{char w[16];return runtime_setting_word("session-minutes.txt",w,sizeof w)?atoi(w):20;},
   ^(int v){char w[16];snprintf(w,sizeof w,"%d",v);runtime_setting_save("session-minutes.txt",w,"session limit");})];
+#endif
  NSUInteger display=rows.count;
+ settings_phone_rows(rows);   /* first on the input page: phone_settings_rows.h */
  /* Input */
  TOTKSettingRow *pad=settings_row(settings_text("手柄类型","Controller type"),@[settings_pad_auto_text(),@"Xbox",@"PlayStation",@"Switch"],
   @[@(GAMEPAD_TYPE_AUTO),@(GAMEPAD_TYPE_XBOX),@(GAMEPAD_TYPE_PLAYSTATION),@(GAMEPAD_TYPE_SWITCH)],

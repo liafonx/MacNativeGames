@@ -113,6 +113,10 @@ void runtime_gamepad_switch_capture(void *controller, int pressed) {
 }
 #if TARGET_OS_OSX
 static _Atomic int gamepadBackground, gamepadFocused = 1;
+#if defined(GAME_OOT) && TARGET_OS_OSX && defined(MNG_SWITCH2_PRO)
+#include "switch2_pro.h"
+static int switch2_accept_input(void) { return atomic_load(&gamepadFocused) || runtime_gamepad_background_enabled(); }
+#endif
 #endif
 
 /* Called on the main run loop by the already-open Switch HID motion stream. */
@@ -185,11 +189,20 @@ int runtime_gamepad_background_enabled(void) {
 #endif
 }
 #if TARGET_OS_OSX
+static void gamepad_focus_changed(void) {
+    int blocked = !atomic_load(&gamepadFocused) && !runtime_gamepad_background_enabled();
+#ifdef MNG_PHONE_GAMEPAD
+    // Unlike buttons, sensor samples do not pass through refresh_gamepads.
+    phoneMotionBlocked = blocked;
+    if (blocked) phone_motion_feed(NULL);
+#endif
+    if (blocked) runtime_gamepad_clear();
+    else refresh_gamepads();
+}
 static void gamepad_background_apply(int on) {
     atomic_store(&gamepadBackground, !!on);
     GCController.shouldMonitorBackgroundEvents = !!on;
-    if (!on && !atomic_load(&gamepadFocused)) runtime_gamepad_clear();
-    else refresh_gamepads();
+    gamepad_focus_changed();
 }
 static void load_gamepad_background(void) {
     char path[4096], word[64] = {0}, value[16], extra;
@@ -216,8 +229,7 @@ void runtime_gamepad_focus(int on) {
     uint64_t trace = gamepad_game_trace_row();
     if (trace) fprintf(stderr, GAMEPAD_TRACE_TAG " %llu t=%llu focus=%d background=%d system_background=%d\n",
         (unsigned long long)trace, (unsigned long long)runtime_now_ns(), !!on, runtime_gamepad_background_enabled(), GCController.shouldMonitorBackgroundEvents);
-    if (!on && !runtime_gamepad_background_enabled()) runtime_gamepad_clear();
-    else refresh_gamepads();
+    gamepad_focus_changed();
 #else
     (void)on;
 #endif
@@ -288,6 +300,44 @@ static void gamepad_gestures_changed(void) {
     for (GCController *controller in GCController.controllers) gamepad_options_gesture(controller.extendedGamepad);
 }
 
+#ifdef RUNTIME_L2_DEADZONE   /* runtime.h: the game has the dead zone and its settings row */
+/* L2's dead zone (gamepad_layout.h gamepad_l2_pressed; main thread): TOTK_L2_DEADZONE decides when it holds a number (the
+   settings row greyed out), else l2-deadzone.txt, else the game's RUNTIME_L2_DEADZONE. A pick is saved and acts at once. */
+static int l2Deadzone = -1;   /* -1: not read yet */
+static int l2_deadzone_env(void) { const char *e = getenv("TOTK_L2_DEADZONE"); return e ? gamepad_l2_parse(e) : -1; }
+int runtime_l2_deadzone_locked(void) { return l2_deadzone_env() >= 0; }
+int runtime_l2_deadzone(void) {
+    int env = l2_deadzone_env();
+    if (env >= 0) return env;
+    if (l2Deadzone >= 0) return l2Deadzone;
+    char path[4096], word[64] = {0};
+    if (setting_read("l2-deadzone.txt", word, sizeof word, path, sizeof path)) {
+        l2Deadzone = gamepad_l2_parse(word);
+        if (l2Deadzone < 0) fprintf(stderr, "[totk-input] %s: not a number from 0 to %d; L2 dead zone %d %%\n", path, GAMEPAD_L2_DEADZONE_MAX, RUNTIME_L2_DEADZONE);
+    }
+    if (l2Deadzone < 0) l2Deadzone = RUNTIME_L2_DEADZONE;
+    return l2Deadzone;
+}
+void runtime_l2_deadzone_set(int percent) {
+    if (runtime_l2_deadzone_locked() || percent < 0 || percent > GAMEPAD_L2_DEADZONE_MAX) return;
+    l2Deadzone = percent;
+    char word[8]; snprintf(word, sizeof word, "%d", percent);
+    setting_write("l2-deadzone.txt", word, "L2 dead zone");
+    fprintf(stderr, "[totk-input] L2 dead zone %d %% (settings)\n", percent);
+    refresh_gamepads();
+}
+static BOOL l2_held(GCExtendedGamepad *pad) {
+    static NSHashTable<GCExtendedGamepad *> *down;   /* the controllers whose L2 counts as pressed */
+    int deadzone = runtime_l2_deadzone();
+    if (!down) down = [NSHashTable weakObjectsHashTable];
+    BOOL held = deadzone ? gamepad_l2_pressed([down containsObject:pad], pad.leftTrigger.value, deadzone) : pad.leftTrigger.isPressed;
+    if (held) [down addObject:pad]; else [down removeObject:pad];
+    return held;
+}
+#else
+static inline BOOL l2_held(GCExtendedGamepad *pad) { return pad.leftTrigger.isPressed; }
+#endif
+
 /* The physical buttons held, bit i = controller_physical_names[i]; the face buttons by where they sit
    (gamepad_face_positions), so one layout file means the same buttons on every controller. */
 static uint64_t gamepad_buttons(GCExtendedGamepad *pad, int by_position) {
@@ -298,8 +348,8 @@ static uint64_t gamepad_buttons(GCExtendedGamepad *pad, int by_position) {
     if (pad.rightShoulder.isPressed) buttons |= 1ULL << 7;
     /* ZL / ZR: GameController counts a DualSense trigger as pressed from its first step of travel (value > 0, 1/255) and
        released at 0, with no chatter in between and nothing from a finger resting on it (measured over Bluetooth on macOS
-       27.2, 2026-10-27), so a threshold of our own could only make the bow draw later. */
-    if (pad.leftTrigger.isPressed) buttons |= 1ULL << 8;
+       27.2, 2026-10-27), so a threshold of our own could only make the bow draw later. L2 can have a dead zone (l2_held). */
+    if (l2_held(pad)) buttons |= 1ULL << 8;
     if (pad.rightTrigger.isPressed) buttons |= 1ULL << 9;
     if (pad.buttonMenu.isPressed) buttons |= 1ULL << 10;
     if (pad.buttonOptions.isPressed) buttons |= 1ULL << 11;
@@ -458,6 +508,9 @@ int runtime_gamepad_type(int *detected) {
     for (GCController *controller in GCController.controllers)
         if (controller.extendedGamepad) { found = gamepad_type_detect(controller.productCategory.UTF8String, controller.vendorName.UTF8String); break; }
 #if TARGET_OS_OSX
+#if defined(GAME_OOT) && TARGET_OS_OSX && defined(MNG_SWITCH2_PRO)
+    if (found < 0 && switch2_pro_connected()) found = GAMEPAD_TYPE_SWITCH;
+#endif
     if (found < 0 && hidPad.present) found = GAMEPAD_TYPE_SWITCH;   /* the generic HID pads are Switch-style */
 #endif
     if (detected) *detected = found;
@@ -611,6 +664,9 @@ void runtime_gamepad_start(void) {
     mouse_start();
     dsu_start();   /* subscribe without taking motion away from native controllers */
     hid_pad_start();
+#if defined(GAME_OOT) && TARGET_OS_OSX && defined(MNG_SWITCH2_PRO)
+    switch2_pro_start(refresh_gamepads, switch2_accept_input);
+#endif
     dispatch_queue_t bg = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     __block atomic_int answered = 0;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), bg, ^{

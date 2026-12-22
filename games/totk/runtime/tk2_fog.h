@@ -327,7 +327,7 @@ static void patch_fog(Module *m, uint64_t block) {
        entry x20; D: w3 = the entrance hash from x20; B: x19 reloaded, its type word, x22 the tower pane; E: w2 = the
        gate flag from x19, x1 = x29-4, and the game data manager's slot main+0x3aa31a8 the Lightroot test reads), then
        the first word of every function the hook calls */
-    const Tk2Word words[] = {
+    const EditionWord words[] = {
         {TK2_FOG_L, dl_branch(TK2_FOG_L, TK2_FOG_FN_L, 1), dl_branch(TK2_FOG_L, stub, 1)},
         {TK2_FOG_A, dl_branch(TK2_FOG_A, TK2_FOG_FN_A, 1), dl_branch(TK2_FOG_A, stub, 1)},
         {TK2_FOG_B, dl_branch(TK2_FOG_B, TK2_FOG_FN_B, 1), dl_branch(TK2_FOG_B, stub, 1)},
@@ -341,7 +341,7 @@ static void patch_fog(Module *m, uint64_t block) {
         {TK2_FOG_E - 0x2c, 0xb9410262, 0}, {TK2_FOG_E - 0x24, 0xf000c829, 0}, {TK2_FOG_E - 0x1c, 0xd10013a1, 0}, {TK2_FOG_E - 0x18, 0xf940d529, 0},
         {TK2_FOG_FN_E, 0x340007c2, 0},
     };
-    tk2_check(m, words, sizeof words / sizeof *words, "Tears of the Kingdom NS2: fog map code differs from verified 1.4.3");
+    edition_check(m, words, sizeof words / sizeof *words, "Tears of the Kingdom NS2: fog map code differs from verified 1.4.3");
     const char *sh = getenv("TOTK_FOG_SHRINES"), *dim = getenv("TOTK_FOG_SHRINE_DIM"), *log = getenv("TOTK_FOG_LOG"), *cv = getenv("TOTK_FOG_CAVES"), *dp = getenv("TOTK_FOG_DEPTHS");
     tk2_fog.shrines = !(sh && !strcmp(sh, "0"));
     tk2_fog.dim = !(dim && !strcmp(dim, "0"));
@@ -385,9 +385,9 @@ static void patch_fog(Module *m, uint64_t block) {
     uint32_t code[4] = {0x58000050, 0xd61f0200, 0, 0};   /* ldr x16, #8; br x16; .quad the hook */
     void *hook = runtime_hle_wrap_named((void *)tk2_fog_hook_entry, "fog map hooks");
     memcpy(code + 2, &hook, sizeof hook);
-    tk2_place(m, stub, code, sizeof code, "Tears of the Kingdom NS2: fog map veneer space in use");
-    tk2_write(m, words, tk2_fog.caves ? 5 : tk2_fog.shrines ? 3 : 1);
-    if (tk2_fog.depths) tk2_write(m, words + 5, 1);
+    edition_place(m, stub, code, sizeof code, "Tears of the Kingdom NS2: fog map veneer space in use");
+    edition_write(m, words, tk2_fog.caves ? 5 : tk2_fog.shrines ? 3 : 1);
+    if (tk2_fog.depths) edition_write(m, words + 5, 1);
     tk2_fog.on = 1;
     pthread_t th;
     if (!pthread_create(&th, NULL, tk2_fog_loop, NULL)) pthread_detach(th);

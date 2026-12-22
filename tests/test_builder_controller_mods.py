@@ -112,10 +112,12 @@ class MainsTools(unittest.TestCase):
     def test_make_mod_manifest(self):
         manifest_tool, _ = mod_tools.tools(REPO)
         for name in ('manifest', 'manifest_text', 'app_overlays', 'build_patches', 'changes_original', 'read_index',
-                     'KEPT', 'APP_VERSIONS', 'MANIFEST_HEADER'):
+                     'KEPT', 'APP_VERSIONS', 'MANIFEST_HEADER', 'app_heap_table', 'heap_tables', 'heap_tables_held'):
             self.assertTrue(hasattr(manifest_tool, name), name)
         self.assertEqual(list(inspect.signature(manifest_tool.manifest).parameters),
-                         ['mod', 'romfs', 'excludes', 'app_replaced', 'merged', 'addons', 'prefix'])   # addons, prefix: Breath of the Wild's DLC folders
+                         ['mod', 'romfs', 'excludes', 'app_replaced', 'merged', 'heap', 'addons', 'prefix'])   # heap: #2551; addons, prefix: Breath of the Wild's DLC folders
+        self.assertEqual(list(inspect.signature(manifest_tool.heap_tables).parameters),
+                         ['mod', 'app', 'version', 'romfs', 'heap'])
         source = inspect.getsource(manifest_tool.main)
         self.assertLess(source.index('merged = {}'), source.index('found = manifest('))   # merged before the call
 

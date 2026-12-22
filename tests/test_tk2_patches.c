@@ -5,7 +5,11 @@
    TOTK_HIGHFPS_FIX=0), realtime-only (TOTK_HIGHFPS_FIX=0), no-fade (TOTK_FADE_FIX=0), overlay (the caller names a
    3840x2160 tk2 heap overlay in TOTK_ROMFS_PATCHES_OUT), no-canvas (TOTK_OUTPUT_RES=0), aspect-start (the caller sets
    TOTK_ASPECT=21:9), or a refusal: mismatch-step, mismatch-bounce, mismatch-fade, mismatch-canvas, mismatch-setter,
-   mismatch-aspect, tail-in-use, canvas-tail-in-use, aspect-tail-in-use (and TOTK_ASPECT=wide in any mode).
+   mismatch-aspect, mismatch-effects, mismatch-lod, tail-in-use, canvas-tail-in-use, aspect-tail-in-use,
+   effects-tail-in-use, mismatch-prompt, prompt-tail-in-use, mismatch-swapchain (and TOTK_ASPECT=wide in any mode);
+   overlay5k (a 5120x2880 overlay as well), or sites: every text offset whose word a patch checks (it is non-zero in the
+   image laid out here) or writes, one per line, for scripts/tk2_runtime_sites.txt (what a code mod may not change) and
+   runtime/tk2_pchtxt_sites.h (the same for TOTK_PCHTXT).
    fog, fog-no-shrines, fog-caves, fog-depths and fog-depths-only: the caller names a fog table in TOTK_FOG_TABLE (sets
    TOTK_FOG_SHRINES=0 for the second; gives a table with a cave for the third, a table with a cave, a Depths icon and a
    Lightroot for the fourth, and sets TOTK_FOG_CAVES=0 with that table for the fifth); mismatch-fog, mismatch-fog-c,
@@ -85,6 +89,8 @@ static const struct { uint64_t off; uint32_t original; } SITES[] = {
     /* sale-list guard (tk2_sale_guard.h): the count call, then the words the veneer relies on */
     {0x21d8374, 0x9428361b}, {0x21d834c, 0xaa0003f6}, {0x21d8364, 0xaa1503e1}, {0x21d8378, 0x7100041f}, {0x21d837c, 0x54000c4b},
     {0x2be5be0, 0xaa0003e8},
+    /* the swapchain's size (tk2_canvas.h patch_canvas): mov x8, #3840; movk x8, #2160, lsl #32; the store it feeds */
+    {0xc0b22c, 0xd281e008}, {0xc0b230, 0xf2c10e08}, {0xc0b234, 0xf8014288},
 };
 enum { STEP_SITES = 12, BOUNCE_SITES = 3, FADE_SITES = 8, CANVAS_SITES = 11, CANVAS_BRANCHES = 3, ASPECT_SITES = 8,
        ASPECT_BRANCHES = 4, FADE_VENEER = BLOCK + 32, CANVAS_OWN = BLOCK + 112, CANVAS_CHECK = BLOCK + 144,
@@ -93,10 +99,9 @@ enum { STEP_SITES = 12, BOUNCE_SITES = 3, FADE_SITES = 8, CANVAS_SITES = 11, CAN
 enum { CANVAS_FROM = STEP_SITES + BOUNCE_SITES + FADE_SITES, ASPECT_FROM = CANVAS_FROM + CANVAS_SITES,
        TELESCOPE_FROM = ASPECT_FROM + ASPECT_SITES, SKIP_FROM = TELESCOPE_FROM + 5, DRS_FROM = SKIP_FROM + 6,
        LEVELS_FROM = DRS_FROM + 10, SUIT_FROM = LEVELS_FROM + 10, FOG_FROM = SUIT_FROM + 13, FOG_CALLS = 6, SALE_FROM = FOG_FROM + 25, SITES_END = SALE_FROM + 6,
-       TELESCOPE_VENEER = BLOCK + 992, DRS_VENEER = BLOCK + 1008, LEVELS_VENEER = BLOCK + 1040, SUIT_VENEER = BLOCK + 1120, FOG_VENEER = BLOCK + 1136, SALE_VENEER = BLOCK + 1152, VENEERS_END = BLOCK + 1184,
+       SWAP_FROM = SITES_END, SWAP_SITES = 3,
+       TELESCOPE_VENEER = BLOCK + 992, DRS_VENEER = BLOCK + 1008, LEVELS_VENEER = BLOCK + 1040, SUIT_VENEER = BLOCK + 1120, FOG_VENEER = BLOCK + 1136, SALE_VENEER = BLOCK + 1152, SALE_END = BLOCK + 1184, VENEERS_END = BLOCK + 1616,
        DRS_SLOT = 128 /* GPU ms / target on the data page */ };
-/* The levels veneer calls the host through the host-stack thunk (hle_stack.c); here the function itself. */
-void *runtime_hle_wrap_named(void *fn, const char *name) { (void)name; return fn; }
 /* The fog map's Metal side and file system, which the runtime looks up by name (tk2_fog.h): stand-ins that count the start. */
 static unsigned fog_gfx_starts;
 static size_t fog_gfx_table_size;
@@ -106,12 +111,14 @@ const char *runtime_fs_profile_dir(void) { return "/nonexistent/profile"; }
 const char *runtime_fs_save_root(void) { return "/nonexistent/save/user"; }
 
 /* The graphics layer's MetalFX flags (nvn_mtl.m), which the resolution modes set. */
-static int mfx_output_flag, mfx_upscale_flag;
+static int mfx_output_flag, mfx_upscale_flag, mfx_target_flag;
 int mfxup_output_enabled(void) { return mfx_output_flag; }
 void dm_gfx_set_flag(const char *name, int v) {
     if (!strcmp(name, "mfx_output")) mfx_output_flag = v;
     else if (!strcmp(name, "mfx_upscale")) mfx_upscale_flag = v;
+    else if (!strcmp(name, "mfx_target")) mfx_target_flag = v;   /* 4K + MetalFX to 5K: 5120 << 16 | 2880 */
 }
+enum { TARGET_5K = 5120 << 16 | 2880 };   /* mfx_target_pack(5120, 2880) */
 
 static Module m;
 static uint32_t word_at(uint64_t off) { uint32_t w; memcpy(&w, m.base + off, 4); return w; }
@@ -424,15 +431,17 @@ static void expect_mode(int mode, unsigned own_w, unsigned own_h, const char *wh
    window's size up to the heaps'. Back to the game's own size after other sizes gives the size the game set (run
    r1-res gave the previous request, 3840x2160); a size the game sets itself later is followed when its own is picked
    and kept underneath a picked size. */
-static void check_resolution(int four_k) {
+static void check_resolution(int big) {   /* 0: the game's own heaps; 1: the 3840x2160 heap overlay; 2: the 5120x2880 one (native 5K) */
+    const int four_k = big >= 1, five_k = big == 2;
     unsigned w = 0, h = 0, mw = 0, mh = 0, sw = 0, sh = 0, pw, ph;
     /* the screen size (as 1.4.3's): 16k x 9k of this Mac's main display, k a multiple of 8 above 120, 320 at most; offered
-       where the heaps hold it and it is not 2K or 4K */
+       where the heaps hold it and it is not 2K, 4K or 5K */
     native_screen_pixels(&pw, &ph);
     unsigned k = (pw / 16 < ph / 9 ? pw / 16 : ph / 9) & ~7u;
     if (k > 320) k = 320;
     if (k > 120) { sw = 16 * k; sh = 9 * k; }
-    const int screen = sw && sw <= (four_k ? 3840u : 2560u) && sh <= (four_k ? 2160u : 1440u) && sw != 2560 && sw != 3840;
+    const int screen = sw && sw <= (five_k ? 5120u : four_k ? 3840u : 2560u) && sh <= (five_k ? 2880u : four_k ? 2160u : 1440u) &&
+                       sw != 2560 && sw != 3840 && sw != 5120;
     CHECK(runtime_output_modes() == 0, "modes before the game set its canvas: %#x", runtime_output_modes());
     CHECK(!runtime_output_mode_set(OUTPUT_MODE_NATIVE) && !runtime_output_mode_set(OUTPUT_MODE_OFF), "a mode set before the game set its canvas");
     CHECK(page_u64(32) == 0, "a request before the game set its canvas");
@@ -443,7 +452,8 @@ static void check_resolution(int four_k) {
     CHECK(runtime_output_size_current() == pack(2048, 1152), "current %#llx", (unsigned long long)runtime_output_size_current());
     expect_mode(OUTPUT_MODE_OFF, 2048, 1152, "nothing picked");
     const int want = 1 << OUTPUT_MODE_OFF | 1 << OUTPUT_MODE_METALFX | 1 << OUTPUT_MODE_720P | 1 << OUTPUT_MODE_720P_METALFX |
-                     1 << OUTPUT_MODE_NATIVE | 1 << OUTPUT_MODE_NATIVE_METALFX | (four_k ? 1 << OUTPUT_MODE_NATIVE_4K : 0) |
+                     1 << OUTPUT_MODE_NATIVE | 1 << OUTPUT_MODE_NATIVE_METALFX |
+                     (four_k ? 1 << OUTPUT_MODE_NATIVE_4K | 1 << OUTPUT_MODE_4K_TO_5K_METALFX : 0) | (five_k ? 1 << OUTPUT_MODE_NATIVE_5K : 0) |
                      (screen ? 1 << OUTPUT_MODE_NATIVE_SCREEN : 0);
     CHECK(runtime_output_modes() == want, "modes %#x, want %#x", runtime_output_modes(), want);
 
@@ -463,16 +473,41 @@ static void check_resolution(int four_k) {
     expect_mode(OUTPUT_MODE_720P, 2048, 1152, "720p");
     CHECK(runtime_output_mode_set(OUTPUT_MODE_NATIVE_4K) == four_k, "4K offered: %d", !four_k);
     if (four_k) { expect_frame(3840, 2160, 1, "4K"); expect_mode(OUTPUT_MODE_NATIVE_4K, 2048, 1152, "4K"); }
+    /* 4K + MetalFX to 5K (1.4.3's picture_4k_to_5k): the 4K canvas, MetalFX to a fixed 5120x2880, its window-scaler flags off */
+    CHECK(runtime_output_mode_set(OUTPUT_MODE_4K_TO_5K_METALFX) == four_k, "4K to 5K offered: %d", !four_k);
+    if (four_k) {
+        CHECK(page_u64(32) == pack(3840, 2160) && mfx_target_flag == TARGET_5K && !mfx_output_flag && !mfx_upscale_flag,
+              "4K to 5K: request %#llx, target %#x, MetalFX %d %d", (unsigned long long)page_u64(32), mfx_target_flag,
+              mfx_output_flag, mfx_upscale_flag);
+        expect_frame(3840, 2160, 0, "4K to 5K, the canvas already 4K");
+        expect_mode(OUTPUT_MODE_4K_TO_5K_METALFX, 2048, 1152, "4K to 5K");
+        CHECK(runtime_output_mode_set(OUTPUT_MODE_NATIVE_4K) && !mfx_target_flag, "native 4K again: target %#x", mfx_target_flag);
+        expect_mode(OUTPUT_MODE_NATIVE_4K, 2048, 1152, "native 4K after 4K to 5K");
+        CHECK(runtime_output_mode_set(OUTPUT_MODE_4K_TO_5K_METALFX) && mfx_target_flag == TARGET_5K, "4K to 5K again");
+    }
     CHECK(runtime_output_mode_set(OUTPUT_MODE_NATIVE_SCREEN) == screen, "the screen size %ux%u offered: %d", sw, sh, !screen);
     if (screen) {
-        CHECK(runtime_output_native(OUTPUT_MODE_NATIVE_SCREEN, &w, &h) && w == sw && h == sh && !mfx_output_flag, "the screen size: %ux%u", w, h);
+        CHECK(runtime_output_native(OUTPUT_MODE_NATIVE_SCREEN, &w, &h) && w == sw && h == sh && !mfx_output_flag && !mfx_target_flag,
+              "the screen size: %ux%u, MetalFX %d, target %#x", w, h, mfx_output_flag, mfx_target_flag);
         expect_frame(sw, sh, 1, "the screen size");
         expect_mode(OUTPUT_MODE_NATIVE_SCREEN, 2048, 1152, "the screen size");
     }
     CHECK(runtime_output_mode_set(OUTPUT_MODE_OFF) && page_u64(32) == 1 && !mfx_output_flag && !mfx_upscale_flag, "back to the game's own");
     expect_frame(2048, 1152, 1, "back to the game's own after other sizes (r1-res)");
     expect_mode(OUTPUT_MODE_OFF, 2048, 1152, "back to the game's own");
-    CHECK(!runtime_output_mode_set(OUTPUT_MODE_NATIVE_5K) && !runtime_output_mode_set(OUTPUT_MODE_4K_TO_5K_METALFX), "5K offered");
+    CHECK(!mfx_target_flag, "the game's own after 4K to 5K: target %#x", mfx_target_flag);
+    /* the swapchain is made 5120x2880 only with the 5K overlay, as 1.4.3's patch_output_res; else it stays the game's */
+    if (five_k) CHECK(word_at(0xc0b22c) == 0xd2828008 && word_at(0xc0b230) == 0xf2c16808 && word_at(0xc0b234) == 0xf8014288,
+                      "swapchain words %08x %08x", word_at(0xc0b22c), word_at(0xc0b230));
+    else check_unchanged(SWAP_FROM, SWAP_FROM + SWAP_SITES, "the swapchain");
+    CHECK(runtime_output_mode_set(OUTPUT_MODE_NATIVE_5K) == five_k, "native 5K offered: %d", !five_k);
+    if (five_k) {
+        CHECK(page_u64(32) == pack(5120, 2880) && !mfx_target_flag && !mfx_output_flag, "native 5K: request %#llx", (unsigned long long)page_u64(32));
+        expect_frame(5120, 2880, 1, "native 5K");
+        expect_mode(OUTPUT_MODE_NATIVE_5K, 2048, 1152, "native 5K");
+        CHECK(runtime_output_mode_set(OUTPUT_MODE_OFF), "the game's own after native 5K");
+        expect_frame(2048, 1152, 1, "the game's own after native 5K");
+    }
 
     game_set_canvas(1920, 1080);   /* the game's mode change (main+0x60f2fc) while its own size is picked */
     expect_frame(1920, 1080, 1, "a size the game sets itself, its own picked");
@@ -509,14 +544,15 @@ static void check_resolution(int four_k) {
     cfg_flags_set(cfg_flags() & ~(1u << 4));
     expect_frame(2560, 1440, 1, "2K once the scaled output is over");
 
-    CHECK(runtime_output_canvas_max(&mw, &mh) && mw == (four_k ? 3840u : 2560u) && mh == (four_k ? 2160u : 1440u),
+    CHECK(runtime_output_canvas_max(&mw, &mh) && mw == (five_k ? 5120u : four_k ? 3840u : 2560u) && mh == (five_k ? 2880u : four_k ? 2160u : 1440u),
           "window canvas at most %ux%u", mw, mh);
     CHECK(runtime_output_canvas_set(1600, 900) && page_u64(32) == pack(1600, 900) && !mfx_output_flag, "the window's 1600x900");
     expect_frame(1600, 900, 1, "the window's 1600x900");
     CHECK(runtime_output_mode() == -1, "the window's 1600x900: mode %d", runtime_output_mode());
     CHECK(!runtime_output_canvas_set(mw + 16, mh) && !runtime_output_canvas_set(320, 180), "a canvas outside 640x360..%ux%u", mw, mh);
     CHECK(runtime_output_res(&w, &h) && w == mw && h == mh, "capacity %ux%u", w, h);
-    CHECK(runtime_output_res_extra_bytes() == (four_k ? 536576ULL << 10 : 0), "pool grows by %llu bytes",
+    const char *kib = getenv("TK2_TEST_EXTRA_KIB");   /* the overlay.json's extra_kib the test wrote */
+    CHECK(runtime_output_res_extra_bytes() == (four_k ? strtoull(kib ? kib : "536576", NULL, 10) << 10 : 0), "pool grows by %llu bytes",
           (unsigned long long)runtime_output_res_extra_bytes());
 }
 
@@ -535,6 +571,7 @@ static void check_no_canvas(void) {
    (str x10 / adrp x10 to the data page / ldr w10 from +56 / cbz w10 past the fmov / fmov s<d>, w10 / ldr x10 back), and
    branches back past the site; the store two words on stays, and nothing is written after the four stubs (no Vert+
    without TOTK_ASPECT_VERT=1). want: the ratio expected on the page (0 = the game's own 16:9). Decoded here. */
+#include "test_tk2_headlook.h"   /* the camera distance / VR head look (totk_vr_headlook.h) */
 static float page_ratio(void) { float v; memcpy(&v, m.base + DATA_PAGE + ASPECT_RATIO, 4); return v; }
 static void check_aspect(float want) {
     for (unsigned i = 0; i < ASPECT_BRANCHES; i++) {
@@ -556,7 +593,8 @@ static void check_aspect(float want) {
     }
     check_unchanged(ASPECT_FROM + ASPECT_BRANCHES, ASPECT_FROM + ASPECT_SITES, "aspect stores");
     CHECK(empty(ASPECT_STUBS + ASPECT_STUB_BYTES * ASPECT_BRANCHES, TELESCOPE_VENEER), "a byte past the aspect stubs");
-    CHECK(empty(VENEERS_END, DATA_PAGE), "a byte past the veneers");
+    /* the effects page's 404 bytes of stubs (test_tk2_effects.h) at +1184, the button prompts' veneer at +1600 */
+    CHECK(empty(SALE_END + 404, BLOCK + 1600) && empty(VENEERS_END, HEADLOOK_V1), "a byte past the veneers");
     CHECK(page_ratio() == want, "aspect ratio on the data page %g, want %g", page_ratio(), want);
 }
 /* The settings panel's ratios (runtime_aspect_set_ratio, settings_game.h), as on 1.4.3: 16:10, 21:9, 32:9 and a window's
@@ -702,7 +740,7 @@ static void check_fog(int on) {
 static void check_sale(int on) {
     if (!on) {
         check_unchanged(SALE_FROM, SITES_END, "TOTK_SALE_GUARD=0");
-        CHECK(empty(SALE_VENEER, VENEERS_END), "TOTK_SALE_GUARD=0 wrote the sale-list veneer");
+        CHECK(empty(SALE_VENEER, SALE_END), "TOTK_SALE_GUARD=0 wrote the sale-list veneer");
         return;
     }
     const uint32_t bl = word_at(0x21d8374), b = word_at(SALE_VENEER + 4);
@@ -742,13 +780,11 @@ static void check_layout(void) {
         }
     CHECK((0x44bc000 - 0x44b8ba0) == TK2_TAIL_LEN, "TK2_TAIL_LEN");
 }
+#include "test_tk2_effects.h"   /* the effects page's patches (effects_patch.h) */
+#include "test_tk2_prompts.h"   /* the button prompts' hook (prompt_cache.h) */
 
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "patch";
-    if (!strcmp(mode, "sites")) {   /* every word the patches check (tk2_pchtxt_sites.h reserves them for TOTK_PCHTXT) */
-        for (unsigned i = 0; i < sizeof SITES / sizeof *SITES; i++) printf("%#llx\n", (unsigned long long)SITES[i].off);
-        return 0;
-    }
     m.name = "main";
     m.file_size = FILE_SIZE; m.size = DATA_PAGE + 0x4000;
     m.text_end = TEXT_END; m.ro_off = RO_OFF; m.data_off = DATA_OFF; m.key_off = KEY_OFF; m.patch_off = PATCH_OFF;
@@ -756,6 +792,9 @@ int main(int argc, char **argv) {
     m.base = mmap(NULL, m.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (m.base == MAP_FAILED) return 2;
     for (unsigned i = 0; i < sizeof SITES / sizeof *SITES; i++) memcpy(m.base + SITES[i].off, &SITES[i].original, 4);
+    place_effect_words();
+    place_prompt_words();
+    place_headlook_words();
     uint32_t odd = 0x1e201821;
     if (!strcmp(mode, "mismatch-step")) memcpy(m.base + 0x35845c, &odd, 4);
     if (!strcmp(mode, "mismatch-bounce")) memcpy(m.base + 0x44c518, &odd, 4);
@@ -764,6 +803,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "tail-in-use")) m.base[BLOCK + 40] = 1;
     if (!strcmp(mode, "canvas-tail-in-use")) m.base[CANVAS_PUBLISH + 20] = 1;
     if (!strcmp(mode, "mismatch-setter")) memcpy(m.base + 0x6104f4, &odd, 4);
+    if (!strcmp(mode, "mismatch-swapchain")) memcpy(m.base + 0xc0b230, &odd, 4);
     if (!strcmp(mode, "mismatch-aspect")) memcpy(m.base + 0x208533c, &odd, 4);
     if (!strcmp(mode, "aspect-tail-in-use")) m.base[ASPECT_STUBS + 3 * ASPECT_STUB_BYTES + 8] = 1;
     if (!strcmp(mode, "mismatch-telescope")) memcpy(m.base + 0x2470ea0, &odd, 4);
@@ -782,7 +822,29 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "fog-tail-in-use")) m.base[FOG_VENEER + 12] = 1;
     if (!strcmp(mode, "mismatch-sale")) memcpy(m.base + 0x21d837c, &odd, 4);
     if (!strcmp(mode, "sale-tail-in-use")) m.base[SALE_VENEER + 20] = 1;
+    if (!strcmp(mode, "mismatch-effects")) memcpy(m.base + EFFECT_SUN, &odd, 4);
+    if (!strcmp(mode, "mismatch-lod")) memcpy(m.base + EFFECT_LOD[6] + 4, &odd, 4);
+    if (!strcmp(mode, "effects-tail-in-use")) m.base[EFFECT_STUBS + 300] = 1;
+    if (!strcmp(mode, "mismatch-prompt")) memcpy(m.base + PROMPT_CALLS[1], &odd, 4);
+    if (!strcmp(mode, "prompt-tail-in-use")) m.base[PROMPT_VENEER + 12] = 1;
+    if (!strcmp(mode, "mismatch-headlook")) memcpy(m.base + CAM_SITE, &odd, 4);
+    if (!strcmp(mode, "headlook-tail-in-use")) m.base[HEADLOOK_V2 + 4] = 1;
+    /* sites: every word of main's text the patches check (the verified words this harness places, which every patch
+       compares before it writes) or write, one "0x<offset>" a line: games/totk/scripts/tk2_runtime_sites.txt, the sites
+       a code mod may not change (scripts/patch_sites.py). The caller names the 5K heap overlay, so every patch is in. */
+    uint32_t *before = NULL;
+    if (!strcmp(mode, "sites")) {
+        before = malloc(TEXT_END);
+        if (!before) return 2;
+        memcpy(before, m.base, TEXT_END);
+    }
     runtime_game_patches(&m);
+    if (before) {
+        for (uint64_t off = 0; off < TEXT_END; off += 4)
+            if (before[off / 4] || word_at(off) != before[off / 4]) printf("%#llx\n", (unsigned long long)off);
+        free(before);
+        return 0;
+    }
 
     if (!strcmp(mode, "pchtxt")) CHECK(word_at(0x100000) == 0xd503201f, "TOTK_PCHTXT's line: main+0x100000 is %#x", word_at(0x100000));
     if (!strcmp(mode, "as-shipped")) {
@@ -848,9 +910,20 @@ int main(int argc, char **argv) {
         check_suit(1);
         check_fog(0);   /* no table: the mod is off */
         check_sale(1);
-        check_resolution(!strcmp(mode, "overlay"));
+        check_resolution(!strcmp(mode, "overlay5k") ? 2 : !strcmp(mode, "overlay"));
         check_aspect(0);
         check_aspect_ratios();
+        check_effects();
+        check_prompts();
+        if (!strcmp(mode, "mismatch-headlook") || !strcmp(mode, "headlook-tail-in-use") || !strcmp(mode, "no-headlook")) {
+            /* switched off, the game's code as it was (the panel's row left out) */
+            CHECK(word_at(CAM_SITE) == (!strcmp(mode, "mismatch-headlook") ? odd : HEADLOOK_WORDS[0].word) &&
+                  word_at(CAM_SETTER) == HEADLOOK_WORDS[2].word, "a refused head look wrote the game's code");
+            CHECK(!runtime_camera_distance_available(), "a refused head look left the camera distance row on");
+        } else {
+            check_headlook_words();
+            check_headlook_run();
+        }
     }
     printf("%u failures; %s\n", failures, mode);
     return failures != 0;

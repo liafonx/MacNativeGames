@@ -7,12 +7,13 @@ The app loads a RomFS mod while it plays, from
 build_app.py --install-mod-romfs says that folder may be replaced. Nothing here runs for a build that leaves the flag out.
 
 The replacement is built first, in a folder next to the player's (<folder>.new): the mod's romfs/ is copied there and
-scripts/make_mod_manifest.py writes the manifest there against the app the build just made, so the paths the app replaces
-itself are left out (the heap table included: the 2K overlay carries the mod's heap sizes). Only then is the player's
-folder moved aside and the new one renamed into place, so the folder holds either what it held before or the complete new
-copy - never a half-copied one. What the folder held is kept, not deleted: it stays next to it as
-<folder>.backup-<date>-<time> (another mod, files copied by hand), and the build names that folder; the game never loads
-it. The build says what it is about to do before it starts.
+scripts/make_mod_manifest.py writes the manifest there against the app the build just made, so the paths the app
+replaces itself are left out (the heap table included: a build with --mod puts the mod's heap sizes in the app's output
+overlays, and otherwise the manifest tool writes them to the folder's .heap, which the game loads in place of the app's,
+#2551). Only then is the player's folder moved aside and the new one renamed into place, so the folder holds either what
+it held before or the complete new copy - never a half-copied one. What the folder held is kept, not deleted: it stays
+next to it as <folder>.backup-<date>-<time> (another mod, files copied by hand), and the build names that folder; the
+game never loads it. The build says what it is about to do before it starts.
 
 Two checks run before anything of the player's is touched: make_mod_manifest.py --check on the mod folder itself (a
 misspelt path stops the build there), and a look at what that manifest would hold. A mod whose files would all be left
@@ -33,8 +34,8 @@ import time
 def mods_folder(version):
     """<data>/mods/<version>: where the launcher points the game for a player's RomFS mods (runtime/romfs.c,
     TOTK_ROMFS_MODS). <data> is the game's own folder (app/launcher.m, GAME_FOLDER): BotW for Breath of the Wild's
-    versions, TOTK for the others."""
-    game = 'BotW' if version.startswith('botw') else 'TOTK'
+    versions, TOTK2 for the Nintendo Switch 2 Edition's (tk2; never the Switch 1 app's), TOTK for the others."""
+    game = 'BotW' if version.startswith('botw') else 'TOTK2' if version == 'tk2' else 'TOTK'
     return Path.home() / 'Library/Application Support/MacNativeGames' / game / 'mods' / version
 
 
@@ -99,12 +100,13 @@ def _manifest(py, tree, folder, app, version, check):
 
 
 def _would_hold(lines):
-    """How many files the manifest would hold, read from the output of make_mod_manifest.py --check (0 when it says the
-    folder replaces or adds no file)."""
+    """How many files the game would load from the folder, read from the output of make_mod_manifest.py --check: the
+    files the manifest would hold, and the mod's heap table when it goes to .heap (0 when it says the folder replaces or
+    adds no file)."""
     for line in lines:
         match = re.search(r'would hold (\d+) files', line)
         if match:
-            return int(match.group(1))
+            return int(match.group(1)) + ("the mod's heap table" in line)
         if 'replaces or adds no file' in line:
             return 0
     return 0

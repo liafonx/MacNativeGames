@@ -356,7 +356,7 @@ static void renderer_handler(IpcSession *s, const IpcRequest *rq, IpcResponse *r
     case 13: { float v = r->voice_drop_set ? r->voice_drop : 1.0f; IPC_OUT(rs, v); return; }
 #endif
 #else
-#ifdef GAME_BOTW
+#if defined(GAME_BOTW) || defined(GAME_BOTW2)
     /* Set/GetVoiceDropParameter (15.0.0+, Breath of the Wild 1.9.0): the scale of the voice-drop estimate when rendering
        runs over its time limit. This mixer never drops voices, so the value is only kept and given back (default 1). */
     case 12: r->voice_drop = IPC_ARG(rq, float, 0); r->voice_drop_set = 1; return;

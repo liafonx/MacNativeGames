@@ -209,6 +209,19 @@ class ShaderList(unittest.TestCase):
             self.assertEqual(rows(out, 'L'), [f'L\t{KEY}\tLib/agl/agl_resource.sarc.zs/agl_common.sharcb\t1a00\t2b00\t1d0'])
             self.assertIn('1 located', self.run_tool('stats', out))
 
+    def test_splr_keeps_its_key_rule_when_merging_an_empty_list_in_isolated_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'games/splr/assets/shader_list.tsv'
+            target.parent.mkdir(parents=True)
+            incoming = Path(tmp) / 'empty.tsv'
+            incoming.touch()
+            result = subprocess.run([sys.executable, '-I', str(SCRIPT), 'merge', target, incoming],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with (ROOT / 'games/splr/assets/shader_list.tsv').open() as source:
+                rule = next(line for line in source if line.startswith('# Shader key rule: '))
+            self.assertIn(rule, target.read_text())
+
     def test_each_games_list_gets_its_own_header(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location('shader_list', SCRIPT)
@@ -268,6 +281,35 @@ class ShaderList(unittest.TestCase):
             lst = shader_list.ShaderList.load(out)
             got, counts = lst.resolve(seed, 'm')
             self.assertEqual((len(got), counts['missing']), (1, 1))
+
+    def test_resolve_leaves_out_a_port_row_whose_bind_state_has_no_answer_row(self):
+        # A port list outside OUR_RUNTIME (odyssey, kirby, pla, wonder) keeps no A rows (ShaderList.save), and its warm
+        # rows can name a bind-state suffix its V rows do not carry: tools/port_app/pipelines.py warm_lists runs resolve
+        # on a whole-game seed (no shader-keys.json), which must count the row as missing instead of raising KeyError.
+        sys.path.insert(0, str(SCRIPT.parent))
+        import shader_list
+        from prepare_shader_seed import SUFFIX
+        def key(vs, fs):
+            return (vs.encode().ljust(80, b'\0') + fs.encode().ljust(80, b'\0') + bytes(384)).hex()
+        good = f'{KEY}-{SUFFIX}_b'
+        unanswered = f'{KEY}-92a72fe50aa0_b'
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            seed = cache(root/'seed', {KEY: [{'variant': f'{KEY}-{SUFFIX}', 'deps': {}}]})
+            port_list = root/'games/odyssey/assets/shader_list.tsv'
+            port_list.parent.mkdir(parents=True)
+            port_list.write_text(f'R\t{key(good, good)}\tm\nR\t{key(good, unanswered)}\tm\n')
+            lst = shader_list.ShaderList.load(port_list)
+            got, counts = lst.resolve(seed, 'm')
+            self.assertEqual((got, counts['missing']), ([('R', key(good, good))], 1))
+        for game in ('odyssey', 'kirby', 'mk8dx', 'acnh', 'tmnt'):
+            with self.subTest(game), tempfile.TemporaryDirectory() as folder:
+                lst = shader_list.ShaderList.load(ROOT/f'games/{game}/assets/shader_list.tsv')
+                keys = ({k for k, _ in lst.variants}
+                        | {n.partition('-')[0] for row in lst.warm for n in shader_list.row_variants(row) if '-' in n})
+                seed = cache(Path(folder)/'seed', {k: [{'variant': f'{k}-{SUFFIX}', 'deps': {}}] for k in keys})
+                lst.resolve(seed, 't')
+                lst.resolve(seed, 'm')
 
     def test_pipelines_that_differ_only_in_state_they_do_not_use_are_one_row(self):
         import struct

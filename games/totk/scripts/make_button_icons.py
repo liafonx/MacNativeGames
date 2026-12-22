@@ -89,12 +89,34 @@ except ImportError:
     sys.exit('needs fontTools: pip install fonttools')
 
 ARCHIVE = 'Font/Font.Nin_NX_NVN.bfarc.zs'  # the default archive; the text fonts for the key letters are read from it
+# The Nintendo Switch 2 Edition (tk2) reads its own platform's files (main names Font/Font%s.Nin_Ounce_NVN2.bfarc, the NVN2
+# layout archives and size table; its RomFS holds the Switch 1 game's too, which it never reads). Its External.bfotf is
+# byte for byte the NX one and its button guide the same 8 R8 108x108 textures (2026-12-13), so only the files differ.
+PLATFORM = {'tk2': '.Nin_Ounce_NVN2.'}
+NX = '.Nin_NX_NVN.'
+
+
+def platform_of(version):
+    """The platform part of the file names the game of this version reads."""
+    return PLATFORM.get(version, NX)
+
+
+def own_files(index, version):
+    """(font archives, the button-guide layout archive or None, the size table or None) of the RomFS index that the game
+    of this version reads: the default font archive first. The Edition's index holds the NX twins too; they are left out."""
+    own = platform_of(version)
+    reads = [p for p in index if own in p or NX not in p]
+    first = ARCHIVE.replace(NX, own)
+    archives = [first] + sorted(p for p in reads if p.startswith('Font/') and p.endswith('.bfarc.zs') and p != first)
+    layout = next((p for p in reads if p.startswith(LAYOUT_PREFIX) and p.endswith('.blarc.zs')), None)
+    table = next((p for p in reads if p.startswith('System/Resource/ResourceSizeTable.') and p.endswith('.rsizetable.zs')), None)
+    return archives, layout, table
 FONT = 'scft/External.bfotf'
 MESSAGES_LEVEL = 9   # level 19 takes 2.5 s an archive (37 s for the 15); level 9 gives files 20% larger in 0.3 s
 MESSAGES = 'Mals/*.Product.*.sarc.zs'   # the message archives, one a language; --our-art patches the popup letters in them
 TEXT_FONTS = ('scft/ninP_RodinNTLG-B_DH_003_subset.bfotf', 'scft/nintendo_NTLG-DB_DH_002.bfotf')
 MAGIC = 0x18029a7f
-TK2, OUNCE = 'tk2', 'Nin_Ounce_NVN2'   # the Switch 2 Edition (GAME_TOTK2) and the platform name of the files its game loads
+TK2 = 'tk2'   # the Switch 2 Edition (GAME_TOTK2)
 
 
 def restbl_offsets(table):
@@ -114,17 +136,6 @@ def grow_restbl(table, original, growth):
         need = struct.unpack_from('<I', original, base[h])[0] + extra
         struct.pack_into('<I', out, at[h], max(struct.unpack_from('<I', out, at[h])[0], need))
     return bytes(out)
-
-
-def romfs_files(index, version):
-    """(the font archives with the default one first, the Common layout archive, the resource size table; the last two None when the
-    RomFS lacks them). The Switch 2 Edition's RomFS holds both platforms: its game loads the Nin_Ounce_NVN2 copies, so those are meant."""
-    end = (lambda ext: f'.{OUNCE}{ext}') if version == TK2 else (lambda ext: ext)
-    default = ARCHIVE.replace('Nin_NX_NVN', OUNCE) if version == TK2 else ARCHIVE
-    archives = [default] + sorted(p for p in index if p.startswith('Font/') and p.endswith(end('.bfarc.zs')) and p != default)
-    layout = next((p for p in index if p.startswith(LAYOUT_PREFIX) and p.endswith(end('.blarc.zs'))), None)
-    restbl = next((p for p in index if p.startswith('System/Resource/ResourceSizeTable.') and p.endswith(end('.rsizetable.zs'))), None)
-    return archives, layout, restbl
 
 
 def sarc_members(data):
@@ -639,7 +650,7 @@ def main():
     source.add_argument('--romfs', type=Path, help='a folder holding romfs.bin and runtime-index.bin')
     parser.add_argument('--romfs-data', type=Path, help='the folder holding romfs.bin when it is not beside the index (an app '
                         'built with --mac-game-data library: <data>/GameData/<version>; with --app that folder is the default)')
-    parser.add_argument('--version', choices=VERSIONS + (TK2,), help='the game version (default: the mod folder name)')
+    parser.add_argument('--version', choices=VERSIONS + tuple(PLATFORM), help='the game version (default: the mod folder name)')
     parser.add_argument('--style', choices=sorted(STYLES), default='keyboard')
     parser.add_argument('--replace', action='store_true', help='overwrite a font archive already in the mod folder')
     parser.add_argument('--bindings', type=Path, help='keyboard.txt to draw instead of the default keyboard layout')
@@ -676,7 +687,7 @@ def main():
             mouse = mouse_file.is_file() and mouse_file.read_text().strip() == 'on'
         layout = str.maketrans('QWAZ', 'AZQW') if args.style == 'azerty' else None
         STYLES[args.style] = lambda g, _controls=None: keyboard_style(g, layout, parsed.bindings, mouse)
-    version = args.version or (args.mod.name if args.mod.name in VERSIONS + (TK2,) else None)
+    version = args.version or (args.mod.name if args.mod.name in VERSIONS + tuple(PLATFORM) else None)
     romfs = args.romfs
     if args.app:
         if not version:
@@ -716,7 +727,7 @@ def main():
         art = (tpa, tpa.letters(firmware), controls or default_controls('label' if args.style == 'playstation-label' else 'position'))
 
     index = read_index(romfs / 'runtime-index.bin')
-    archives, layout_path, restbl = romfs_files(index, version)
+    archives, layout_path, restbl = own_files(index, version)
     if not layout_path:
         parser.error(f'{romfs} holds no {LAYOUT_PREFIX}*.blarc.zs (the in-game button guide): is this Tears of the Kingdom\'s RomFS?')
     if not restbl:

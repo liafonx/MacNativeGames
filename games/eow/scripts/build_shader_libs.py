@@ -8,11 +8,11 @@ tied to the executable and starts empty after each rebuild; these files are not.
   build_shader_libs.py --seed     every shader of the published seed (<work>/build/shader-seed), compiled beside the
                                   published folder (shader-libs.partial) and swapped in only when every MSL of the
                                   seed has its library; any failure exits non-zero and leaves the published folder as
-                                  it was. Libraries already built with the same compiler and options, and
-                                  shader-libs/src, are kept. seed.txt names the seed manifest built for.
+                                  it was. Libraries already built with the same options (by any Metal compiler),
+                                  and shader-libs/src, are kept. seed.txt names the seed manifest built for.
                                   prepare_shader_seed.py runs the same step on its new seed before publishing either
                                   (stage_seed_libs, exchange), so the two are published as a pair.
-  build_shader_libs.py --check    whether the published folder serves the seed: options, compiler, seed.txt, and a
+  build_shader_libs.py --check    whether the published folder serves the seed: options, seed.txt, and a
                                   library for every MSL of the seed (exit 1 and the reasons otherwise).
   build_shader_libs.py            after playing: the translation cache's shaders and shader-libs/src not built yet,
                                   added in place (a failure is compiled at runtime instead, see failed.log).
@@ -63,6 +63,15 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def options(identity):
+    """The compile options a compiler.txt names (its words that start with '-'). Only they make the libraries another
+    generation: another Metal compiler changes only a library's bytes, and new bytes make every pipeline archive entry
+    made with the old ones miss, so a library is compiled once and kept, as the translator that wrote its source is never
+    upgraded day to day (user 2026-12-13: "ns1游戏的翻译器不允许升级 为什么要重新编译着色器？？？"; build_app.py
+    shader_libs_restart does the same for Tears of the Kingdom and Breath of the Wild)."""
+    return [word for word in (identity or '').split() if word.startswith('-')]
+
+
 def compiler(metal=None, required=True):
     """The Metal compiler and its identity (version line and options), as compiler.txt records it; (None, None) when
     there is none and it is not required."""
@@ -74,7 +83,14 @@ def compiler(metal=None, required=True):
             raise LibsError('no Metal compiler: install the Metal toolchain (xcodebuild -downloadComponent '
                             'MetalToolchain) or set DEVELOPER_DIR to Xcode')
         metal = found.stdout.strip()
-    version = subprocess.run([metal, '--version'], capture_output=True, text=True).stdout.splitlines()[0]
+    ran = subprocess.run([metal, '--version'], capture_output=True, text=True)
+    if ran.returncode or not ran.stdout.strip():   # Xcode without its Metal toolchain: metal is found, prints nothing (report 737)
+        if not required:
+            return None, None
+        said = (ran.stderr.strip().splitlines() or [f'exit {ran.returncode}'])[0]
+        raise LibsError(f'the Metal compiler does not run ({said}): install the Metal toolchain (xcodebuild '
+                        '-downloadComponent MetalToolchain) or set DEVELOPER_DIR to Xcode')
+    version = ran.stdout.splitlines()[0]
     return metal, f'{version} {" ".join(FLAGS)}'
 
 
@@ -129,8 +145,8 @@ def stage_seed_libs(libs, seed, jobs, metal=None):
     shutil.rmtree(staging, ignore_errors=True)
     staging.mkdir(parents=True)
     kept = 0
-    if (libs / 'compiler.txt').is_file() and (libs / 'compiler.txt').read_text() == identity:
-        for old in libs.glob('*.metallib'):   # same compiler and options: the same bytes, linked instead of rebuilt
+    if (libs / 'compiler.txt').is_file() and options((libs / 'compiler.txt').read_text()) == FLAGS:
+        for old in libs.glob('*.metallib'):   # same options, also of another compiler (options()): linked, not rebuilt
             os.link(old, staging / old.name)
             kept += 1
     if (libs / 'src').is_dir():
@@ -172,8 +188,8 @@ def check(build, metal):
         problems.append('flags.txt is missing or names other options (the runtime ignores the folder)')
     if identity is None:
         print('shader libraries: compiler not compared (no Metal compiler found)')
-    elif text('compiler.txt') != identity:
-        problems.append('built with another compiler or options')
+    elif options(text('compiler.txt')) != FLAGS:
+        problems.append('built with other options')
     if text('seed.txt') != f'{digest(seed / "seed-manifest.json")} {len(sources)}\n':
         problems.append('built for another seed')
     missing = [d for d in sources if not (libs / f'{d}.metallib').is_file()]
@@ -191,7 +207,7 @@ def build_played(build, jobs, metal):
     libs = build / 'shader-libs'
     libs.mkdir(parents=True, exist_ok=True)
     stamp = libs / 'compiler.txt'
-    if stamp.is_file() and stamp.read_text() != identity:   # another compiler or other options: start over
+    if stamp.is_file() and options(stamp.read_text()) != FLAGS:   # other options (not another compiler): start over
         for old in libs.glob('*.metallib'):
             old.unlink()
     stamp.write_text(identity)

@@ -319,7 +319,7 @@ extern __thread sigjmp_buf *runtime_fault_guard;   // runtime/loader.c: a guarde
 #else
 #define MLOG(...) do { flockfile(stderr); fprintf(stderr, "[dm] [nvn-mtl] " __VA_ARGS__); fputc('\n', stderr); funlockfile(stderr); } while (0)   // one whole line even when the warm-up threads log at once
 #endif
-#define MDIE(...) do { MLOG("FATAL " __VA_ARGS__); abort(); } while (0)
+#define MDIE(...) do { char mdie_[600]; snprintf(mdie_, sizeof mdie_, __VA_ARGS__); MLOG("FATAL %s", mdie_); mng_abort("exit-metal-fatal", "%s", mdie_); } while (0)
 #if defined(GAME_MVDK)
 #define TOTK_SERIAL_SET_FAIL() MDIE("serial history: out of memory")
 #include "totk_serial_set.h"
@@ -1411,7 +1411,7 @@ static void up_owner_check(const char *where) {
     char name[64] = ""; pthread_getname_np(pthread_self(), name, sizeof name);
     MLOG("【红】上传批只属于提交线程：%s 在线程「%s」上被调用", where, name);
     void *bt[32]; int n = backtrace(bt, 32); backtrace_symbols_fd(bt, n, 2);
-    abort();
+    mng_abort("exit-upload-thread", "an upload batch was used off the submit thread: %s, on thread \"%s\"", where, name);
 }
 // 回放 / 上传批之外另建命令缓冲一律经它。提交线程上：先冲刷本批上传，保证随后读写这些贴图的命令排在上传之后；
 // 别的线程（出图线程等）另建命令缓冲不碰批：它们不读写本批上传的贴图；需要这些贴图的命令都在本次回放提交之后（批在其前冲刷）
@@ -5633,7 +5633,7 @@ static void variant_record(NSData *raw) {
     NSString *dir = [totk_rt_dir() stringByAppendingPathComponent:@"variants"], *path = [dir stringByAppendingFormat:@"/%s.metal", hex];
     if ([NSFileManager.defaultManager fileExistsAtPath:path]) return;
     [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    if (![raw writeToFile:path atomically:YES]) { static int said; if (!said++) MLOG("【红】补丁变体的源码存不下：%s", path.UTF8String); }
+    if (!dm_write_file(raw, path)) { static int said; if (!said++) MLOG("【红】补丁变体的源码存不下：%s：%s", path.UTF8String, dm_file_why()); }
 }
 #endif
 static id<MTLLibrary> variant_library(NSString *src, NSError **err) {
@@ -6045,6 +6045,16 @@ void mtl_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty;
     uint64_t indexed_serial, used; int view_prev, view_next; uint8_t view_pkg, dead_pending; } treg_t;   // used (TOTK): last submission that resolved this id
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -6081,7 +6091,9 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; stati
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* TOTK: the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -6114,8 +6126,12 @@ static _Atomic int g_border_custom_any;   // set once such a sampler is register
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX;
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     g_reg_gen++;
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
@@ -17375,7 +17391,7 @@ static void up_owner_check(const char *where) {
     char name[64] = ""; pthread_getname_np(pthread_self(), name, sizeof name);
     MLOG("【红】上传批只属于提交线程：%s 在线程「%s」上被调用", where, name);
     void *bt[32]; int n = backtrace(bt, 32); backtrace_symbols_fd(bt, n, 2);
-    abort();
+    mng_abort("exit-upload-thread", "an upload batch was used off the submit thread: %s, on thread \"%s\"", where, name);
 }
 // 回放 / 上传批之外另建命令缓冲一律经它。提交线程上：先冲刷本批上传，保证随后读写这些贴图的命令排在上传之后；
 // 别的线程（出图线程等）另建命令缓冲不碰批：它们不读写本批上传的贴图；需要这些贴图的命令都在本次回放提交之后（批在其前冲刷）
@@ -21679,6 +21695,16 @@ void mtl_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty;
     uint64_t indexed_serial, used; int view_prev, view_next; uint8_t view_pkg, dead_pending; } treg_t;   // used (TOTK): last submission that resolved this id
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -21715,7 +21741,9 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; stati
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* TOTK: the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -21745,8 +21773,12 @@ static _Atomic int g_border_custom_any;   // set once such a sampler is register
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX;
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     g_reg_gen++;
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
@@ -28717,6 +28749,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
             res_remove(buf); }]; }
     if (game_buf) { void (^g)(CGImageRef) = grab_game; id<MTLBuffer> buf = game_buf; size_t w = game_w, h = game_h; int flip = 0;   /* this game draws with the upper-left origin */
         int bgra = src.pixelFormat == MTLPixelFormatBGRA8Unorm || src.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;   // 字节序同 shot_body | the byte order as shot_body
+        double shown_as = runtime_aspect_now ? runtime_aspect_now() : 0;   // the ratio this present shows the frame in (nvn_capture_give)
         [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
             CGImageRef img = NULL; CGContextRef ctx = NULL; CGColorSpaceRef cs = NULL;
             if (!f.error) {
@@ -28729,7 +28762,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
                 CGBitmapInfo bi = bgra ? (kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little) : (CGBitmapInfo)kCGImageAlphaNoneSkipLast;
                 ctx = CGBitmapContextCreate(buf.contents, w, h, 8, w * 4, cs, bi);
                 img = ctx ? CGBitmapContextCreateImage(ctx) : NULL; }
-            g(img);
+            nvn_capture_give(img, shown_as, g);
             if (img) CGImageRelease(img); if (ctx) CGContextRelease(ctx); if (cs) CGColorSpaceRelease(cs);
             res_remove(buf); }]; }
     if (grab_buf) { void (^g)(CGImageRef) = grab; void (^gg)(CGImageRef) = grab_game && !game_sdr ? grab_game : nil; id<MTLBuffer> buf = grab_buf; size_t w = grab_w, h = grab_h;
@@ -31012,6 +31045,9 @@ void mtl_init(void) {
         g_fps_tex[i] = [g_dev newTextureWithDescriptor:fd];
         if (!g_fps_tex[i]) MDIE("建立帧数贴图[%d] 失败", i);
         res_add(g_fps_tex[i]);
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+        fd.width = LOAD_OVERLAY_TEX_W;   // shared shader/PSO line uses the wider texture
+#endif
         g_shd_tex[i] = [g_dev newTextureWithDescriptor:fd];
         if (!g_shd_tex[i]) MDIE("建立着色器计数框贴图[%d] 失败", i);
         res_add(g_shd_tex[i]);
@@ -31367,7 +31403,7 @@ static void up_owner_check(const char *where) {
     char name[64] = ""; pthread_getname_np(pthread_self(), name, sizeof name);
     MLOG("【红】上传批只属于提交线程：%s 在线程「%s」上被调用", where, name);
     void *bt[32]; int n = backtrace(bt, 32); backtrace_symbols_fd(bt, n, 2);
-    abort();
+    mng_abort("exit-upload-thread", "an upload batch was used off the submit thread: %s, on thread \"%s\"", where, name);
 }
 // 回放 / 上传批之外另建命令缓冲一律经它。提交线程上：先冲刷本批上传，保证随后读写这些贴图的命令排在上传之后；
 // 别的线程（出图线程等）另建命令缓冲不碰批：它们不读写本批上传的贴图；需要这些贴图的命令都在本次回放提交之后（批在其前冲刷）
@@ -32674,6 +32710,8 @@ static int vertex_streams_on(void) {
     if(v<0){const char *e=getenv("TOTK_VERTEX_STREAMS");v=!(e && !atoi(e));atomic_store(&g_vertex_streams_on,v);}
     return v;
 }
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+#else
 /* Absent vertex inputs (absent_inputs_gpu): a float one reads w = 1; TOTK_VERTEX_DEFAULT_W=0, or "flag vertex_default_w 0"
    in a session, gives w = 0 as before PR #2537. Probe negative 25 (g_absent_int_negative) gives an integer one the float
    constant. */
@@ -32684,6 +32722,7 @@ static int vertex_default_w(void) {
     if(v<0){const char *e=getenv("TOTK_VERTEX_DEFAULT_W");v=!(e && !atoi(e));atomic_store(&g_vertex_default_w,v);}
     return v;
 }
+#endif
 static _Atomic int g_pkg_final_cache = -1;
 static _Atomic uint64_t g_pkg_final_kept;
 static int reup_offer(id<MTLTexture> old, const reup_key *key);
@@ -32738,7 +32777,10 @@ static int diag_shader_prefix_matches(const char *key, uint64_t value) {
     return key && !strncmp(key, prefix, 16);
 }
 void dm_gfx_set_flag(const char *name, int v) {
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+#else
     if (!strcmp(name, "link_pause")) { void mtl_link_pause(int on); mtl_link_pause(v); MLOG("[flag] link_pause = %d (the display link stops calling back, as when the system stalls it)", v != 0); return; }   // tests the display-link rescue
+#endif
     if (!strcmp(name, "arg_epoch")) { (void)arg_epoch_on(); atomic_store(&g_arg_epoch_on, v != 0); MLOG("[flag] arg_epoch = %d", v != 0); return; }
     if (!strcmp(name, "arg_epoch_check")) { (void)arg_epoch_on(); atomic_store(&g_arg_epoch_check, v != 0); MLOG("[flag] arg_epoch_check = %d verified=%llu extra=%llu", v != 0, (unsigned long long)atomic_load(&g_arg_epoch_verified), (unsigned long long)atomic_load(&g_arg_epoch_extra)); return; }
     if (!strcmp(name, "tex_slots")) { (void)tex_slots_on(); atomic_store(&g_tex_slots_on, v != 0); MLOG("[flag] tex_slots = %d", v != 0); return; }
@@ -32770,7 +32812,10 @@ void dm_gfx_set_flag(const char *name, int v) {
     if (!strcmp(name, "usnap_index")) { atomic_store(&g_usnap_index_on, v != 0); MLOG("[flag] usnap_index = %d", v != 0); return; }
     if (!strcmp(name, "usnap_index_check")) { atomic_store(&g_usnap_index_check, v != 0); MLOG("[flag] usnap_index_check = %d", v != 0); return; }
     if (!strcmp(name, "vertex_streams")) { atomic_store(&g_vertex_streams_on, v != 0); MLOG("[flag] vertex_streams = %d", v != 0); return; }
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+#else
     if (!strcmp(name, "vertex_default_w")) { atomic_store(&g_vertex_default_w, v != 0); MLOG("[flag] vertex_default_w = %d (absent float vertex inputs read w = %d)", v != 0, v != 0); return; }
+#endif
     if (!strcmp(name, "arg_bind_cache")) { atomic_store(&g_arg_bind_cache_on, v != 0); MLOG("[flag] arg_bind_cache = %d", v != 0); return; }
     if (!strcmp(name, "pool_query_cache")) { atomic_store(&g_pool_query_on, v != 0); MLOG("[flag] pool_query_cache = %d", v != 0); return; }
     if (!strcmp(name, "pool_query_check")) { atomic_store(&g_pool_query_check, v != 0); MLOG("[flag] pool_query_check = %d", v != 0); return; }
@@ -35567,6 +35612,16 @@ void mtl_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty;
     uint64_t indexed_serial, used; int view_prev, view_next; uint8_t view_pkg, dead_pending; } treg_t;   // used (TOTK): last submission that resolved this id
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -35603,7 +35658,9 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; stati
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* TOTK: the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -35633,8 +35690,12 @@ static _Atomic int g_border_custom_any;   // set once such a sampler is register
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX;
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     g_reg_gen++;
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
@@ -35993,8 +36054,14 @@ static size_t arena_alloc(size_t n, id<MTLBuffer> *buf) {
 
 // ---------- 绘制状态 ----------
 // ---------- Draw state ----------
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+#include "nvn_program_bindings.h"
+#endif
 static struct {
     const prog_t *prog;
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+    nvn_program_bindings programs;
+#endif
     blend_st blend[8]; color_st color; chmask_st chmask; ms_st ms; poly_st poly; ds_st ds;
     va_st attr[16]; int nattr; vs_st stream[16]; int nstream;
     NVNbufferRange vbuf[16];
@@ -36004,6 +36071,51 @@ static struct {
     p_poly_offset po; float vp[16][4]; float dr[2]; int has_vp; int depth_clamp; int render_disabled; int raster_discard;
     float blend_color[4]; int64_t copy_stride;
 } S;
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+/* 参考 games/totk 的逐阶段程序组合；在回放时合并，保留跨命令缓冲的状态。
+ * 只解绑 geometry/tessellation/compute 不能清掉仍绑定的 vertex/fragment。 */
+static const prog_t *graphics_program(const nvn_program_bindings *bound) {
+    int same = 1;
+    for (int i = 1; i < 5; ++i) if (bound->stage[i] != bound->stage[0]) same = 0;
+    if (same) return bound->stage[0];
+    static NSMutableDictionary<NSData *, NSValue *> *made;
+    uint64_t key_words[10];
+    for (int i = 0; i < 5; ++i) {
+        const prog_t *p = bound->stage[i];
+        key_words[2*i] = (uintptr_t)p; key_words[2*i+1] = p ? p->serial : 0;
+    }
+    NSData *key = [NSData dataWithBytes:key_words length:sizeof key_words];
+    if (!made) made = [NSMutableDictionary dictionary];
+    NSValue *hit = made[key]; if (hit) return hit.pointerValue;
+    prog_t *combined = calloc(1, sizeof *combined); if (!combined) MDIE("分配阶段组合程序失败");
+    for (int stage = 0; stage < 5; ++stage) {
+        const prog_t *source = bound->stage[stage]; if (!source) continue;
+        if (!combined->magic) combined->magic = source->magic;
+        for (unsigned j = 0; j < source->nstage && j < 6; ++j) {
+            const NVNshaderData *sd = &source->sd[j]; uint32_t actual = 0;
+            if (!sd->control || !sd->data) continue;
+            memcpy(&actual, (const uint8_t *)sd->control + 0x714, 4);
+            if (actual == (unsigned)stage && combined->nstage < 6) {
+                combined->sd[combined->nstage++] = *sd; break;
+            }
+        }
+    }
+    if (!combined->nstage) { free(combined); combined = NULL; }
+    else combined->serial = nvn_new_serial();
+    made[key] = [NSValue valueWithPointer:combined];
+    return combined;
+}
+static const prog_t *track_program(nvn_program_bindings *bound, const p_bind_program *bind) {
+    nvn_program_bind(bound, bind->prog, (unsigned)bind->stages);
+    return graphics_program(bound);
+}
+static nvn_program_bindings program_snapshot(void) {
+    nvn_program_bindings result = S.programs;
+    /* 兼容直接给 S.prog 赋值的独立 GPU 探针；实际游戏总是走 BindProgram。 */
+    if (!result.touched && S.prog) nvn_program_bind(&result, S.prog, 0x1f);
+    return result;
+}
+#endif
 static void udc_note_draw(NvProg *pr) {
     if (R.has_rt) for (int i = 0; i < R.rt.n && i < 8; i++) if (R.rt.color[i]) { zskip_del(R.rt.color[i]->serial); g_zskip_cand_ok[i] = 0; }   // 零源集合：真画了就不再是全零 | Zero-source set: once really drawn it is no longer all zeros
     /* TOTK (after D2R Mobile 44a6770): the program's image bindings and fragment colour mask are worked out once per program
@@ -36619,12 +36731,21 @@ static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvS
         // When a >= S.nattr, k.attr[a] keeps the 0 from memset, vfmt(0) is Invalid, the same fallback branch is taken and the RED_ONCE condition of fmt being non-0 does not hold.
         if (a < 16 && k->attr[a].fmt && vf == MTLVertexFormatInvalid) RED_ONCE(15, "顶点属性格式 %#x 未映射", k->attr[a].fmt);
         if (vf == MTLVertexFormatInvalid) {
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+            int ct = rf->v[v].ct;
+#else
             // No stream feeds the input: it reads bind_vertex_streams' constant (absent_inputs_gpu), a float one (0, 0, 0, 1) at
             // offset 0, an integer one zeros at offset 16 (a layout of 32 bytes only in pipelines with such an input).
             int ct = rf->v[v].ct; NSUInteger off = (ct == NVN_CT_UINT || ct == NVN_CT_INT) && !g_absent_int_negative ? 16 : 0;
+#endif
             vd.attributes[loc].format = ct == NVN_CT_UINT ? MTLVertexFormatUInt4 : ct == NVN_CT_INT ? MTLVertexFormatInt4 : MTLVertexFormatFloat4;
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+            vd.attributes[loc].offset = 0; vd.attributes[loc].bufferIndex = 30;
+            vd.layouts[30].stride = 16; vd.layouts[30].stepFunction = MTLVertexStepFunctionConstant; vd.layouts[30].stepRate = 0;
+#else
             vd.attributes[loc].offset = off; vd.attributes[loc].bufferIndex = 30;
             vd.layouts[30].stride = MAX(vd.layouts[30].stride, off + 16); vd.layouts[30].stepFunction = MTLVertexStepFunctionConstant; vd.layouts[30].stepRate = 0;
+#endif
             continue;
         }
         int st = k->attr[a].stream;
@@ -36646,7 +36767,11 @@ static void pso_key_fill(pso_key *k, NvShader *vs, NvShader *fs, const uint32_t 
     for (int i = 0; i < 8; i++) if (k->cfmt[i] || lmap) k->blend[i] = S.blend[i];
     const nvn_refl *rf = &vs->rf;
     for (int v = 0; v < rf->nv; v++) { int a = rf->v[v].nvn; if (a < 16 && a < S.nattr) { k->attr[a] = S.attr[a]; int st = S.attr[a].stream; if (st < 16) k->stream[st] = S.stream[st]; } }
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+    pso_key_norm(k, lmap);
+#else
     pso_key_norm(k, lmap);   // one pipeline, one key (nvn_pso_skey.h)
+#endif
 }
 // ---- 并行预编：首次遇到的管线原先在提交线程一条条同步编，一帧里连着缺 9 条 = 284 ms（真机重场面）。
 // 现在：一次提交里第一次缺管线时，顺着余下的命令往前扫一遍（只重放状态，不画），把后面还会缺的普通通道管线一并丢给后台并行编；
@@ -38009,7 +38134,17 @@ static int first_draw_covers(int i, id<MTLTexture> t, NSUInteger level) {
 static int state_op(uint32_t op, const void *a) {
     switch (op) {
         case OP_SCISSOR: R.sc = *(const p_scissor *)a; R.has_sc = 1; break;
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+        case OP_BIND_PROGRAM: { const p_bind_program *bp = a;
+            nvn_program_bind(&S.programs, bp->prog, (unsigned)bp->stages);
+            if (nvn_program_mask((unsigned)bp->stages) & 0x1f) {
+                const prog_t *np = graphics_program(&S.programs);
+                if (np != S.prog) { S.prog = np; g_pso_dirty = 1; args_program_changed(); }
+            }
+            break; }
+#else
         case OP_BIND_PROGRAM: { const prog_t *np = ((const p_bind_program *)a)->prog; if (np != S.prog) { S.prog = np; g_pso_dirty = 1; args_program_changed(); } break; }
+#endif
         case OP_BIND_STATE: {
             const p_bind_state *b = a; void *dst = NULL; size_t n = 0;
             blend_st bs;
@@ -38403,7 +38538,11 @@ static int sdx_bucket(uint64_t ser, int add) {   // 返回桶号；不在集合�
 }
 static const uint8_t **g_sdx_op; static uint32_t g_sdx_nop, g_sdx_opcap;
 static uint32_t g_exec_seq;   // 回放中当前操作的序号 | Sequence number of the current operation during replay
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+static uint64_t g_pp_slot[6][160]; static const prog_t *g_pp_prog; static nvn_program_bindings g_pp_programs; static const p_set_rt *g_pp_rt; static uint32_t g_pp_rtseq;
+#else
 static uint64_t g_pp_slot[6][160]; static const prog_t *g_pp_prog; static const p_set_rt *g_pp_rt; static uint32_t g_pp_rtseq;
+#endif
 static uint32_t *g_rtx_seq, *g_drx_seq; static uint32_t g_rtx_n, g_rtx_cap, g_drx_n, g_drx_cap;   // 本次提交的 SET_RT / 绘制序号表（可读 tile 合并的预筛用） | This submit's SET_RT / draw sequence number tables (used by the pre-screen of the readable tile merge)
 static void seq_push(uint32_t **v, uint32_t *n, uint32_t *cap, uint32_t x) { if (*n == *cap) { *cap = *cap ? *cap * 2 : 1024; *v = realloc(*v, *cap * sizeof **v); } (*v)[(*n)++] = x; }
 static void sdx_ev_add(sdx_ev e) { if (sdx_bucket(e.ser, 0) < 0) return; if (g_sdx_n == g_sdx_cap) { g_sdx_cap = g_sdx_cap ? g_sdx_cap * 2 : 4096; g_sdx = realloc(g_sdx, g_sdx_cap * sizeof *g_sdx); g_sdx_tmp = realloc(g_sdx_tmp, g_sdx_cap * sizeof *g_sdx); } g_sdx[g_sdx_n++] = e; }
@@ -38440,10 +38579,19 @@ static void sdx_walk(const uint8_t *p, int depth) {
             case OP_BIND_TEX: case OP_BIND_IMG: { const p_bind_handles *b = a; int base = h.op == OP_BIND_IMG ? 128 : 0, lim = h.op == OP_BIND_IMG ? 32 : 128;
                 if (b->stage < 6 && b->first >= 0 && b->first + b->n <= lim) for (int k = 0; k < b->n; k++) g_pp_slot[b->stage][base + b->first + k] = h_ser(b->h[k]);
                 break; }
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+            case OP_BIND_PROGRAM: g_pp_prog = track_program(&g_pp_programs, a); break;
+#else
             case OP_BIND_PROGRAM: g_pp_prog = ((const p_bind_program *)a)->prog; break;
+#endif
             case OP_DRAW: case OP_DRAW_IDX: case OP_DISPATCH: {
                 if (h.op != OP_DISPATCH) seq_push(&g_drx_seq, &g_drx_n, &g_drx_cap, seq);
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+                const prog_t *active = h.op == OP_DISPATCH ? g_pp_programs.stage[5] : g_pp_prog;
+                __unsafe_unretained NvProg *pr = active ? prog_get(active) : nil;
+#else
                 __unsafe_unretained NvProg *pr = g_pp_prog ? prog_get(g_pp_prog) : nil;
+#endif
                 if (!pr) { for (int st = 0; st < 6; st++) for (int k = 0; k < 160; k++) if (g_pp_slot[st][k]) sdx_ev_add((sdx_ev){seq, 0, g_pp_slot[st][k], p, 0, 0, SDX_READ, 0, 0, 1}); }
                 else for (int st = 0; st < 6; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh || (h.op == OP_DISPATCH) != (st == 5)) continue;
                     for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i]; int k = b->kind == NVN_RB_IMG ? 128 + b->reg : (b->kind == NVN_RB_TEX || b->kind == NVN_RB_TBUF) ? b->reg : -1;
@@ -38470,7 +38618,11 @@ void mtl_sub_index(const uint64_t *h, int n) {   // 提交开始（hle_nvn.c Que
     memset(g_sdx_hk, 0, sizeof g_sdx_hk); g_sdx_nb = 0;
     for (int i = 0; i < g_xv_n; i++) sdx_bucket(g_xv[i].ser, 1);   // 账本里的贴图进候选集：否则它在本次提交里只被采样、不作附件时读事件不入索引，兜底看不见 | Textures in the ledger enter the candidate set: otherwise, when one is only sampled and not used as an attachment in this submit, its read events are not indexed and the fallback cannot see them
     if (R.has_rt) { for (int k = 0; k < R.rt.n && k < 8; k++) if (R.rt.color[k]) sdx_bucket(R.rt.color[k]->serial, 1); if (R.rt.depth) sdx_bucket(R.rt.depth->serial, 1); }   // 提交开始时的目标（首个绘制可能不经 SetRenderTargets 重开通道） | The targets at the start of the submit (the first draw may reopen the render pass without going through SetRenderTargets)
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+    g_pp_programs = program_snapshot(); g_pp_prog = S.prog; g_pp_rt = NULL; g_pp_rtseq = SDX_NONE;
+#else
     g_pp_prog = S.prog; g_pp_rt = NULL; g_pp_rtseq = SDX_NONE;
+#endif
     for (int st = 0; st < 6; st++) { for (int k = 0; k < 128; k++) g_pp_slot[st][k] = S.tex[st][k] ? h_ser(S.tex[st][k]) : 0;
                                      for (int k = 0; k < 32; k++) g_pp_slot[st][128 + k] = S.img[st][k] ? h_ser(S.img[st][k]) : 0; }
     g_sdx_ren = 1;
@@ -38835,7 +38987,11 @@ static void defer_try(const p_draw *dw, const p_draw_idx *di) {
     if (!defer_pre()) return;
     memset(&g_defer, 0, sizeof g_defer); g_defer.p_rt = R.rt; memcpy(g_defer.clear_c, R.clear_c, 8); memcpy(g_defer.cc, R.cc, sizeof R.cc);
     g_defer.clear_d = R.clear_d; g_defer.clear_s = R.clear_s; g_defer.cd = R.cd; g_defer.cs = R.cs;
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+    uint64_t tex[6][128], img[6][32]; memcpy(tex, S.tex, sizeof tex); memcpy(img, S.img, sizeof img); const prog_t *pg = S.prog; nvn_program_bindings tracked = program_snapshot(); ds_st ds = S.ds;
+#else
     uint64_t tex[6][128], img[6][32]; memcpy(tex, S.tex, sizeof tex); memcpy(img, S.img, sizeof img); const prog_t *pg = S.prog; ds_st ds = S.ds;
+#endif
     const uint8_t *p = g_exec_next, *p_end = NULL, *qop = NULL; const p_set_rt *q = NULL; p_set_rt scan_rt = R.rt; int srt_hit = -1, ci = 0, draws = 1, p_has_draw = 1; defer_collect_reads(&g_defer, pg, tex, img);   // 当前这次绘制就是 P 的第一次 | The current draw is P's first
     for (int guard = 0; guard < 200000; guard++) {
         op_hdr h; memcpy(&h, p, sizeof h); const void *a = p + 8;
@@ -38844,7 +39000,11 @@ static void defer_try(const p_draw *dw, const p_draw_idx *di) {
             case OP_END: { const uint8_t *nx = defer_cont(&ci); if (!nx) { g_defer.reason = 1; goto fail; } p = nx; continue; }
             case OP_CALL: g_defer.reason = 2; goto fail;
             case OP_JUMP: memcpy(&p, a, 8); continue;
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+            case OP_BIND_PROGRAM: pg = track_program(&tracked, a); break;
+#else
             case OP_BIND_PROGRAM: pg = ((const p_bind_program *)a)->prog; break;
+#endif
             case OP_BIND_TEX: case OP_BIND_IMG: { const p_bind_handles *b = a; int lim = h.op == OP_BIND_IMG ? 32 : 128;
                 if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->first + b->n <= lim) for (int k = 0; k < b->n; k++) { if (h.op == OP_BIND_IMG) img[b->stage][b->first + k] = b->h[k]; else tex[b->stage][b->first + k] = b->h[k]; } break; }
             case OP_BIND_STATE: { const p_bind_state *b = a; if (b->kind == 5) memcpy(&ds, b->bytes, sizeof ds); break; }
@@ -38902,7 +39062,11 @@ q_found:
         if (!q_body && h.op == OP_SET_RT && !q_clears) { const p_set_rt *r2 = a; if (!defer_q_superset(r2)) { g_defer.reason = 15; goto fail; } q = r2; qop = p; p += h.size; continue; }
         if (h.op == OP_CLEAR_COLOR || h.op == OP_CLEAR_DS) q_clears = 1;
         if (!q_body && (h.op == OP_END || h.op == OP_SET_RT || h.op == OP_UPDATE_UB || h.op == OP_COPY_B2B || h.op == OP_DISPATCH)) { g_defer.reason = 9; g_defer.reason_op = h.op; goto fail; }
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+        if (h.op == OP_BIND_PROGRAM) pg = track_program(&tracked, a); else if (h.op == OP_BIND_TEX || h.op == OP_BIND_IMG) { const p_bind_handles *b = a; int lim = h.op == OP_BIND_IMG ? 32 : 128; if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->first + b->n <= lim) for (int k = 0; k < b->n; k++) { if (h.op == OP_BIND_IMG) img[b->stage][b->first + k] = b->h[k]; else tex[b->stage][b->first + k] = b->h[k]; } }
+#else
         if (h.op == OP_BIND_PROGRAM) pg = ((const p_bind_program *)a)->prog; else if (h.op == OP_BIND_TEX || h.op == OP_BIND_IMG) { const p_bind_handles *b = a; int lim = h.op == OP_BIND_IMG ? 32 : 128; if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->first + b->n <= lim) for (int k = 0; k < b->n; k++) { if (h.op == OP_BIND_IMG) img[b->stage][b->first + k] = b->h[k]; else tex[b->stage][b->first + k] = b->h[k]; } }
+#endif
         else if (h.op == OP_CLEAR_COLOR) { const p_clear_color *c = a; if (c->index >= 0 && c->index < q->n && q->color[c->index]) for (int i = 0; i < g_defer.p_rt.n; i++) if (g_defer.p_rt.color[i] && sub_eq(q, c->index, &g_defer.p_rt, i)) { g_defer.reason = 10; goto fail; } }
         p += h.size;
     }
@@ -39010,7 +39174,11 @@ static void fuse_try(void) {
     // 四：前一个通道的绘制不得采样后一个通道带来的附件；深度来自后一个通道时不得开深度模板测试
     // Four: draws of the earlier pass must not sample attachments brought in by the later pass; when the depth comes from the later pass, depth-stencil testing must not be enabled
     static uint64_t tex[6][128], img[6][32]; memcpy(tex, S.tex, sizeof tex); memcpy(img, S.img, sizeof img);
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+    const prog_t *pg = S.prog; nvn_program_bindings tracked = program_snapshot(); ds_st ds = S.ds;
+#else
     const prog_t *pg = S.prog; ds_st ds = S.ds;
+#endif
     cur = (fz_cursor){.p = g_exec_next};
     for (;;) {   // 第一次循环核开通道的这次绘制（当前状态），之后按区间里的绘制逐个核 | The first loop iteration checks the draw that opens the render pass (current state), then checks the draws in the range one by one
         if (depth_from_r2 && (ds.dt || ds.dw || ds.st)) return;
@@ -39020,7 +39188,11 @@ static void fuse_try(void) {
             const uint8_t *q; op_hdr hq; const void *aq;
             if (!fz_next(&cur, &q, &hq, &aq)) return;
             if (q == r2op) goto planned;
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+            if (hq.op == OP_BIND_PROGRAM) pg = track_program(&tracked, aq);
+#else
             if (hq.op == OP_BIND_PROGRAM) pg = ((const p_bind_program *)aq)->prog;
+#endif
             else if (hq.op == OP_BIND_STATE) { const p_bind_state *b = aq; if (b->kind == 5) memcpy(&ds, b->bytes, sizeof ds); }
             else if (hq.op == OP_BIND_TEX || hq.op == OP_BIND_IMG) { const p_bind_handles *b = aq; int lim = hq.op == OP_BIND_IMG ? 32 : 128;
                 if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->first + b->n <= lim) for (int k = 0; k < b->n; k++) { if (hq.op == OP_BIND_IMG) img[b->stage][b->first + k] = b->h[k]; else tex[b->stage][b->first + k] = b->h[k]; } }
@@ -39029,10 +39201,18 @@ static void fuse_try(void) {
     }
 planned:
     {   // 五：预筛后一个通道的第一次绘制（静态条件），免得白挂并集附件：跟踪到那次绘制时的程序与贴图绑定 | Five: pre-screen the first draw of the later pass (static conditions), to avoid attaching the union of attachments for nothing: track the program and texture bindings up to that draw
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+        const prog_t *pg2 = S.prog; nvn_program_bindings tracked2 = program_snapshot(); static uint64_t t2[6][128], i2[6][32]; memcpy(t2, S.tex, sizeof t2); memcpy(i2, S.img, sizeof i2);
+#else
         const prog_t *pg2 = S.prog; static uint64_t t2[6][128], i2[6][32]; memcpy(t2, S.tex, sizeof t2); memcpy(i2, S.img, sizeof i2);
+#endif
         cur = (fz_cursor){.p = g_exec_next};
         for (;;) { const uint8_t *q; op_hdr hq; const void *aq; if (!fz_next(&cur, &q, &hq, &aq)) return; if (q == p) break;
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+            if (hq.op == OP_BIND_PROGRAM) pg2 = track_program(&tracked2, aq);
+#else
             if (hq.op == OP_BIND_PROGRAM) pg2 = ((const p_bind_program *)aq)->prog;
+#endif
             else if (hq.op == OP_BIND_TEX || hq.op == OP_BIND_IMG) { const p_bind_handles *b = aq; int lim = hq.op == OP_BIND_IMG ? 32 : 128;
                 if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->first + b->n <= lim) for (int k = 0; k < b->n; k++) { if (hq.op == OP_BIND_IMG) i2[b->stage][b->first + k] = b->h[k]; else t2[b->stage][b->first + k] = b->h[k]; } }
         }
@@ -39962,6 +40142,8 @@ static uint16_t vertex_stream_mask(NvShader *vs) {
     }
     return mask;
 }
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+#else
 /* The constant pso_desc's absent vertex inputs read: those a draw leaves at format 0, which no vertex stream feeds. A float
    one reads (0, 0, 0, 1) at offset 0, as yuzu and Ryujinx give it (PR #2537: TotK's foliage bends a vertex by 1 - colour.a,
    and with w = 0 a Brightbloom's stem without colours left its bud, #2535). An integer one reads zeros at offset 16: nothing
@@ -39975,6 +40157,7 @@ static uint64_t absent_inputs_gpu(void) {
     if (want != w) { ((float *)b.contents)[3] = want ? 1.0f : 0.0f; w = want; }
     return gpu;
 }
+#endif
 static void bind_vertex_streams(id<MTL4RenderCommandEncoder> en, NvShader *vs) {
     uint16_t mask=vertex_streams_on()?vertex_stream_mask(vs):UINT16_MAX;
     uint64_t bound=0,omitted=0;
@@ -39988,7 +40171,13 @@ static void bind_vertex_streams(id<MTL4RenderCommandEncoder> en, NvShader *vs) {
         }
     }
     g_vertex_streams_bound+=bound;g_vertex_streams_omitted+=omitted;
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+    static id<MTLBuffer> zero;static uint64_t zero_gpu;
+    if(!zero){zero=[g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];res_add(zero);zero_gpu=zero.gpuAddress;}
+    enc_r_vbuf(en,30,zero_gpu);
+#else
     enc_r_vbuf(en,30,absent_inputs_gpu());
+#endif
 }
 static void mfxup_queue_residency(void) {   // the upscaler's own output textures, once they exist
     static int added; if (added) return;
@@ -40636,8 +40825,14 @@ static id<MTL4ComputeCommandEncoder> disp_enc(void) {
 }
 static void dispatch(const p_dispatch *dp) {
     zskip_clear();
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+    const prog_t *compute = (S.programs.touched & 0x20) ? S.programs.stage[5] : S.prog;
+    if (!compute) { RED_ONCE(27, "派发前没有绑定计算程序"); return; }
+    __unsafe_unretained NvProg *cpr = prog_get(compute);
+#else
     if (!S.prog) { RED_ONCE(27, "派发前没有绑定程序"); return; }
     __unsafe_unretained NvProg *cpr = prog_get(S.prog);
+#endif
     if (cpr->missing) { static uint64_t n; if (!n++) MLOG("[shader-miss] 计算着色器还没翻译：跳过这个派发（以后同类不再提示）"); return; }
     NvShader *cs = cpr->sh[5];
     if (!cs) { RED_ONCE(28, "派发的程序没有计算着色器（或未映射）"); return; }
@@ -41809,6 +42004,12 @@ static void present_pipeline(MTLPixelFormat format) {
 }
 // 出图仅采NVN声明的有效源矩形；与原始交换链读回截图分开。边缘钳到有效区纹素中心，双线性不读外侧黑纹素。
 // Present samples only the valid source rectangle declared by NVN; kept separate from the raw swapchain readback screenshot. Edges are clamped to the texel centers of the valid area, so bilinear does not read the black texels outside.
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+/* DAVE supplies its counters to the upstream HUD; rendering and text layout live in shared/. */
+static void hud_fps_sizes(uint64_t cur, int *ow, int *oh, int *sw, int *sh) {
+    (void)cur;
+    *ow = *oh = *sw = *sh = 0;   // viewport output; internal size is not measured here
+#else
 // TOTK: FPS and on-screen picture size in the top-right corner of the game picture (pixels come from fps_overlay.c). Rasterises into
 // the slot's texture only when what is shown changes, and returns the viewport and source rectangle to draw.
 static int fps_overlay_prepare(int slot, MTLViewport vp, MTLViewport *ovp, float uv[8]) {
@@ -41833,7 +42034,13 @@ static int fps_overlay_prepare(int slot, MTLViewport vp, MTLViewport *ovp, float
     const float u[8] = {0, 0, bw / W, bh / H, 0.5f / W, 0.5f / H, (bw - 0.5f) / W, (bh - 0.5f) / H};
     memcpy(uv, u, sizeof u);
     return 1;
+#endif
 }
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+static void hud_pso_counts(uint64_t *fresh, uint64_t *last_ns) {
+    *fresh = atomic_load(&g_collect_new[1]) + atomic_load(&g_collect_new[2]);
+    *last_ns = atomic_load(&g_collect_last_ns);
+#else
 /* TOTK automatic shader collection, bottom-left box (user, 2026-10-16 night: "is anything new being found and collected"):
    "SHADER +<variants new to the translation cache this run>/<variants in the cache> PSO +<pipelines added to the warm
    lists this run>", yellow for 3 s after something new was collected. Same texture size, font and scale as the FPS box. */
@@ -41860,7 +42067,13 @@ static int shader_overlay_prepare(int slot, MTLViewport vp, MTLViewport *ovp, fl
     const float u[8] = {0, 0, bw / W, bh / H, 0.5f / W, 0.5f / H, (bw - 0.5f) / W, (bh - 0.5f) / H};
     memcpy(uv, u, sizeof u);
     return 1;
+#endif
 }
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+static void hud_pso_total(uint64_t *fresh, int64_t *all) {
+    *fresh = atomic_load(&g_collect_new[1]);
+    *all = (int64_t)g_pso.n;
+#else
 /* TOTK load line, bottom-right (user, 2026-10-16 night: every CPU core and the GPU, one line like the FPS counter):
    "P 55% 56% 55% 53%  E 43% 29% 20% 12%  9%  7%  T 47%  GPU 99% (70%)" -- performance / efficiency cores, the busiest thread, the GPU as macOS reports it (our
    keep-alive keeps it near 100 %) and in brackets the GPU time of the game's own work. Values from totk_sysload.c (0.5 s). */
@@ -41886,7 +42099,14 @@ static int load_overlay_prepare(int slot, MTLViewport vp, MTLViewport *ovp, floa
     const float u[8] = {0, 0, bw / W, bh / H, 0.5f / W, 0.5f / H, (bw - 0.5f) / W, (bh - 0.5f) / H};
     memcpy(uv, u, sizeof u);
     return 1;
+#endif
 }
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+static uint64_t hud_rt_missed(void) { return 0; }
+static void hud_more_lines(uint64_t now) { (void)now; }
+#include "hud_panel.inc"
+
+#endif
 /* TOTK 2K output (user, 2026-10-16 night: "2K output with MetalFX"): when the window or the full screen shows the game
    picture bigger than it is (the 1920x1080 picture at 2560x1440 full screen on the user's 3440x1440 display), MetalFX
    upscales it to the viewport (perceptual: display values) and the present draws the result 1:1, instead of the bilinear
@@ -42618,6 +42838,8 @@ static int present_now(const tex_t *, double, uint64_t, uint64_t, const int[4], 
 #define STALL_NS 100000000ull
 #define STALL_RED_NS 2000000000ull
 static uint64_t g_stall_t0, g_stall_drop, g_stall_n; static int g_stall_red, g_stall_logged;
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+#else
 /* The display link's rescue, as games/totk's (cf1e6298, from D2R Mobile afad65c): when the display link stays silent for
    LINK_RESCUE_NS while the app is active, stop waiting for it: switch to mode 0 (the present thread takes drawables
    itself), so the picture keeps moving. After g_rescue_back_ns the display link is tried again (link_sync); a new stall
@@ -42626,6 +42848,7 @@ static uint64_t g_stall_t0, g_stall_drop, g_stall_n; static int g_stall_red, g_s
    present thread. */
 #define LINK_RESCUE_NS 500000000ull
 static int g_rescue_mode; static uint64_t g_rescue_back_at, g_rescue_back_ns = 3000000000ull, g_rescue_n;
+#endif
 // 显示节拍看门狗只认「激活」状态：App 失去活跃（下拉控制中心 / 通知、来电、系统弹窗）和后台里系统本来就不回调，画面也被盖住——丢帧兜底照旧，
 // 但不算卡住、不报红；停顿从「最近一次回调 / 最近一次激活」较晚的那个算起（A16 日志：失活 8–17 秒、后台 17 秒都被报成「前台卡住」）
 // The display link watchdog only recognizes the "active" state: when the App loses active status (pulling down Control Center / notifications, incoming call, system popup) and in the background the system does not call back anyway, and the picture is covered too -- the frame-drop fallback stays as before,
@@ -42707,11 +42930,18 @@ static void *link_main(void *arg) {   // 显示节拍线程：切到节拍模式
     return NULL;
 }
 static void link_sync(void) {   // 游戏出图线程每帧调：把节拍对象的状态对齐到 g_dm_present_link 与省电模式（运行中可改） | Called every frame by the game's present thread: aligns the display link object's state to g_dm_present_link and the power-saving mode (can change at run time)
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+#else
     if (g_rescue_mode && now_ns() >= g_rescue_back_at) {   // rescue period over: back to the display link (stall timing starts afresh)
         pthread_mutex_lock(&g_pq_mu); g_dm_present_link = g_rescue_mode; g_rescue_mode = 0; g_stall_t0 = 0; g_link_tick_ns = now_ns(); pthread_mutex_unlock(&g_pq_mu);
         MLOG("显示节拍：抢救期满，换回节拍模式 %d 再试（帧 %llu）", g_dm_present_link, (unsigned long long)atomic_load(&g_cur_frame)); }
+#endif
     static int applied; int control=nvn_control_vsync();
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+    if(control>=0)g_dm_present_link=control;
+#else
     if(control>=0&&!g_rescue_mode)g_dm_present_link=control;   // not during a rescue: mode 0 is the rescue's
+#endif
     int want = g_dm_present_link;
     if (want < 0 || want > 2) { g_dm_present_link = applied == 3 ? 1 : applied; return; }
     if (want && mtl_fps_target() == 30) want = 3;   // 省电模式：显示节拍 30 Hz | Power-saving mode: display link at 30 Hz
@@ -42908,11 +43138,14 @@ void mtl_present_wait(uint64_t tk) {
         int active = dm_focus_now() == 1; uint64_t since = dm_focus_in_since(), from = g_stall_t0 > since ? g_stall_t0 : since;
         if (active && !g_stall_logged && now - from >= STALL_NS) { g_stall_logged = 1;
             MLOG("显示节拍 %.0f ms 没回调（激活中，%s）：丢掉排队未上屏的 %llu 帧，游戏继续（第 %llu 段；节拍回来自动照常）", (now - from) / 1e6, window_seen(), (unsigned long long)n, (unsigned long long)g_stall_n); }
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+#else
         if (active && !g_rescue_mode && g_dm_present_link && now - from >= LINK_RESCUE_NS) {
             g_rescue_mode = g_dm_present_link; g_dm_present_link = 0; g_rescue_n++; g_rescue_back_at = now + g_rescue_back_ns;
             MLOG("显示节拍激活中停了 %.0f ms（%s）：改为自己取 drawable 出图（第 %llu 次），%.0f 秒后再换回节拍试", (now - from) / 1e6, window_seen(), (unsigned long long)g_rescue_n, g_rescue_back_ns / 1e9);
             if (g_rescue_back_ns < 60000000000ull) g_rescue_back_ns *= 2;
         }
+#endif
         if (active && !g_stall_red && now - from >= STALL_RED_NS) { g_stall_red = 1; MLOG("【红】显示节拍激活中连续 %.1f 秒没回调，出图全靠兜底丢帧，画面不动（%s）", (now - from) / 1e9, window_seen()); }
     }
     pthread_mutex_unlock(&g_pq_mu);
@@ -44154,6 +44387,204 @@ int mtl_probe_layer_merge(void) {
     return checked + 5 * 4;
 }
 
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+/* Render through the same descriptor and stream-binding helper as draw_inner.
+   Populate every unused stream with poison; change the used color stream; use
+   the descriptor's zero-input fallback; compare both modes to expected pixels. */
+int mtl_probe_vertex_streams(void) {
+    mtl_init();int checked=0;
+    const size_t size=16384;void *mem=NULL;if(posix_memalign(&mem,size,size)||!mem)MDIE("vertex stream probe memory");
+    memset(mem,0,size);mtl_pool_add(mem,size);
+    float positions[12]={-1,-1,0,1,3,-1,0,1,-1,3,0,1};memcpy(mem,positions,sizeof positions);
+    float colors[12]={.25,.5,.75,1,.25,.5,.75,1,.25,.5,.75,1};memcpy((uint8_t *)mem+256,colors,sizeof colors);
+    float poison[12]={1,0,1,1,1,0,1,1,1,0,1,1};memcpy((uint8_t *)mem+512,poison,sizeof poison);
+    NSError *error=nil;
+    NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\nstruct In { float4 p [[attribute(0)]]; float4 c [[attribute(3)]]; }; struct Out { float4 p [[position]]; float4 c; }; vertex Out vs(In i [[stage_in]]) { return {i.p,i.c}; } fragment float4 fs(Out i [[stage_in]]) { return i.c; }\n";
+    id<MTLLibrary> lib=[g_dev newLibraryWithSource:source options:nil error:&error];if(!lib)MDIE("vertex stream probe shader: %s",error.localizedDescription.UTF8String);
+    NvShader *vs=[NvShader new],*fs=[NvShader new];vs->fn=[lib newFunctionWithName:@"vs"];fs->fn=[lib newFunctionWithName:@"fs"];
+    vs->rf.route_b=1;vs->rf.nv=2;vs->rf.v[0].loc=0;vs->rf.v[0].nvn=0;vs->rf.v[1].loc=3;vs->rf.v[1].nvn=3;vs->io=fs->io=@{};
+    MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+    td.storageMode=MTLStorageModePrivate;td.usage=MTLTextureUsageRenderTarget;
+    id<MTLTexture> texture=[g_dev newTextureWithDescriptor:td];res_add(texture);id<MTLBuffer> rb=probe_buf(1024);
+    op_hdr end={OP_END,8};int saved=atomic_load(&g_vertex_streams_on), saved_arg=atomic_load(&g_arg_bind_cache_on);
+    for(int cache_mode=0;cache_mode<2;cache_mode++)for(int mode=0;mode<2;mode++)for(int scenario=0;scenario<3;scenario++) {
+        atomic_store(&g_arg_bind_cache_on,cache_mode);
+        g_arg_bind_cache_negative=cache_mode && getenv("TOTK_PROBE_NEGATIVE") && atoi(getenv("TOTK_PROBE_NEGATIVE"))==15;
+        atomic_store(&g_vertex_streams_on,mode);g_vertex_streams_negative=mode && getenv("TOTK_PROBE_NEGATIVE") && atoi(getenv("TOTK_PROBE_NEGATIVE"))==9;
+        mtl_sub_begin();mtl_exec((const uint8_t *)&end);
+        S.nattr=4;memset(S.attr,0,sizeof S.attr);memset(S.stream,0,sizeof S.stream);
+        S.attr[0]=(va_st){.fmt=0x2e,.stream=2};S.attr[3]=(va_st){.fmt=scenario==2?0:0x2e,.stream=scenario==1?7:5};
+        memset(S.vbuf,0,sizeof S.vbuf);
+        for(unsigned i=0;i<15;i++){S.stream[i].stride=16;S.vbuf[i]=(NVNbufferRange){.address=(uint64_t)(uintptr_t)mem+512,.size=48};}
+        S.vbuf[2].address=(uint64_t)(uintptr_t)mem;S.vbuf[scenario==1?7:5].address=(uint64_t)(uintptr_t)mem+256;
+        uint32_t formats[8]={MTLPixelFormatRGBA8Unorm};pso_key key;pso_key_fill(&key,vs,fs,formats,0,0,1,0);key.chmask=15;
+        MTLRenderPipelineDescriptor *pd=pso_desc(&key,vs,fs,nil,0);
+        id<MTLRenderPipelineState> ps=[g_dev newRenderPipelineStateWithDescriptor:pd error:&error];if(!ps)MDIE("vertex stream probe pipeline: %s",error.localizedDescription.UTF8String);
+        MTL4RenderPassDescriptor *rp=[MTL4RenderPassDescriptor new];rp.colorAttachments[0].texture=texture;rp.colorAttachments[0].loadAction=MTLLoadActionClear;rp.colorAttachments[0].storeAction=MTLStoreActionStore;
+        rp.renderTargetWidth=rp.renderTargetHeight=16;id<MTL4RenderCommandEncoder> en=enc_r_begin(rp);enc_r_pso(en,ps);enc_r_cull(en,MTLCullModeNone);
+        enc_r_viewport(en,(MTLViewport){0,0,16,16,0,1});enc_r_scissor(en,(MTLScissorRect){0,0,16,16});
+        void *mb;uint64_t off,pgpu;if(!mtl_gpu_addr((uint64_t)(uintptr_t)mem+512,48,&mb,&off,&pgpu))MDIE("vertex stream probe poison mapping");
+        for(unsigned i=0;i<15;i++)enc_r_vbuf(en,16+i,pgpu);
+        uint64_t bound=g_vertex_streams_bound;bind_vertex_streams(en,vs);
+        unsigned expected_bind=mode?(scenario==2?1:2):15;
+        if(g_vertex_streams_bound-bound!=expected_bind && !g_vertex_streams_negative)MDIE("vertex stream probe unexpected binding count");checked++;
+        uint64_t skips=g_arg_bind_skips;bind_vertex_streams(en,vs);
+        if(cache_mode && !g_arg_bind_cache_negative && g_arg_bind_skips==skips)MDIE("argument binding probe did not skip repeated addresses");checked++;
+        enc_r_draw(en,MTLPrimitiveTypeTriangle,0,3);enc_r_end(en);
+        enc_b_copy_texture_buffer(blit(),texture,0,0,MTLOriginMake(0,0,0),MTLSizeMake(16,16,1),rb,0,64,1024);mtl_sub_commit();mtl_finish();
+        for(unsigned i=0;i<1024;i++){int expected=scenario==2?0:(int[]){64,128,191,255}[i%4];if(abs((int)((uint8_t *)rb.contents)[i]-expected)>1)MDIE("vertex stream probe GPU mismatch mode%d scenario%d byte%u",mode,scenario,i);checked++;}
+    }
+    /* The two shader stages both use buffer(0), with distinct addresses. Change
+       both inside one pass, then start a new encoder using unchanged addresses. */
+    NSString *arg_source=@"#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; float4 c; }; vertex V va(uint i [[vertex_id]], constant float4 &c [[buffer(0)]]) { float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)};return {float4(p[i],0,1),c}; } fragment float4 fa(V i [[stage_in]], constant float4 &c [[buffer(0)]]) { return float4(i.c.r,c.g,i.c.b,1); }\n";
+    id<MTLLibrary> arg_lib=[g_dev newLibraryWithSource:arg_source options:nil error:&error];if(!arg_lib)MDIE("argument binding probe shader: %s",error.localizedDescription.UTF8String);
+    MTLRenderPipelineDescriptor *arg_pd=[MTLRenderPipelineDescriptor new];arg_pd.vertexFunction=[arg_lib newFunctionWithName:@"va"];arg_pd.fragmentFunction=[arg_lib newFunctionWithName:@"fa"];arg_pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> arg_ps=[g_dev newRenderPipelineStateWithDescriptor:arg_pd error:&error];if(!arg_ps)MDIE("argument binding probe pipeline: %s",error.localizedDescription.UTF8String);
+    id<MTLBuffer> arg_data=probe_buf(64);float arg_colors[16]={.25,0,.75,1,0,.5,0,1,.75,0,.25,1,0,.25,0,1};memcpy(arg_data.contents,arg_colors,sizeof arg_colors);
+    g_arg_bind_cache_negative=0;
+    for(int cache_mode=0;cache_mode<2;cache_mode++) {
+        atomic_store(&g_arg_bind_cache_on,cache_mode);mtl_sub_begin();mtl_exec((const uint8_t *)&end);
+        for(int pass=0;pass<2;pass++) {
+            MTL4RenderPassDescriptor *rp=[MTL4RenderPassDescriptor new];rp.colorAttachments[0].texture=texture;rp.colorAttachments[0].loadAction=pass?MTLLoadActionLoad:MTLLoadActionClear;rp.colorAttachments[0].storeAction=MTLStoreActionStore;rp.renderTargetWidth=rp.renderTargetHeight=16;
+            id<MTL4RenderCommandEncoder> en=enc_r_begin(rp);enc_r_pso(en,arg_ps);enc_r_cull(en,MTLCullModeNone);enc_r_viewport(en,(MTLViewport){0,0,16,16,0,1});
+            for(int side=pass?1:0;side<2;side++) {
+                enc_r_scissor(en,(MTLScissorRect){side?8:0,0,8,16});uint64_t sets=g_arg_bind_sets,skips=g_arg_bind_skips;
+                for(int repeat=0;repeat<2;repeat++) {
+                    enc_r_args(en,MTLRenderStageVertex,arg_data.gpuAddress+side*32,0);
+                    enc_r_args(en,MTLRenderStageFragment,arg_data.gpuAddress+side*32+16,0);
+                }
+                if(g_arg_bind_sets-sets!=(cache_mode?2:4) || g_arg_bind_skips-skips!=(cache_mode?2:0))MDIE("argument binding probe stage/reset count mismatch");checked++;
+                enc_r_draw(en,MTLPrimitiveTypeTriangle,0,3);
+            }
+            enc_r_end(en);
+        }
+        enc_b_copy_texture_buffer(blit(),texture,0,0,MTLOriginMake(0,0,0),MTLSizeMake(16,16,1),rb,0,64,1024);mtl_sub_commit();mtl_finish();
+        for(unsigned i=0;i<1024;i++){int right=(i/4)%16>=8;int expected=right?(int[]){191,64,64,255}[i%4]:(int[]){64,128,191,255}[i%4];if(abs((int)((uint8_t *)rb.contents)[i]-expected)>1)MDIE("argument binding probe stage GPU mismatch mode%d byte%u",cache_mode,i);checked++;}
+    }
+    if (rs_enabled() && !g_rs_passes) MDIE("render stream probe never exercised the worker; use threshold 1");
+    if (rs_enabled()) MLOG("render stream probe: %llu passes, %llu packets completed", (unsigned long long)g_rs_passes, (unsigned long long)g_rs_packets);
+    g_vertex_streams_negative=0;atomic_store(&g_vertex_streams_on,saved);atomic_store(&g_arg_bind_cache_on,saved_arg);memset(&S.vbuf,0,sizeof S.vbuf);mtl_pool_del(mem);res_remove(texture);res_remove(rb);res_remove(arg_data);free(mem);return checked;
+}
+
+/* Exercise production state_op + encode_args on real GPU draws. Distinct shader
+   objects alternate with unchanged bindings, then UBO/storage/registry/serial
+   changes invalidate them. Separate submissions/passes and snapshot retirement
+   must also invalidate. Negative 18 ignores binding generations, 19 snapshots. */
+int mtl_probe_arg_epoch(void) {
+    mtl_init(); int checked = 0;
+    const char *ne = getenv("TOTK_PROBE_NEGATIVE"); int negative = ne ? atoi(ne) : 0;
+    const size_t size = 16384; void *mem = NULL;
+    if (posix_memalign(&mem, size, size) || !mem) MDIE("argument epoch probe memory");
+    memset(mem, 0, size); mtl_pool_add(mem, size);
+    const float colors[8] = {.25,.5,.75,1, .75,.25,.5,1};
+    memcpy(mem, colors, sizeof colors);
+    NSError *error = nil;
+    NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\nstruct A { constant float4 *c [[id(0)]]; constant uint *d [[id(1)]]; }; vertex float4 vs(uint i [[vertex_id]]) { float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)};return float4(p[i],0,1); } fragment float4 fa(constant A &a [[buffer(0)]]) { return float4(a.c->rgb,a.d[324]==0x1234u?1.0:0.0); } fragment float4 fb(constant A &a [[buffer(0)]]) { return float4(a.c->rgb,a.d[324]==0x1234u?1.0:0.0); }\n";
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:source options:nil error:&error];
+    if (!lib) MDIE("argument epoch probe shader: %s", error.localizedDescription.UTF8String);
+    NvShader *shaders[2]; id<MTLRenderPipelineState> pipelines[2]; prog_t programs[2] = {0};
+    for (int i = 0; i < 2; i++) {
+        NvShader *sh = [NvShader new]; shaders[i] = sh; sh->fn = [lib newFunctionWithName:i ? @"fb" : @"fa"]; sh->stage = 1;
+        snprintf(sh->key, sizeof sh->key, "probe-arg-epoch-%d", i);
+        sh->rf.nb = 2; sh->rf.b[0] = (nvn_rbind){.kind=NVN_RB_CBUF,.aid=0,.reg=0};
+        sh->rf.b[1] = (nvn_rbind){.kind=NVN_RB_DRV0,.aid=1}; sh->rf.drv_read[0] = 1;
+        sh->ae = [sh->fn newArgumentEncoderWithBufferIndex:0]; sh->arg_len = sh->ae.encodedLength;
+        if (sh->arg_len != 16) MDIE("argument epoch probe layout");
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new]; pd.vertexFunction = [lib newFunctionWithName:@"vs"]; pd.fragmentFunction = sh->fn;
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pipelines[i] = [g_dev newRenderPipelineStateWithDescriptor:pd error:&error];
+        if (!pipelines[i]) MDIE("argument epoch probe pipeline: %s", error.localizedDescription.UTF8String);
+    }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:32 height:8 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> texture = [g_dev newTextureWithDescriptor:td]; res_add(texture); id<MTLBuffer> rb = probe_buf(2048);
+    op_hdr end = {OP_END,8};
+    for (int mode = 0; mode < 3; mode++) {
+        atomic_store(&g_arg_epoch_on, mode != 0); atomic_store(&g_arg_epoch_check, mode == 2);
+        g_arg_epoch_negative = mode && negative == 18;
+        for (int submission = 0; submission < 2; submission++) {
+            mtl_sub_begin(); mtl_exec((const uint8_t *)&end);
+            for (int pass = 0; pass < 2; pass++) {
+                g_pass.serial++; args_dirty_all();
+                p_bind_buf u = {1,0,(uint64_t)(uintptr_t)mem,16}, storage = {1,0,0x1234,16};
+                state_op(OP_BIND_UBO, &u); state_op(OP_BIND_SSBO, &storage);
+                MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new]; rp.colorAttachments[0].texture = texture;
+                rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                rp.renderTargetWidth = 32; rp.renderTargetHeight = 8;
+                id<MTL4RenderCommandEncoder> en = enc_r_begin(rp); enc_r_cull(en,MTLCullModeNone); enc_r_viewport(en,(MTLViewport){0,0,32,8,0,1});
+                for (int stripe = 0; stripe < 16; stripe++) {
+                    int shader = stripe == 1 || stripe == 4 ? 1 : 0;
+                    p_bind_program program = {&programs[shader], 0x1f}; state_op(OP_BIND_PROGRAM, &program);
+                    if (stripe == 3) { u.addr += 16; state_op(OP_BIND_UBO, &u); }
+                    if (stripe == 6) args_dirty_all();
+                    if (stripe == 7) g_reg_gen++;
+                    if (stripe == 8) ser_bump(0);
+                    if (stripe == 9 || stripe == 10) { storage.addr = stripe == 9 ? 0x5678 : 0x1234; state_op(OP_BIND_SSBO, &storage); }
+                    if (stripe == 11) state_op(OP_BIND_SSBO, &storage); // identical binding must keep the epoch
+                    uint64_t encodes = g_stat_args_enc, extra = g_arg_epoch_extra, hits = g_arg_epoch_hits;
+                    enc_r_pso(en, pipelines[shader]); enc_r_scissor(en,(MTLScissorRect){stripe*2,0,2,8});
+                    encode_args((id<MTLCommandEncoder>)en, shaders[shader], 1, 0); enc_r_draw(en,MTLPrimitiveTypeTriangle,0,3);
+                    if (!negative && mode && (stripe == 2 || stripe == 5) && g_arg_epoch_extra != extra+1) MDIE("argument epoch probe did not reuse across programs");
+                    if (!negative && mode && stripe >= 3 && stripe <= 10 && stripe != 5 && g_stat_args_enc != encodes+1) MDIE("argument epoch probe failed to rebuild stripe %d", stripe);
+                    if (!negative && mode && stripe == 11 && g_arg_epoch_hits != hits+1) MDIE("argument epoch probe rebuilt identical binding");
+                    checked++;
+                }
+                enc_r_end(en);
+                enc_b_copy_texture_buffer(blit(),texture,0,0,MTLOriginMake(0,0,0),MTLSizeMake(32,8,1),rb,pass*1024,128,1024);
+            }
+            mtl_sub_commit(); mtl_finish();
+            for (int byte = 0; byte < 2048; byte++) {
+                int stripe = (byte/4)%32/2, channel = byte%4;
+                int want = stripe < 3 ? (int[]){64,128,191,255}[channel] : (int[]){191,64,128,255}[channel];
+                if (stripe == 9 && channel == 3) want = 0;
+                if (abs((int)((uint8_t *)rb.contents)[byte]-want)>1) MDIE("argument epoch probe GPU mismatch mode %d stripe %d byte %d",mode,stripe,byte);
+                checked++;
+            }
+        }
+        // A real captured uniform is invalidated while a cached shader block still exists.
+        memcpy(mem,colors,16); mtl_sub_begin(); mtl_exec((const uint8_t *)&end);
+        p_bind_buf u = {1,0,(uint64_t)(uintptr_t)mem,16}, storage = {1,0,0x1234,16};
+        uint8_t commands[128]; uint8_t *w = lp_rec(commands,OP_BIND_UBO,&u,sizeof u); lp_end(w);
+        uint64_t handle = (uint64_t)(uintptr_t)commands; mtl_sub_snapshot_ubos(&handle,1);
+        if (!usnap_find(u.addr,16)) MDIE("argument epoch probe missing snapshot");
+        memcpy(mem,colors+4,16); state_op(OP_BIND_UBO,&u); state_op(OP_BIND_SSBO,&storage); args_dirty_all(); g_pass.serial++;
+        MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new]; rp.colorAttachments[0].texture = texture;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rp.renderTargetWidth = 32; rp.renderTargetHeight = 8;
+        id<MTL4RenderCommandEncoder> en = enc_r_begin(rp); enc_r_cull(en,MTLCullModeNone); enc_r_viewport(en,(MTLViewport){0,0,32,8,0,1});
+        for (int stripe = 0; stripe < 4; stripe++) {
+            int shader = stripe == 1 ? 1 : 0;
+            p_bind_program program = {&programs[shader],0x1f}; state_op(OP_BIND_PROGRAM,&program);
+            if (stripe == 2) usnap_drop(u.addr,16);
+            if (mode && negative == 19 && stripe == 2) shaders[0]->ab_epoch.snapshot_drops = g_usnap_drops;
+            enc_r_pso(en,pipelines[shader]); enc_r_scissor(en,(MTLScissorRect){stripe*8,0,8,8});
+            encode_args((id<MTLCommandEncoder>)en,shaders[shader],1,0); enc_r_draw(en,MTLPrimitiveTypeTriangle,0,3);
+        }
+        enc_r_end(en); enc_b_copy_texture_buffer(blit(),texture,0,0,MTLOriginMake(0,0,0),MTLSizeMake(32,8,1),rb,0,128,1024); mtl_sub_commit(); mtl_finish();
+        for (int byte = 0; byte < 1024; byte++) {
+            int stripe = (byte/4)%32/8, channel = byte%4;
+            int want = stripe < 2 ? (int[]){64,128,191,255}[channel] : (int[]){191,64,128,255}[channel];
+            if (abs((int)((uint8_t *)rb.contents)[byte]-want)>1) MDIE("argument epoch snapshot GPU mismatch mode %d stripe %d byte %d",mode,stripe,byte);
+            checked++;
+        }
+        memcpy(mem,colors,sizeof colors);
+    }
+    if (!g_arg_epoch_extra || !g_arg_epoch_verified) MDIE("argument epoch probe missed reuse/check paths");
+    NvShader *unsafe = [NvShader new]; unsafe->rf.nb=1; unsafe->rf.b[0].kind=NVN_RB_SBUFU;
+    if (arg_epoch_safe(unsafe)) MDIE("argument epoch accepted indirect storage"); checked++;
+    unsafe=[NvShader new]; unsafe->rf.nb=1; unsafe->rf.b[0].kind=NVN_RB_SBUFP;unsafe->rf.b[0].rw=1;
+    if (arg_epoch_safe(unsafe)) MDIE("argument epoch accepted writable storage"); checked++;
+    MLOG("argument epoch probe: %llu extra reuses, %llu shadow comparisons",(unsigned long long)g_arg_epoch_extra,(unsigned long long)g_arg_epoch_verified);
+    g_arg_epoch_negative=0; atomic_store(&g_arg_epoch_on,0);atomic_store(&g_arg_epoch_check,0);
+    memset(&S,0,sizeof S);args_dirty_all();mtl_pool_del(mem);res_remove(texture);res_remove(rb);free(mem);return checked;
+}
+
+#include "nvn_tex_slots_probe.h"
+#include "nvn_copy_alias_probe.h"
+
+#include "nvn_pool_retire_probe.h"
+#include "nvn_cube_group_probe.h"
+#else
 /* Render through the same descriptor and stream-binding helper as draw_inner.
    Populate every unused stream with poison; change the used color stream; use
    the descriptor's absent-input fallback (a float input reads (0, 0, 0, 1), an integer one zeros);
@@ -44353,6 +44784,7 @@ int mtl_probe_arg_epoch(void) {
 
 #include "nvn_pool_retire_probe.h"
 #include "nvn_cube_group_probe.h"
+#endif
 #elif defined(GAME_TOMODACHI)
     /* Full-game runs submitted GPU work and kernel-panicked macOS four times (IOGPUFamily, identical registers), so the game
        never submits unless TOTK_GPU_ALLOW_SUBMIT=1. Standalone probes (no game) keep submitting: they set TOTK_PROBE_GPU. */
@@ -45207,7 +45639,7 @@ static void up_owner_check(const char *where) {
     char name[64] = ""; pthread_getname_np(pthread_self(), name, sizeof name);
     MLOG("【红】上传批只属于提交线程：%s 在线程「%s」上被调用", where, name);
     void *bt[32]; int n = backtrace(bt, 32); backtrace_symbols_fd(bt, n, 2);
-    abort();
+    mng_abort("exit-upload-thread", "an upload batch was used off the submit thread: %s, on thread \"%s\"", where, name);
 }
 // 回放 / 上传批之外另建命令缓冲一律经它。提交线程上：先冲刷本批上传，保证随后读写这些贴图的命令排在上传之后；
 // 别的线程（出图线程等）另建命令缓冲不碰批：它们不读写本批上传的贴图；需要这些贴图的命令都在本次回放提交之后（批在其前冲刷）
@@ -49400,6 +49832,16 @@ void mtl_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty;
     uint64_t indexed_serial, used; int view_prev, view_next; uint8_t view_pkg, dead_pending; } treg_t;   // used (TOTK): last submission that resolved this id
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -49436,7 +49878,9 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; stati
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* TOTK: the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -49452,8 +49896,12 @@ void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX;
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     g_reg_gen++;
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
@@ -59158,7 +59606,7 @@ static void up_owner_check(const char *where) {
     char name[64] = ""; pthread_getname_np(pthread_self(), name, sizeof name);
     MLOG("【红】上传批只属于提交线程：%s 在线程「%s」上被调用", where, name);
     void *bt[32]; int n = backtrace(bt, 32); backtrace_symbols_fd(bt, n, 2);
-    abort();
+    mng_abort("exit-upload-thread", "an upload batch was used off the submit thread: %s, on thread \"%s\"", where, name);
 }
 // 回放 / 上传批之外另建命令缓冲一律经它。提交线程上：先冲刷本批上传，保证随后读写这些贴图的命令排在上传之后；
 // 别的线程（出图线程等）另建命令缓冲不碰批：它们不读写本批上传的贴图；需要这些贴图的命令都在本次回放提交之后（批在其前冲刷）
@@ -63368,6 +63816,16 @@ void mtl_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty;
     uint64_t indexed_serial, used; int view_prev, view_next; uint8_t view_pkg, dead_pending; } treg_t;   // used (TOTK): last submission that resolved this id
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -63404,7 +63862,9 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; stati
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* TOTK: the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -63437,8 +63897,12 @@ static _Atomic int g_border_custom_any;   // set once such a sampler is register
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX;
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     g_reg_gen++;
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
@@ -73063,15 +73527,22 @@ void mtl_pool_add(const void *mem, uint64_t size) {
     id<MTLBuffer> buf = [g_dev newBufferWithBytesNoCopy:(void *)a length:b - a options:MTLResourceStorageModeShared deallocator:nil];
     /* TOTK (2026-10-24, crash at boot 12:36): Metal refused the zero-copy buffer while pipelining had pages of the range
        write-protected (a guest thread was faulting on one at the same moment). Retry with the tracked pages writable for
-       the call (nvn_dirty_gpu_write_begin / _end restore them), then a few more times before giving up. */
-    for (int k = 0; !buf && k < 8; k++) {
+       the call (nvn_dirty_gpu_write_begin / _end restore them), then a few more times before giving up.
+       A pool longer than the device's maxBufferLength never gets one (an M6 with 16 GiB: 8.88 GiB; exactly that length
+       made a buffer, 64 KiB more none), so it is not retried, and the failure says this Mac's limits: four reports of
+       Tears of the Kingdom NS2 on an 8 GB M1 (2026-12-14) ended at a 4.4 GiB pool and said only its size. */
+    int too_long = !buf && b - a > g_dev.maxBufferLength;
+    for (int k = 0; !buf && !too_long && k < 8; k++) {
         void *tok = nvn_dirty_tracked((void *)a, b - a) ? nvn_dirty_gpu_write_begin((void *)a, b - a) : NULL;
         buf = [g_dev newBufferWithBytesNoCopy:(void *)a length:b - a options:MTLResourceStorageModeShared deallocator:nil];
         nvn_dirty_gpu_write_end(tok);
         MLOG("【红】内存池 %p+%#llx 零拷贝缓冲第 %d 次重试%s（保护页 %s）", mem, (unsigned long long)size, k + 1, buf ? "成功" : "失败", tok ? "临时解开" : "无");
         if (!buf) usleep(2000 << k);
     }
-    if (!buf) MDIE("内存池 %p+%#llx 建零拷贝缓冲失败", mem, (unsigned long long)size);
+    if (!buf) MDIE("内存池 %p+%#llx 建零拷贝缓冲失败：%s（这台 Mac：Metal 单个缓冲最多 %llu MiB，推荐工作集 %llu MiB，已分配 %llu MiB，内存 %llu MiB）",
+                   mem, (unsigned long long)size, too_long ? "比 Metal 单个缓冲的上限还长" : "重试 8 次仍被拒绝",
+                   (unsigned long long)(g_dev.maxBufferLength >> 20), (unsigned long long)(g_dev.recommendedMaxWorkingSetSize >> 20),
+                   (unsigned long long)(g_dev.currentAllocatedSize >> 20), (unsigned long long)(NSProcessInfo.processInfo.physicalMemory >> 20));
     pthread_mutex_lock(&g_mu);
     if (pidx_overlaps(&g_pools, lo, hi)) { static int said; if (said++ < 8) MLOG("memory pool %p+%#llx overlaps a registered pool (%d live)", mem, (unsigned long long)size, g_pools.n); }
     pidx_ent ent = {lo, hi, a, (__bridge void *)buf, buf.gpuAddress, mem, 0};
@@ -73401,7 +73872,7 @@ static void up_owner_check(const char *where) {
     char name[64] = ""; pthread_getname_np(pthread_self(), name, sizeof name);
     MLOG("【红】上传批只属于提交线程：%s 在线程「%s」上被调用", where, name);
     void *bt[32]; int n = backtrace(bt, 32); backtrace_symbols_fd(bt, n, 2);
-    abort();
+    mng_abort("exit-upload-thread", "an upload batch was used off the submit thread: %s, on thread \"%s\"", where, name);
 }
 // 回放 / 上传批之外另建命令缓冲一律经它。提交线程上：先冲刷本批上传，保证随后读写这些贴图的命令排在上传之后；
 // 别的线程（出图线程等）另建命令缓冲不碰批：它们不读写本批上传的贴图；需要这些贴图的命令都在本次回放提交之后（批在其前冲刷）
@@ -77826,7 +78297,7 @@ static void variant_record(NSData *raw) {
     NSString *dir = [totk_rt_dir() stringByAppendingPathComponent:@"variants"], *path = [dir stringByAppendingFormat:@"/%s.metal", hex];
     if ([NSFileManager.defaultManager fileExistsAtPath:path]) return;
     [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    if (![raw writeToFile:path atomically:YES]) { static int said; if (!said++) MLOG("【红】补丁变体的源码存不下：%s", path.UTF8String); }
+    if (!dm_write_file(raw, path)) { static int said; if (!said++) MLOG("【红】补丁变体的源码存不下：%s：%s", path.UTF8String, dm_file_why()); }
 }
 #endif
 static id<MTLLibrary> variant_library(NSString *src, NSError **err) {
@@ -78247,6 +78718,16 @@ typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view
 /* TOTK: view_tt / view_parent: textureType and parentTexture of view, read once when it is stored (a Metal texture never
    changes either). view_parent is only compared, never messaged; the view retains its parent while it is stored. */
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -78283,7 +78764,9 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; stati
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* TOTK: the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -78316,8 +78799,12 @@ static _Atomic int g_border_custom_any;   // set once such a sampler is register
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX;
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     g_reg_gen++;
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
@@ -90880,7 +91367,7 @@ static void up_owner_check(const char *where) {
     char name[64] = ""; pthread_getname_np(pthread_self(), name, sizeof name);
     MLOG("【红】上传批只属于提交线程：%s 在线程「%s」上被调用", where, name);
     void *bt[32]; int n = backtrace(bt, 32); backtrace_symbols_fd(bt, n, 2);
-    abort();
+    mng_abort("exit-upload-thread", "an upload batch was used off the submit thread: %s, on thread \"%s\"", where, name);
 }
 // 回放 / 上传批之外另建命令缓冲一律经它。提交线程上：先冲刷本批上传，保证随后读写这些贴图的命令排在上传之后；
 // 别的线程（出图线程等）另建命令缓冲不碰批：它们不读写本批上传的贴图；需要这些贴图的命令都在本次回放提交之后（批在其前冲刷）
@@ -95200,6 +95687,16 @@ void mtl_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty;
     uint64_t indexed_serial, used; int view_prev, view_next; uint8_t view_pkg, dead_pending; } treg_t;   // used (TOTK): last submission that resolved this id
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -95236,7 +95733,9 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; stati
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* TOTK: the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -95269,8 +95768,12 @@ static _Atomic int g_border_custom_any;   // set once such a sampler is register
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX;
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     g_reg_gen++;
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
@@ -105412,7 +105915,7 @@ static void up_owner_check(const char *where) {
     char name[64] = ""; pthread_getname_np(pthread_self(), name, sizeof name);
     MLOG("【红】上传批只属于提交线程：%s 在线程「%s」上被调用", where, name);
     void *bt[32]; int n = backtrace(bt, 32); backtrace_symbols_fd(bt, n, 2);
-    abort();
+    mng_abort("exit-upload-thread", "an upload batch was used off the submit thread: %s, on thread \"%s\"", where, name);
 }
 // 回放 / 上传批之外另建命令缓冲一律经它。提交线程上：先冲刷本批上传，保证随后读写这些贴图的命令排在上传之后；
 // 别的线程（出图线程等）另建命令缓冲不碰批：它们不读写本批上传的贴图；需要这些贴图的命令都在本次回放提交之后（批在其前冲刷）
@@ -109784,6 +110287,16 @@ void mtl_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty;
     uint64_t indexed_serial, used; int view_prev, view_next; uint8_t view_pkg, dead_pending; } treg_t;   // used (TOTK): last submission that resolved this id
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -109820,7 +110333,9 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; stati
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* TOTK: the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -109853,8 +110368,12 @@ static _Atomic int g_border_custom_any;   // set once such a sampler is register
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX;
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     g_reg_gen++;
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
@@ -120774,7 +121293,7 @@ static void up_owner_check(const char *where) {
     char name[64] = ""; pthread_getname_np(pthread_self(), name, sizeof name);
     MLOG("【红】上传批只属于提交线程：%s 在线程「%s」上被调用", where, name);
     void *bt[32]; int n = backtrace(bt, 32); backtrace_symbols_fd(bt, n, 2);
-    abort();
+    mng_abort("exit-upload-thread", "an upload batch was used off the submit thread: %s, on thread \"%s\"", where, name);
 }
 // 回放 / 上传批之外另建命令缓冲一律经它。提交线程上：先冲刷本批上传，保证随后读写这些贴图的命令排在上传之后；
 // 别的线程（出图线程等）另建命令缓冲不碰批：它们不读写本批上传的贴图；需要这些贴图的命令都在本次回放提交之后（批在其前冲刷）
@@ -125275,6 +125794,16 @@ void mtl_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty;
     uint64_t indexed_serial, used; int view_prev, view_next; uint8_t view_pkg, dead_pending; } treg_t;   // used : last submission that resolved this id
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -125311,7 +125840,9 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; stati
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -125344,8 +125875,12 @@ static _Atomic int g_border_custom_any;   // set once such a sampler is register
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX;
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     g_reg_gen++;
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
@@ -136005,7 +136540,7 @@ static void up_owner_check(const char *where) {
     char name[64] = ""; pthread_getname_np(pthread_self(), name, sizeof name);
     MLOG("【红】上传批只属于提交线程：%s 在线程「%s」上被调用", where, name);
     void *bt[32]; int n = backtrace(bt, 32); backtrace_symbols_fd(bt, n, 2);
-    abort();
+    mng_abort("exit-upload-thread", "an upload batch was used off the submit thread: %s, on thread \"%s\"", where, name);
 }
 // 回放 / 上传批之外另建命令缓冲一律经它。提交线程上：先冲刷本批上传，保证随后读写这些贴图的命令排在上传之后；
 // 别的线程（出图线程等）另建命令缓冲不碰批：它们不读写本批上传的贴图；需要这些贴图的命令都在本次回放提交之后（批在其前冲刷）
@@ -140109,7 +140644,7 @@ int mtl_msl_rewrite_tool(const char *folder) {
         NSString *out = [stage isEqual:@"vs"] ? msl_init_vertex_outputs(src) : msl_zero_unwritten_colors(src);
         if ([out isEqualToString:src]) continue;
         [fm removeItemAtPath:path error:nil];   // a clone of the seed's file: replaced, never written through
-        if (![out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]) { fprintf(stderr, "msl-rewrite: cannot write %s\n", path.UTF8String); return 1; }
+        if (!dm_write_file([out dataUsingEncoding:NSUTF8StringEncoding], path)) { fprintf(stderr, "msl-rewrite: cannot write %s: %s\n", path.UTF8String, dm_file_why()); return 1; }
         changed++;
     }
     printf("{\"shaders\": %u, \"changed\": %u}\n", seen, changed);
@@ -140401,6 +140936,16 @@ void mtl_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty;
     uint64_t indexed_serial, used; int view_prev, view_next; uint8_t view_pkg, dead_pending; } treg_t;   // used (TOTK): last submission that resolved this id
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -140437,7 +140982,9 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; stati
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* TOTK: the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -140470,8 +141017,12 @@ static _Atomic int g_border_custom_any;   // set once such a sampler is register
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX;
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     g_reg_gen++;
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
@@ -150976,7 +151527,7 @@ static void up_owner_check(const char *where) {
     char name[64] = ""; pthread_getname_np(pthread_self(), name, sizeof name);
     MLOG("【红】上传批只属于提交线程：%s 在线程「%s」上被调用", where, name);
     void *bt[32]; int n = backtrace(bt, 32); backtrace_symbols_fd(bt, n, 2);
-    abort();
+    mng_abort("exit-upload-thread", "an upload batch was used off the submit thread: %s, on thread \"%s\"", where, name);
 }
 // 回放 / 上传批之外另建命令缓冲一律经它。提交线程上：先冲刷本批上传，保证随后读写这些贴图的命令排在上传之后；
 // 别的线程（出图线程等）另建命令缓冲不碰批：它们不读写本批上传的贴图；需要这些贴图的命令都在本次回放提交之后（批在其前冲刷）
@@ -155054,7 +155605,7 @@ static void variant_record(NSData *raw) {
     NSString *dir = [totk_rt_dir() stringByAppendingPathComponent:@"variants"], *path = [dir stringByAppendingFormat:@"/%s.metal", hex];
     if ([NSFileManager.defaultManager fileExistsAtPath:path]) return;
     [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    if (![raw writeToFile:path atomically:YES]) { static int said; if (!said++) MLOG("【红】补丁变体的源码存不下：%s", path.UTF8String); }
+    if (!dm_write_file(raw, path)) { static int said; if (!said++) MLOG("【红】补丁变体的源码存不下：%s：%s", path.UTF8String, dm_file_why()); }
 }
 #endif
 static id<MTLLibrary> variant_library(NSString *src, NSError **err) {
@@ -155471,6 +156022,16 @@ void mtl_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty;
     uint64_t indexed_serial, used; int view_prev, view_next; uint8_t view_pkg, dead_pending; } treg_t;   // used (TOTK): last submission that resolved this id
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -155507,7 +156068,9 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; stati
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* TOTK: the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -155540,8 +156103,12 @@ static _Atomic int g_border_custom_any;   // set once such a sampler is register
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX;
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     g_reg_gen++;
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
@@ -166933,7 +167500,7 @@ static void up_owner_check(const char *where) {
     char name[64] = ""; pthread_getname_np(pthread_self(), name, sizeof name);
     MLOG("【红】上传批只属于提交线程：%s 在线程「%s」上被调用", where, name);
     void *bt[32]; int n = backtrace(bt, 32); backtrace_symbols_fd(bt, n, 2);
-    abort();
+    mng_abort("exit-upload-thread", "an upload batch was used off the submit thread: %s, on thread \"%s\"", where, name);
 }
 // 回放 / 上传批之外另建命令缓冲一律经它。提交线程上：先冲刷本批上传，保证随后读写这些贴图的命令排在上传之后；
 // 别的线程（出图线程等）另建命令缓冲不碰批：它们不读写本批上传的贴图；需要这些贴图的命令都在本次回放提交之后（批在其前冲刷）
@@ -171022,7 +171589,7 @@ static void variant_record(NSData *raw) {
     NSString *dir = [totk_rt_dir() stringByAppendingPathComponent:@"variants"], *path = [dir stringByAppendingFormat:@"/%s.metal", hex];
     if ([NSFileManager.defaultManager fileExistsAtPath:path]) return;
     [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    if (![raw writeToFile:path atomically:YES]) { static int said; if (!said++) MLOG("【红】补丁变体的源码存不下：%s", path.UTF8String); }
+    if (!dm_write_file(raw, path)) { static int said; if (!said++) MLOG("【红】补丁变体的源码存不下：%s：%s", path.UTF8String, dm_file_why()); }
 }
 #endif
 static id<MTLLibrary> variant_library(NSString *src, NSError **err) {
@@ -171439,6 +172006,16 @@ void mtl_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty;
     uint64_t indexed_serial, used; int view_prev, view_next; uint8_t view_pkg, dead_pending; } treg_t;   // used (TOTK): last submission that resolved this id
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -171475,7 +172052,9 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; stati
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* TOTK: the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -171508,8 +172087,12 @@ static _Atomic int g_border_custom_any;   // set once such a sampler is register
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX;
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     g_reg_gen++;
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
@@ -177459,7 +178042,7 @@ frz_plain:;
           if (memcmp(l, c, sizeof c) && m++ < 400) MLOG("[drs] F%llu final copy viewport %.0f,%.0f %.0fx%.0f (has_vp %d, game %g,%g %gx%g) target %lux%lu",
               (unsigned long long)atomic_load(&g_cur_frame), vx, vy, vw, vh, S.has_vp, S.vp[0][0], S.vp[0][1], S.vp[0][2], S.vp[0][3], (unsigned long)tw, (unsigned long)th);
           memcpy(l, c, sizeof c); } }
-    { if (atomic_load(&g_origin_ll)) { vy += vh; vh = -vh; } uint32_t sw; memcpy(&sw, S.vp_sw[0], 4); if (sw == 0x100) { vy += vh; vh = -vh; } else if (sw) { MLOG("unsupported viewport swizzle"); abort(); } }
+    { if (atomic_load(&g_origin_ll)) { vy += vh; vh = -vh; } uint32_t sw; memcpy(&sw, S.vp_sw[0], 4); if (sw == 0x100) { vy += vh; vh = -vh; } else if (sw) { MLOG("unsupported viewport swizzle"); mng_abort("exit-vp-swizzle", "an unsupported viewport swizzle %#x", sw); } }
     if (S.has_vp) enc_r_viewport(en, (MTLViewport){vx + jx, vy + jy, vw, vh, S.dr[0], S.dr[1]});
     else enc_r_viewport(en, (MTLViewport){vx + jx, vy + jy, vw, vh, 0, 1});
     MTLScissorRect sc = {0, 0, tw, th};
@@ -183242,7 +183825,7 @@ static void up_owner_check(const char *where) {
     char name[64] = ""; pthread_getname_np(pthread_self(), name, sizeof name);
     MLOG("【红】上传批只属于提交线程：%s 在线程「%s」上被调用", where, name);
     void *bt[32]; int n = backtrace(bt, 32); backtrace_symbols_fd(bt, n, 2);
-    abort();
+    mng_abort("exit-upload-thread", "an upload batch was used off the submit thread: %s, on thread \"%s\"", where, name);
 }
 // 回放 / 上传批之外另建命令缓冲一律经它。提交线程上：先冲刷本批上传，保证随后读写这些贴图的命令排在上传之后；
 // 别的线程（出图线程等）另建命令缓冲不碰批：它们不读写本批上传的贴图；需要这些贴图的命令都在本次回放提交之后（批在其前冲刷）
@@ -187553,6 +188136,16 @@ void mtl_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty;
     uint64_t indexed_serial, used; int view_prev, view_next; uint8_t view_pkg, dead_pending; } treg_t;   // used (TOTK): last submission that resolved this id
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -187589,7 +188182,9 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; stati
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* TOTK: the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -187622,8 +188217,12 @@ static _Atomic int g_border_custom_any;   // set once such a sampler is register
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX;
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     g_reg_gen++;
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
@@ -200062,6 +200661,16 @@ void mtl_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty;
     uint64_t indexed_serial, used; int view_prev, view_next; uint8_t view_pkg, dead_pending; } treg_t;   // used (TOTK): last submission that resolved this id
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -200098,7 +200707,9 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; stati
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* TOTK: the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -200131,8 +200742,12 @@ static _Atomic int g_border_custom_any;   // set once such a sampler is register
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX;
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     g_reg_gen++;
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
@@ -212678,6 +213293,16 @@ void mtl_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty;
     uint64_t indexed_serial, used; int view_prev, view_next; uint8_t view_pkg, dead_pending; } treg_t;   // used (TOTK): last submission that resolved this id
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -212714,7 +213339,9 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; stati
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* TOTK: the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -212747,8 +213374,12 @@ static _Atomic int g_border_custom_any;   // set once such a sampler is register
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX;
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     g_reg_gen++;
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
@@ -225175,6 +225806,16 @@ void mtl_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty;
     uint64_t indexed_serial, used; int view_prev, view_next; uint8_t view_pkg, dead_pending; } treg_t;   // used (TOTK): last submission that resolved this id
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -225211,7 +225852,9 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; stati
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* TOTK: the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -225244,8 +225887,12 @@ static _Atomic int g_border_custom_any;   // set once such a sampler is register
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX;
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     g_reg_gen++;
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
@@ -232458,6 +233105,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
             res_remove(buf); }]; }
     if (game_buf) { void (^g)(CGImageRef) = grab_game; id<MTLBuffer> buf = game_buf; size_t w = game_w, h = game_h; int flip = origin_ll();
         int bgra = src.pixelFormat == MTLPixelFormatBGRA8Unorm || src.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;   // 字节序同 shot_body | the byte order as shot_body
+        double shown_as = runtime_aspect_now ? runtime_aspect_now() : 0;   // the ratio this present shows the frame in (nvn_capture_give)
         [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
             CGImageRef img = NULL; CGContextRef ctx = NULL; CGColorSpaceRef cs = NULL;
             if (!f.error) {
@@ -232470,7 +233118,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
                 CGBitmapInfo bi = bgra ? (kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little) : (CGBitmapInfo)kCGImageAlphaNoneSkipLast;
                 ctx = CGBitmapContextCreate(buf.contents, w, h, 8, w * 4, cs, bi);
                 img = ctx ? CGBitmapContextCreateImage(ctx) : NULL; }
-            g(img);
+            nvn_capture_give(img, shown_as, g);
             if (img) CGImageRelease(img); if (ctx) CGContextRelease(ctx); if (cs) CGColorSpaceRelease(cs);
             res_remove(buf); }]; }
     if (grab_buf) { void (^g)(CGImageRef) = grab; void (^gg)(CGImageRef) = grab_game && !game_sdr ? grab_game : nil; id<MTLBuffer> buf = grab_buf; size_t w = grab_w, h = grab_h;
@@ -237767,6 +238415,16 @@ void mtl_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty;
     uint64_t indexed_serial, used; int view_prev, view_next; uint8_t view_pkg, dead_pending; } treg_t;   // used (TOTK): last submission that resolved this id
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -237803,7 +238461,9 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; stati
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* TOTK: the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -237836,8 +238496,12 @@ static _Atomic int g_border_custom_any;   // set once such a sampler is register
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX;
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     g_reg_gen++;
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
@@ -247347,7 +248011,8 @@ static void gpu_hang_stop(uint64_t fence, uint64_t done) {
                                e->flags & 2 ? " (indirect, as the CPU saw it)" : "", (unsigned long long)e->cb_addr, e->cb_size, e->flags & 4 ? (e->flags & 8 ? " (snapshot)" : " (memory)") : " (none)",
                                e->cb_w[0], e->cb_w[1], e->cb_w[2], e->cb_w[3]);
         else MLOG("[gpu-hang] encoded #%u: draw vs %.16s fs %.16s count %u instances %u", k, e->a ? e->a : "-", e->b ? e->b : "-", e->x, e->y); }
-    fflush(stderr); _exit(3);
+    mng__fail(3, "exit-gpu-hang", "no GPU progress for %d s: waiting for fence %llu, %llu done (TOTK_GPU_HANG_S=0 waits "
+              "forever)", gpu_hang_s(), (unsigned long long)fence, (unsigned long long)done);
 }
 #endif
 #endif
@@ -250882,7 +251547,11 @@ static int drv_fillable(int stage, int bank, unsigned off) {
 #if defined(GAME_W3)
     case 0: return (off >= 0x110 && off < 0x210) || (off >= 0x610 && off < 0x620);   // the point-size limit vec4 (Service.cs DrvFillC0)
 #else
+#if defined(GAME_JAMBOREE)
+    case 0: return (off >= 0x110 && off < 0x210) || off == 0x610 || off == 0x644;
+#else
     case 0: return (off >= 0x110 && off < 0x210) || off == 0x610;
+#endif
 #endif
 #endif
 #endif
@@ -250923,6 +251592,22 @@ static int msl_stores_through(NSString *src, NSString *name) {
     return 0;
 }
 static void refl_mark_stores(NvShader *o, NSArray *bs, NSString *src) {
+#if defined(GAME_JAMBOREE)
+    /* Texture arrays expand to several consecutive ids. Match storage
+       buffers by argument id when JSON indices no longer match rf.b. */
+    if ([bs isKindOfClass:[NSArray class]] && (int)bs.count < o->rf.nb) {
+        int i = 0;
+        for (NSDictionary *d in bs) {
+            int aid = [d[@"arg_id"] intValue];
+            while (i < o->rf.nb && o->rf.b[i].aid < aid) ++i;
+            if (i == o->rf.nb) return;
+            nvn_rbind *b = &o->rf.b[i];
+            if (b->aid == aid && !b->rw && (b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU) &&
+                msl_stores_through(src, d[@"msl_name"])) b->rw = 1;
+        }
+        return;
+    }
+#endif
     if (![bs isKindOfClass:[NSArray class]] || (int)bs.count != o->rf.nb) return;   // nvn_refl_from_json keeps the json order 1:1
     for (int i = 0; i < o->rf.nb; i++) {
         nvn_rbind *b = &o->rf.b[i]; if (b->rw || (b->kind != NVN_RB_SBUFP && b->kind != NVN_RB_SBUFU)) continue;
@@ -250960,6 +251645,10 @@ static int drv_scan(NvShader *o, NSString *src) {   // src: the full MSL (iOS do
         }
         if (!unfilled) continue;
 #else
+#if defined(GAME_JAMBOREE)
+        /* The scanner sees a vec4 index. Reflection checked the scalar lane. */
+        if (!dyn && o->stage == 0 && bank == 0 && idx == 0x644 / 16 && end[0] == ']' && end[1] == '.' && end[2] == 'y') continue;
+#endif
         if (!(dyn || !drv_fillable(o->stage, bank, (unsigned)idx * 16))) continue;
 #endif
 #endif
@@ -251387,6 +252076,16 @@ void mtl_prog_release(prog_t *p) { if (p->serial) serial_del(p->serial); }
 typedef struct { tex_t t; int ok; view_t v; int has_v; void *view; uint64_t view_id, view_rid, view_ser, view_dirty;
     uint64_t indexed_serial, used; int view_prev, view_next; uint8_t view_pkg, dead_pending; } treg_t;   // used (TOTK): last submission that resolved this id
 static treg_t *g_treg; static int g_ntreg;
+/* The texture and sampler tables never move: their addresses are reserved once, for every texture number a handle holds (20
+   bits) and more samplers than its 12, and memory is used only where a slot is written. They were reallocated as the
+   game registered more, and a reader on another thread without g_rmu then read the freed block: hdr_capture 2026-11-06,
+   the wide screen's UI check (uw_ui_squeeze) in a player's Breath of the Wild, 2026-12-17. */
+enum { TREG_MAX = 1 << 20, SREG_MAX = 1 << 16 };
+static void *table_reserve(size_t bytes) {
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) MDIE("no address space for a descriptor table of %zu bytes", bytes);
+    return p;
+}
 /* Only slots with a cached Metal view need work when an NVN texture is finalized. A linear
    scan of the entire descriptor pool on every finalize dominated the game's render thread. */
 static nvn_hmap g_view_heads = {.klen = 8};   // serial -> slot id + 1; protected by g_rmu
@@ -251423,7 +252122,9 @@ static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; stati
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     int id_ = tid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc(g_treg, n * sizeof *g_treg); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+    if (id_ >= TREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_treg) g_treg = table_reserve((size_t)TREG_MAX * sizeof *g_treg);
+    if (id_ >= g_ntreg) g_ntreg = id_ + 1024 < TREG_MAX ? id_ + 1024 : TREG_MAX;
     /* TOTK: the game writes the same descriptor into a slot again and again; an identical registration changes nothing, so
        the slot keeps its view and no argument buffer has to be encoded again (g_reg_gen). */
     { treg_t *r = &g_treg[id_];
@@ -251456,8 +252157,12 @@ static _Atomic int g_border_custom_any;   // set once such a sampler is register
 void mtl_reg_samp(int sid, const samp_par *sp) {
     int id_ = sid; if (id_ < 0) return;
     registry_lock();
-    if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc(g_sreg, n * sizeof *g_sreg); g_sreg_ok = realloc(g_sreg_ok, n); g_sview = realloc(g_sview, n * sizeof *g_sview); g_srid = realloc(g_srid, n * sizeof *g_srid);
-        memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid); g_nsreg = n; }
+    if (id_ >= SREG_MAX) { registry_unlock(); return; }   // no handle can name it
+    if (!g_sreg) {
+        g_sview = table_reserve(SREG_MAX * sizeof *g_sview); g_srid = table_reserve(SREG_MAX * sizeof *g_srid);
+        g_sreg_ok = table_reserve(SREG_MAX); g_sreg = table_reserve(SREG_MAX * sizeof *g_sreg);
+    }
+    if (id_ >= g_nsreg) g_nsreg = id_ + 256 < SREG_MAX ? id_ + 256 : SREG_MAX;
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     g_reg_gen++;
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
@@ -252077,6 +252782,9 @@ static uint64_t stage_sig(int st) {
    samples it reads back). A draw the replay drops anyway (rendering disabled, rasterizer discard) never waits. */
 static int draw_state_may_skip(void) {
     if (!async_shaders() || g_vis_counting || !R.has_rt) return 0;
+#if defined(GAME_JAMBOREE)
+    if (S.raster_discard && !S.render_disabled) return 0;   /* Storage writes must wait for translation. */
+#endif
     if (S.render_disabled || S.raster_discard) return 1;
     for (int i = 0; i < R.rt.n && i < 8; i++) {
         const tex_t *t = R.rt.color[i]; uint32_t g = t ? t->d.target : 0;
@@ -252536,6 +253244,9 @@ static void nan_trace_bind(id<MTL4RenderCommandEncoder> en) {
     enc_r_args(en, MTLRenderStageFragment, buf.gpuAddress + (uint64_t)(fr % NT_SLOTS) * NT_SLOT_WORDS * 4, 29);
 }
 #include "totk_pipeline_archive_port.h"   /* Tears of the Kingdom's pipeline archive (shared): pso_new, cs_new, the archive keys */
+#if defined(GAME_JAMBOREE)
+#include "jamboree_vertex.h"
+#endif
 static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> fsfn, int merged) {
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = vs_fn_for(vs, fs, (k->a2c & PSO_LAYERED) != 0, (k->a2c & PSO_VBORDER) != 0); d.fragmentFunction = fsfn ? fsfn : fs ? (k->dfmt ? fs->fn : fs_fn_without_depth(fs)) : nil;
@@ -252618,6 +253329,9 @@ static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvS
         // a >= S.nattr 时 k.attr[a] 保持 memset 的 0，vfmt(0) 为 Invalid，走同一回退分支且 fmt 非 0 的 RED_ONCE 条件不成立。
         // When a >= S.nattr, k.attr[a] keeps the 0 from memset, vfmt(0) is Invalid, the same fallback branch is taken and the RED_ONCE condition of fmt being non-0 does not hold.
         if (a < 16 && k->attr[a].fmt && vf == MTLVertexFormatInvalid) RED_ONCE(15, "顶点属性格式 %#x 未映射", k->attr[a].fmt);
+#if defined(GAME_JAMBOREE)
+        if (a < 16 && k->attr[a].stream >= 16) vf = MTLVertexFormatInvalid;
+#endif
         if (vf == MTLVertexFormatInvalid) {
             // No stream feeds the input: it reads bind_vertex_streams' constant (absent_inputs_gpu), a float one (0, 0, 0, 1) at
             // offset 0, an integer one zeros at offset 16 (a layout of 32 bytes only in pipelines with such an input).
@@ -252628,10 +253342,21 @@ static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvS
             continue;
         }
         int st = k->attr[a].stream;
+#if defined(GAME_JAMBOREE)
+        unsigned slot = jamboree_stream_slot(st);
+        vd.attributes[loc].format = vf;
+        vd.attributes[loc].offset = k->attr[a].offset;
+        vd.attributes[loc].bufferIndex = slot;
+        vd.layouts[slot].stride = k->stream[st].stride ?: 4;
+        vd.layouts[slot].stepFunction = !k->stream[st].stride ? MTLVertexStepFunctionConstant :
+            k->stream[st].divisor ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+        vd.layouts[slot].stepRate = k->stream[st].stride ? (k->stream[st].divisor ?: 1) : 0;
+#else
         vd.attributes[loc].format = vf; vd.attributes[loc].offset = k->attr[a].offset; vd.attributes[loc].bufferIndex = 16 + st;
         vd.layouts[16 + st].stride = k->stream[st].stride ? k->stream[st].stride : 4;
         vd.layouts[16 + st].stepFunction = k->stream[st].stride == 0 ? MTLVertexStepFunctionConstant : k->stream[st].divisor ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
         vd.layouts[16 + st].stepRate = k->stream[st].stride == 0 ? 0 : k->stream[st].divisor ? k->stream[st].divisor : 1;
+#endif
     }
     d.vertexDescriptor = vd;
     return d;
@@ -259099,13 +259824,14 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
             res_remove(buf); }]; }
     if (game_buf) { void (^g)(CGImageRef) = grab_game; id<MTLBuffer> buf = game_buf; size_t w = game_w, h = game_h;
         int bgra = src.pixelFormat == MTLPixelFormatBGRA8Unorm || src.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;   // 字节序同 shot_body | the byte order as shot_body
+        double shown_as = runtime_aspect_now ? runtime_aspect_now() : 0;   // the ratio this present shows the frame in (nvn_capture_give)
         [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
             CGImageRef img = NULL; CGContextRef ctx = NULL; CGColorSpaceRef cs = NULL;
             if (!f.error) { cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
                 CGBitmapInfo bi = bgra ? (kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little) : (CGBitmapInfo)kCGImageAlphaNoneSkipLast;
                 ctx = CGBitmapContextCreate(buf.contents, w, h, 8, w * 4, cs, bi);
                 img = ctx ? CGBitmapContextCreateImage(ctx) : NULL; }
-            g(img);
+            nvn_capture_give(img, shown_as, g);
             if (img) CGImageRelease(img); if (ctx) CGContextRelease(ctx); if (cs) CGColorSpaceRelease(cs);
             res_remove(buf); }]; }
     if (grab_buf) { void (^g)(CGImageRef) = grab; void (^gg)(CGImageRef) = grab_game && !game_sdr ? grab_game : nil; id<MTLBuffer> buf = grab_buf; size_t w = grab_w, h = grab_h;
@@ -268904,6 +269630,9 @@ typedef struct {
     p_bind_buf storage[16], uniform[16];
     uint64_t textures[128], samplers[128];
     uint32_t grid[3];
+#if defined(GAME_JAMBOREE)
+    uint32_t base_instance;
+#endif
 } driver_bank_cache;
 static driver_bank_cache g_driver_bank[6][2];
 static uint64_t g_driver_hit, g_driver_miss, g_driver_check;
@@ -268916,6 +269645,11 @@ static int driver_cache_on(void) {
     if (v < 0) { const char *e = getenv("TOTK_DRV_CACHE"); v = e && !strcmp(e, "1"); atomic_store(&g_driver_cache_on, v); }
     return v;
 }
+#if defined(GAME_JAMBOREE)
+/* Vertex c0+0x644 holds the draw base instance, as in games/totk.
+   It must participate in both the bank cache and the argument table. */
+static uint32_t jamboree_base_instance;
+#endif
 static void driver_bank_fill(uint8_t *d, int bank, int stage) {
     memset(d, 0, 0xA00);
     if (bank == 0) {
@@ -268935,6 +269669,9 @@ static void driver_bank_fill(uint8_t *d, int bank, int stage) {
             for (int r = 0; r < 16; r++) { uint64_t a = S.ubo[5][r].addr; uint32_t n = (uint32_t)S.ubo[5][r].size; memcpy(d + 0x210 + 16 * r, &a, 8); memcpy(d + 0x210 + 16 * r + 8, &n, 4); }
         } else if (stage == 0) {   // TOTK: point-size limit the vertex shaders clamp gl_PointSize to (the driver's hardware limit 0x44fffe00 = 2047.9375)
             const float ps_max = 2047.9375f; memcpy(d + 0x610, &ps_max, sizeof ps_max);
+#if defined(GAME_JAMBOREE)
+            memcpy(d + 0x644, &jamboree_base_instance, sizeof jamboree_base_instance);
+#endif
         }
     } else {
         for (int r = 0; r < 128; r++) { uint32_t th = (uint32_t)S.tex[stage][r], sh_ = (uint32_t)S.samp[stage][r]; memcpy(d + 0x168 + 8 * r, &th, 4); memcpy(d + 0x568 + 8 * r, &sh_, 4); }
@@ -268951,6 +269688,9 @@ static uint64_t driver_bank_gpu(int bank, int stage, id<MTLBuffer> *out) {
     }
     driver_bank_cache *c = &g_driver_bank[stage][bank == 2];
     int same = c->epoch == g_arena_epoch && c->gpu;
+#if defined(GAME_JAMBOREE)
+    if (bank == 0 && stage == 0 && c->base_instance != jamboree_base_instance) same = 0;
+#endif
     if (same && !g_driver_probe_stale) {
         if (bank == 0) same = !memcmp(c->storage, S.ssbo[stage], sizeof c->storage) &&
             (stage != 5 || (!memcmp(c->uniform, S.ubo[5], sizeof c->uniform) && !memcmp(c->grid, g_dispatch_grid, sizeof c->grid)));
@@ -268969,6 +269709,9 @@ static uint64_t driver_bank_gpu(int bank, int stage, id<MTLBuffer> *out) {
     driver_bank_fill((uint8_t *)buffer.contents + offset, bank, stage);
     c->epoch = g_arena_epoch; c->gpu = g_cur_arena->gpu + offset; c->buffer = buffer; c->offset = offset;
     if (bank == 0) { memcpy(c->storage, S.ssbo[stage], sizeof c->storage);
+#if defined(GAME_JAMBOREE)
+        c->base_instance = jamboree_base_instance;
+#endif
         if (stage == 5) { memcpy(c->uniform, S.ubo[5], sizeof c->uniform); memcpy(c->grid, g_dispatch_grid, sizeof c->grid); }
     } else { memcpy(c->textures, S.tex[stage], sizeof c->textures); memcpy(c->samplers, S.samp[stage], sizeof c->samplers); }
     g_driver_miss++; *out = buffer; return c->gpu;
@@ -269071,6 +269814,9 @@ static int encode_args(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, in
 #endif
 #endif
         !passdump() && !g_res_check_on && g_use != USE_REC && !tex_slots_diagnostics() && !nan_trace_match(sh);
+#if defined(GAME_JAMBOREE)
+    if (sh->arg_len > 64 * sizeof(uint64_t)) slot_mode = 0;   /* 64-bit slot mask */
+#endif
     int slot_check = slot_mode && atomic_load_explicit(&g_tex_slots_check, memory_order_relaxed);
     tex_slot_key slot_key = {0}; uint64_t slot_mask = 0, slot_hits = 0, slot_misses = 0;
     uint64_t handles[NVN_REFL_MAXB];
@@ -269175,6 +269921,14 @@ static int encode_args(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, in
             /* Age of Calamity: a texture buffer in a slot the shader declares as another texture type (a translation made
                without the slot's type) is undefined on Metal: its light-list counts read garbage and the first battle's
                compute work never finished (the GPU hung, the Mac panicked). Such a slot gets the dummy (zeros) instead. */
+#if defined(GAME_JAMBOREE)
+            /* A mixed table is reflected once per dimension. Only expose a
+               handle to the matching declaration. Let the existing 2D / array
+               single-slice conversion below handle those two compatible types. */
+            if (b->kind == NVN_RB_TEXU && t && t.textureType != b->dtt &&
+                !(b->dtt == MTLTextureType2DArray && t.textureType == MTLTextureType2D) &&
+                !(b->dtt == MTLTextureType2D && t.textureType == MTLTextureType2DArray)) t = nil;
+#endif
             if (t && t.textureType == MTLTextureTypeTextureBuffer && b->dtt != MTLTextureTypeTextureBuffer) {
                 RED_ONCE(83, "缓冲贴图绑在着色器声明为别种贴图的槽（着色器 %.16s 槽 %d），改绑空贴图 | a texture buffer in a slot declared as another type: the dummy instead", sh->key, reg);
                 t = nil; }
@@ -271710,7 +272464,11 @@ static void bind_vertex_streams(id<MTL4RenderCommandEncoder> en, NvShader *vs) {
         if(!(mask&(1u<<stream))){omitted++;continue;}
         void *mb;uint64_t mo,gpu;
         if(mtl_gpu_addr(S.vbuf[stream].address,1,&mb,&mo,&gpu)) {
+#if defined(GAME_JAMBOREE)
+            enc_r_vbuf(en,jamboree_stream_slot(stream),gpu);use_rec("buf",S.vbuf[stream].address,S.vbuf[stream].size,0,NULL);bound++;
+#else
             enc_r_vbuf(en,16+stream,gpu);use_rec("buf",S.vbuf[stream].address,S.vbuf[stream].size,0,NULL);bound++;
+#endif
         }
     }
     g_vertex_streams_bound+=bound;g_vertex_streams_omitted+=omitted;
@@ -271854,6 +272612,9 @@ static int mfxup_draw(NvProg *pr) {
 #include "nvn_tess_rt.inc"   // tessellation stages as compute (The Witcher 3)
 #endif
 #endif
+#if defined(GAME_JAMBOREE)
+#include "jamboree_discard.inc"
+#endif
 static void draw_inner(const p_draw *dw, const p_draw_idx *di) {
 #if defined(GAME_ODYSSEY)
     if (!S.prog) { RED_ONCE(18, "绘制前没有绑定程序"); g_draw_skip[0]++; return; }
@@ -271881,8 +272642,21 @@ static void draw_inner(const p_draw *dw, const p_draw_idx *di) {
 #endif
 #endif
     if (pr && pr->missing) { async_skip_targets(); g_draw_skip[15]++; return; }   // TOTK (iOS): not translated yet; Mac (async shaders): still in the background
+#if defined(GAME_JAMBOREE)
+    uint32_t base_instance = (uint32_t)(dw ? dw->base_instance : di ? di->base_instance : 0);
+    if (base_instance != jamboree_base_instance) {
+        jamboree_base_instance = base_instance;
+        args_dirty_stage(0);
+    }
+#endif
     if (g_nupd) upd_guard_draw(pr, di);   // TOTK: before any encoder or texture preparation of this draw
     { int fit = pr ? prog_fit(pr) : 0; if (fit < 0) { async_skip_targets(); g_draw_skip[15]++; return; } if (fit) g_pso_dirty = 1; }
+#if defined(GAME_JAMBOREE)
+    if (S.raster_discard && !S.render_disabled) {
+        jamboree_discard(pr, dw, di);
+        return;
+    }
+#endif
 #if defined(GAME_MK8DX) || defined(GAME_ODYSSEY)
 #else
 #if defined(GAME_W3)
@@ -272694,6 +273468,11 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
 // TOTK: CPU texture write (WriteTexels), mirroring mtl_read_texels: packaged textures update pool memory in
 // block-linear layout (dirty tracking re-uploads it); other textures are written into the MTLTexture by blit.
 void mtl_write_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, const uint8_t *src, size_t row, size_t img) {
+#if defined(GAME_JAMBOREE)
+    /* Video frames arrive on a long-lived decoder thread outside a Metal
+       submission. Drain autoreleased blit encoders and staging buffers here. */
+    @autoreleasepool {
+#endif
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     if (!bpb) die("WriteTexels: unknown format %d", t->d.format);
     size_t wb = (size_t)((r->width + bw - 1) / bw) * bpb, hb = (r->height + bh - 1) / bh, x0 = (size_t)(r->xoffset / bw) * bpb, y0 = r->yoffset / bh;
@@ -272748,6 +273527,9 @@ void mtl_write_texels(const tex_t *t, unsigned level, unsigned layer0, const NVN
                 toTexture:mt destinationSlice:is3d ? 0 : layer0 + r->zoffset + z destinationLevel:level destinationOrigin:MTLOriginMake(r->xoffset, r->yoffset, is3d ? r->zoffset + z : 0)];
     enc_b_end(b); cb_commit(cb); cb_wait(cb);
     if (!nogpu() && cb.status != MTLCommandBufferStatusCompleted) die("WriteTexels: GPU upload failed");
+#if defined(GAME_JAMBOREE)
+    }
+#endif
 }
 static void copy_b2t(const p_copy_b2t *c) {
     if (c->tex) zskip_del(c->tex->serial);
@@ -272837,6 +273619,9 @@ static int copy_t2t_astc(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
     defer_obj_unref(sv); defer_obj_unref(dv); defer_obj_release(pb);   // 本次提交跑完再放（视图不单独驻留，参数块撤驻留） | Release after this submit has finished running (views are not made resident separately; the parameter block is removed from residency)
     return 1;
 }
+#if defined(GAME_JAMBOREE)
+#include "jamboree_copy.inc"
+#endif
 // GPU：贴图 → 贴图（原先误列为空操作，选角页每帧 3 次）。等尺寸、不镜像、同格式 → 逐层 blit；其余语义（缩放带过滤、镜像、换格式）blit 表达不了，报红待实现
 // GPU: texture -> texture (previously mislisted as a no-op, 3 times per frame on the character select page). Same size, not mirrored, same format -> blit layer by layer; the other semantics (scaling with filtering, mirroring, format change) cannot be expressed by blit: report a failure, to be implemented
 static void copy_t2t(const p_copy_t2t *c) {
@@ -272857,6 +273642,12 @@ static void copy_t2t(const p_copy_t2t *c) {
     PD("t src=%llu lv%u sl%u xyz=%d,%d,%d dst=%llu lv%u sl%u xyz=%d,%d,%d size=%d,%d,%d", c->src->serial, sl, sz0, c->sr.xoffset, c->sr.yoffset, c->sr.zoffset,
        c->dst->serial, dl, dz0, c->dr.xoffset, c->dr.yoffset, c->dr.zoffset, c->sr.width, c->sr.height, c->sr.depth);
     int s3 = c->src->d.target == 2, d3 = c->dst->d.target == 2, nz = c->sr.depth ? c->sr.depth : 1;
+#if defined(GAME_JAMBOREE)
+    if (!s3 && !d3 && !sz0 && !dz0 && nz == 1 && jamboree_downsample(c, s, d, sl, dl)) {
+        gpu_owned_mark(c->dst->serial);
+        return;
+    }
+#endif
     if (no_bc() && (s.pixelFormat == MTLPixelFormatASTC_4x4_LDR || s.pixelFormat == MTLPixelFormatASTC_4x4_sRGB) && (d.pixelFormat == MTLPixelFormatRGBA8Unorm || d.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB)
         && !s3 && !d3 && c->sr.width == c->dr.width && c->sr.height == c->dr.height && (d.usage & MTLTextureUsageShaderWrite)) {   // 无 BC：ASTC 源 → 解压格式目标（见 copy_t2t_astc） | No BC: ASTC source -> decompressed-format destination (see copy_t2t_astc)
         int ok = 1;
@@ -274439,13 +275230,14 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
             res_remove(buf); }]; }
     if (game_buf) { void (^g)(CGImageRef) = grab_game; id<MTLBuffer> buf = game_buf; size_t w = game_w, h = game_h;
         int bgra = src.pixelFormat == MTLPixelFormatBGRA8Unorm || src.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;   // 字节序同 shot_body | the byte order as shot_body
+        double shown_as = runtime_aspect_now ? runtime_aspect_now() : 0;   // the ratio this present shows the frame in (nvn_capture_give)
         [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
             CGImageRef img = NULL; CGContextRef ctx = NULL; CGColorSpaceRef cs = NULL;
             if (!f.error) { cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
                 CGBitmapInfo bi = bgra ? (kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little) : (CGBitmapInfo)kCGImageAlphaNoneSkipLast;
                 ctx = CGBitmapContextCreate(buf.contents, w, h, 8, w * 4, cs, bi);
                 img = ctx ? CGBitmapContextCreateImage(ctx) : NULL; }
-            g(img);
+            nvn_capture_give(img, shown_as, g);
             if (img) CGImageRelease(img); if (ctx) CGContextRelease(ctx); if (cs) CGColorSpaceRelease(cs);
             res_remove(buf); }]; }
     if (grab_buf) { void (^g)(CGImageRef) = grab; void (^gg)(CGImageRef) = grab_game && !game_sdr ? grab_game : nil; id<MTLBuffer> buf = grab_buf; size_t w = grab_w, h = grab_h;

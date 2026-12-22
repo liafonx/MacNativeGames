@@ -53,7 +53,7 @@ class AoSwitch(unittest.TestCase):
         self.assertIn('{"grass", "草", "Grass", {"d0cead9357ae8c7b/9a3f53268b7c3433"}, {0}},', table)   # P8: the pair seen
         totk = branch(FX, '#else\nstatic const fx_effect', '#endif\nenum { FX_N')
         self.assertIn('{"grass", "草", "Grass", {"33099f8c133950f5"}, {0}},', totk)   # TOTK's unchanged
-        self.assertEqual(FX.count('{"grass", '), 3)
+        self.assertEqual(FX.count('{"grass", '), 4)   # 1.9.0's, 1.6.0's, the NS2 Edition's (test_tk2_shader_rows), 1.4.3's
         self.assertIn('FX_GRASS = 2', FX)
         for t in (table, totk):
             ids = re.findall(r'\{"(\w+)", "', t)

@@ -1,6 +1,6 @@
 """MNG Launcher's game pages per game (user 2026-11-13: Ocarina of Time gets Controls, Storage and Saves): the backend's
 table (tools/builder/games.py PAGES) and the window's (Model.swift gamePages) are the same, a page a game does not have is
-refused, OOT's pages read its own folder but its launcher's game slot (TOTK/game-slot), and its keyboard page names the
+refused, OOT's pages read its own folder and its own game slot (since 2026-12-13), and its keyboard page names the
 buttons only (their uses in OOT are not confirmed)."""
 import fcntl
 import json
@@ -71,15 +71,15 @@ class Pages(unittest.TestCase):
 
     def test_ocarina_s_game_slot_is_the_one_its_launcher_takes(self):
         support = self.home / 'Library/Application Support/MacNativeGames'
-        self.assertEqual(game_state.slot_dir(support / 'OcarinaOfTime'), support / 'TOTK/game-slot')
+        self.assertEqual(game_state.slot_dir(support / 'OcarinaOfTime'), support / 'OcarinaOfTime/game-slot')
         self.assertEqual(game_state.slot_dir(support / 'TOTK'), support / 'TOTK/game-slot')
         self.assertEqual(game_state.slot_dir(support / 'BotW'), support / 'BotW/game-slot')
-        slot = support / 'TOTK/game-slot'; slot.mkdir(parents=True)
+        slot = support / 'OcarinaOfTime/game-slot'; slot.mkdir(parents=True)
         (slot / 'lock').write_text('')
-        fd = open(slot / 'lock'); fcntl.flock(fd, fcntl.LOCK_EX)   # a game holds TOTK/game-slot
+        fd = open(slot / 'lock'); fcntl.flock(fd, fcntl.LOCK_EX)   # a game holds OcarinaOfTime/game-slot
         try:
             saves = tabs.call('saves', 'state', self.app, home=self.home)
-            self.assertTrue(saves['result']['running'], 'OOT runs while its slot (TOTK/game-slot) is held')
+            self.assertTrue(saves['result']['running'], 'OOT runs while its slot (OcarinaOfTime/game-slot) is held')
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN); fd.close()
 
@@ -94,12 +94,15 @@ class Pages(unittest.TestCase):
         # reached by the arrows, the arrow keys and a drag, whatever the window's width
         home = (MAC / 'Sources/MNGBuilder/HomePage.swift').read_text()
         self.assertIn('CoverFlow(count: cases.count, index: center, launches: launches, name: { T.gameName(cases[$0]) },\n'
-                      '                          arrows: false, opening: CaseOpening(rawValue: caseOpening) ?? .book,', home)
+                      '                              arrows: false, opening: CaseOpening(rawValue: caseOpening) ?? .book,', home)
         # the shared catalog's order, the same as the iPhone's (user 2026-11-19: "顺序也一样"; replacing 2026-11-17's
         # built games first); the chosen one is kept by game, not place
-        self.assertIn('private var order: [String] { Self.games }', home)
+        self.assertIn('filter.games(Self.games, installed:', home)
         self.assertIn('let cases = order', home)
-        self.assertIn('set: { chosen = order[$0] }', home)
+        self.assertIn('guard snapshot.indices.contains($0) else { return }', home)
+        self.assertIn('if !query.isEmpty && !searchPicked { searchCursor = $0 }', home)
+        self.assertIn('else { chosen = snapshot[$0] }', home)
+        self.assertIn('selectResult: { i in chosen = cases[i]; searchPicked = true }', home)
         flow =(MAC / 'Sources/MNGBuilder/CoverFlow.swift').read_text()
         for way in ('chevron.left', 'chevron.right', '.onKeyPress(.leftArrow)', '.onKeyPress(.rightArrow)', 'DragGesture('):
             self.assertIn(way, flow)
@@ -141,7 +144,7 @@ class Pages(unittest.TestCase):
             self.assertIn(part, flow)
         self.assertNotIn('if flipped { turn(false); return }', flow)
         for part in ('.onKeyPress(.escape)', 'if flipped { return .ignored }',
-                     'withAnimation(turnSpring, completionCriteria: .removed)',
+                     'withAnimation(closingTurn, completionCriteria: .logicallyComplete)',
                      'let a = -side * tilt * (1 - 0.15 * Double(pull)) + Double.pi * over * Self.turnWay',
                      'static let turnWay: Double = -1'):   # "这个方向好": the opening edge shows half way
             self.assertIn(part, flow)
@@ -158,12 +161,15 @@ class Pages(unittest.TestCase):
         for part in ('CaseDetail(stage: stage, open: open, lean: coverLean, lit: coverLit, press: detailPress, opening: opening,\n'
                      '                               inside: inside(index), cartridge: cartridge(index), close: { turn(false) })',
                      'withAnimation(openingTurn) { open = 1; coverLean = .zero; coverLit = 0 }',
-                     # "去掉 5% 反弹 改成 0%": opening and closing critically damped, no overshoot, either way it opens
+                     # "去掉 5% 反弹 改成 0%": opening critically damped, closing on a finite curve, no overshoot, either way it opens
                      'private var openingTurn: Animation { paced(.spring(response: 0.33, dampingFraction: 1)) }',
-                     'private var turnSpring: Animation { paced(.spring(response: 0.4, dampingFraction: 1)) }',
-                     'withAnimation(turnSpring, completionCriteria: .removed) { open = 0; coverLean = .zero; coverLit = 0 } completion: {',
+                     'private var closingTurn: Animation { paced(.timingCurve(0.25, 0.1, 0.25, 1, duration: 0.24)) }',
+                     'open = 0; coverLean = .zero; coverLit = 0',
+                     'guard generation == closeGeneration, !flipped else { return }',
+                     '.allowsHitTesting(flipped)', '.opacity(hideCenter ? 0 : 1)',
+                     'finishClosingForInput()', 'tileDown = !flipped && !dragging',
                      'flip: opening == .book ? 0 : Double(open), hideCenter: expanded',
-                     "including: flipped ? .subviews : .all", 'guard !expanded else { return }'):
+                     "including: flipped ? .subviews : .all", 'guard !flipped else { return }'):
             self.assertIn(part, flow)
         self.assertNotIn('openSpring', flow)
         # its reflection grows and shrinks with it ("返回的时候 底下阴影 没有跟上"), upside down about the stage's floor
@@ -215,7 +221,7 @@ class Pages(unittest.TestCase):
         # pointer is judged on the stage as shown, with the current pull
         self.assertIn('let layers = (0..<CoverFlowGeometry.slices).map { g.outline(', flow)
         self.assertNotIn('ForEach(0..<CoverFlowGeometry.slices', flow)
-        self.assertIn('position: position,\n                                          pulls: pulls)', flow)
+        self.assertIn('position: position, rowStart: rowStart,\n                                          pulls: pulls, hasSelection: hasSelection)', flow)
         # "动画结束的时候 会有一次 硬跳 调整" (the frame record: a clicked case kept its pull to the middle and dropped it
         # after): a new middle takes the pull back with the move's spring, and the pointer pulls nothing while it moves
         self.assertIn('.onChange(of: index) { turn(false); settleMove() }', flow)
@@ -308,7 +314,7 @@ class Pages(unittest.TestCase):
         for game in cases:
             self.assertIn(consoles.get(game), ({'0100'}, {'0400'}), game)   # every case has its title ids, of one console
         self.assertEqual(switch2, {g for g in cases if consoles[g] == {'0400'}})
-        self.assertEqual(switch2, {'oot', 'tk2', 'dkb', 'pkp', 'fefw'})
+        self.assertEqual(switch2, {'oot', 'tk2', 'bw2', 'dkb', 'pkp', 'fefw', 'splr'})
 
 
 class HomeShowsABuild(unittest.TestCase):

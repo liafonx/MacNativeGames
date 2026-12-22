@@ -29,24 +29,24 @@ static void patch_sale_guard(Module *m, uint64_t block) {
     if ((e && !strcmp(e, "0")) || getenv("TOTK_EXPORT_IOS")) { fprintf(stderr, "[totk] sale-list guard off (TOTK_SALE_GUARD=0)\n"); return; }
     const uint64_t stub = block + TK2_SALE;
     /* the call, the two moves that set its arguments, the count's exit test and the count's first word */
-    const Tk2Word words[] = {
+    const EditionWord words[] = {
         {TK2_SALE_CALL, dl_branch(TK2_SALE_CALL, TK2_SALE_COUNT, 1), dl_branch(TK2_SALE_CALL, stub, 1)},
         {TK2_SALE_NAME, 0xaa0003f6 /* mov x22, x0 */, 0}, {TK2_SALE_NODE, 0xaa1503e1 /* mov x1, x21 */, 0},
         {TK2_SALE_EXIT, 0x7100041f /* cmp w0, #1 */, 0}, {TK2_SALE_EXIT + 4, 0x54000c4b /* b.lt main+0x21d8504 */, 0},
         {TK2_SALE_COUNT, 0xaa0003e8 /* mov x8, x0 */, 0},
     };
-    tk2_check(m, words, sizeof words / sizeof *words, "Tears of the Kingdom NS2: sale-list code differs from the verified program");
+    edition_check(m, words, sizeof words / sizeof *words, "Tears of the Kingdom NS2: sale-list code differs from the verified program");
     uint32_t code[8] = {
         0xb4000041,                             /* cbz x1, +8: no ForSale node */
-        tk2_branch(stub + 4, TK2_SALE_COUNT),   /* b the count, as shipped */
+        edition_branch(stub + 4, TK2_SALE_COUNT),   /* b the count, as shipped */
         0xaa1603e0,                             /* mov x0, x22: the name record */
         0x58000070, 0xd61f0200, 0xd503201f,     /* ldr x16, #12; br x16; nop */
         0, 0,                                   /* .quad the hook */
     };
     void *hook = runtime_hle_wrap_named((void *)tk2_sale_miss, "sale-list guard");
     memcpy(code + 6, &hook, sizeof hook);
-    tk2_place(m, stub, code, sizeof code, "Tears of the Kingdom NS2: sale-list guard veneer space in use");
-    tk2_write(m, words, 1);
+    edition_place(m, stub, code, sizeof code, "Tears of the Kingdom NS2: sale-list guard veneer space in use");
+    edition_write(m, words, 1);
     fprintf(stderr, "[totk] sale-list guard enabled (main+%#x -> veneer main+%#llx; TOTK_SALE_GUARD=0 turns it off)\n",
             TK2_SALE_CALL, (unsigned long long)stub);
 }

@@ -57,6 +57,16 @@ KEY_RULE = 'nvn2-ctl48-zero-08-20-30'   # nvn_ctl.h NVN2_KEY_RULE; a seed record
 # name leaves its old one here: collect_shaders.py marks an inbox row done unmerged only when its app named one of these;
 # a name that is neither KEY_RULE nor here (a fork's, or the next rule's before the lists move to it) decides nothing.
 OLDER_KEY_RULES = ('nvn2-ctl48-zero-30',)
+# Files with shaders of a game that this script reads since its seeds were first made, counted per game: a seed records the
+# number it was made with (prepare_ns2_seed.py corpus_rule) and an update makes an older one again (update_runtime.py
+# corpus_adds_shaders), or the game translates and compiles those shaders in play. Add one when a game's corpus grows.
+CORPUS_RULES = {'tk2': 2}   # 2, 2026-12-16: the movie library's upscaling networks (roulibr_nvn.dat): the first movie stood still 27-45 s (#2570)
+
+
+def corpus_rule(version):
+    return CORPUS_RULES.get(version, 1)
+
+
 # A Switch 2 game's shader list names its shaders by one rule, said in its header (ns2_rekey.py writes it): a list and a
 # seed of other rules name no shader in common, so collect_shaders.py and prepare_ns2_seed.py refuse to mix them.
 KEY_RULE_HEADER = '# Shader key rule: '
@@ -266,16 +276,65 @@ def zstd_decoder(root):
     return _DECODERS[root]
 
 
+# Where an agl package's binary table starts, after the header's start: in all 35 packages of Tears of the Kingdom 1.4.3,
+# its NS2 Edition (BAHS version 9) and Donkey Kong Bananza (version 0xb), with a start of 0x1000 or 0x2000 (2026-12-14)
+BAHS_TABLE_AT = 0x150
+
+
+def bahs_entries(data):
+    """The record addresses of an agl package's (BAHS) binary table. The table is at the header's start + BAHS_TABLE_AT
+    and walks to its size: <u32 size, u32 count>, then count entries <u32 entry size, ...> with each record at +0x10;
+    ns2_carry_list.py uses this same walk. Records are taken only where the table names them: a valid-looking CTL inside
+    an entry's payload is not a shader the game loads. The 0x150 bytes before the table are zeros in most packages, but
+    Bananza's agl_common.sharcb keeps names there: taking the first non-zero word for the table (PR #2563) read a name
+    as its size and count and stopped Bananza's whole corpus."""
+    if len(data) < 32 or data[:4] != b'BAHS':
+        raise ValueError('not a BAHS package')
+    start, _, pool = struct.unpack_from('<3I', data, 20)
+    if not (0 <= start <= pool <= len(data)):
+        raise ValueError('BAHS table start or code pool outside the file')
+    t = start + BAHS_TABLE_AT
+    if t + 8 > pool:
+        raise ValueError('agl package without its binary table')
+    size, count = struct.unpack_from('<II', data, t)
+    at, out = t + 8, []
+    for _ in range(count):
+        step = struct.unpack_from('<I', data, at)[0] if at + 4 <= len(data) else 0
+        if not step:
+            raise ValueError('agl package table entry outside the file')
+        out.append(at + 0x10)
+        at += step
+    if at - t != size:
+        raise ValueError('agl package table does not walk to its size')
+    return out
+
+
+def control_sections(data):
+    """The offset of every compute shader in roulibr's file of upscaling networks (roulibr_nvn.dat, beside rouleau.ndsr in
+    the movie library's archive of Tears of the Kingdom NS2 and Breath of the Wild NS2): network tables, then for each
+    shader its control section, which says its own length (+0x30) and its code's (+0x44), and the code right behind it
+    (seedds/nxnative shader_split.py roulibr_networks, MIT). No table names them all, so each control section is checked."""
+    at = data.find(CTL_MAGIC + b'\xc9\0\0\0')
+    while at >= 0:
+        if not at & 3 and at + 0x58 <= len(data):
+            size, length = struct.unpack_from('<I', data, at + 0x30)[0], struct.unpack_from('<I', data, at + 0x44)[0]
+            if 0x58 <= size < 0x10000 and 0 < length < 0x400000 and at + size + length <= len(data) and data[at + 0x56] == 5:
+                yield at
+        at = data.find(CTL_MAGIC + b'\xc9\0\0\0', at + 4)
+
+
 def nintendo_shaders(data, label, depth=0, decode=None):
     """Nintendo's NVN2 resources. Layouts: seedds/nxnative shader_split.py (MIT), BNSH, BAHS, NDSR and sead primitives.
     Bounds are checked before a record is accepted; keys are the host's full SHA-256, not nxnative's short names.
     decode: the RomFS's Zstandard decoder (zstd_decoder), for frames made with the game's dictionaries."""
-    from prepare_shader_seed import sarc
+    from prepare_shader_seed import sarc, yaz0
     import compression.zstd as zstd
     if depth > 12:
         raise ValueError(f'{label}: archives nested too deeply')
     if data[:4] == b'\x28\xb5\x2f\xfd':
         data = decode(bytes(data)) if decode else zstd.decompress(data)
+    elif data[:4] == b'Yaz0':   # Breath of the Wild
+        data = yaz0(bytes(data))
     if data[:4] == b'SARC':
         return [s for name, member in sarc(data).items()
                 for s in nintendo_shaders(member, f'{label}/{name}', depth + 1, decode)]
@@ -321,14 +380,14 @@ def nintendo_shaders(data, label, depth=0, decode=None):
         rsz, region = struct.unpack_from('<II', data, 0x18)
         if region + rsz > len(data):
             raise ValueError(f'{label}: invalid BAHS code region')
-        for a in range(0, region - 16, 4):
-            off, zero, nc, rel = struct.unpack_from('<IIIi', data, a)
-            c = a + rel
+        for record in bahs_entries(data):
+            off, zero, nc, rel = struct.unpack_from('<IIIi', data, record)
+            c = record + rel
             if zero or off % 256 or not (0x58 <= nc < 0x10000 and 0 <= c <= region - nc):
                 continue
             if data[c:c + 8] == CTL_MAGIC + b'\xc9\0\0\0':
                 nk = struct.unpack_from('<I', data, c + 0x44)[0]
-                add(c, nc, region + off, nk, f'{label}#BAHS@{a:#x}')
+                add(c, nc, region + off, nk, f'{label}#BAHS@{record:#x}')
     if data[:4] == b'NDSR':
         def score(o):
             return sum(data[c:c + 8] == CTL_MAGIC + b'\xc9\0\0\0'
@@ -340,6 +399,10 @@ def nintendo_shaders(data, label, depth=0, decode=None):
                 break
             if c + 0x48 <= len(data) and data[c:c + 8] == CTL_MAGIC + b'\xc9\0\0\0':
                 add(c, cl >> 4, k, struct.unpack_from('<I', data, c + 0x44)[0], f'{label}#NDSR@{c:#x}')
+    if label.rsplit('/', 1)[-1] == 'roulibr_nvn.dat':
+        for c in control_sections(data):
+            size, length = struct.unpack_from('<I', data, c + 0x30)[0], struct.unpack_from('<I', data, c + 0x44)[0]
+            add(c, size, c + size, length, f'{label}#roulibr@{c:#x}')
     if 'primitive_drawer_nvn2_shader' in label and len(data) >= 16:
         vc, fc, vk, fk = struct.unpack_from('<4I', data)
         for c, k in ((vc, vk), (fc, fk)):
@@ -352,10 +415,20 @@ def scan_nintendo(root, path):
     return path, 1, nintendo_shaders(Source(root).open(path)[:], path, decode=zstd_decoder(root))
 
 
+UPGRADE_PACK = 'System/AoCUpgradeVersion.txt'   # in Breath of the Wild NS2's upgrade pack; Tears of the Kingdom NS2's RomFS has it too
+
+
 def nintendo_files(src):
     """The files of a RomFS that hold Nintendo's shader resources. UI/LayoutArchive: Tears of the Kingdom NS2's UI layouts
     (bgsh/__ArchiveShader.bnsh in Common and Title, 141 + 73 shaders; in no seed before 2026-12-10), where Bananza has
-    Layout/. ns2_rekey.py reads the same files."""
+    Layout/. Breath of the Wild NS2 has all of its own in its upgrade pack (add-on content 3), in Yaz0 archives: its base
+    RomFS and DLC packs hold the Switch 1 game's, which it never loads (the upgrade pack has a file for each).
+    ns2_rekey.py reads the same files."""
+    # The upgrade pack has no Shader/ folder; Tears of the Kingdom NS2, which has the same marker, keeps its packages there
+    # (2026-12-16 to 12-17 its full build found no shader file at all).
+    if UPGRADE_PACK in src.files and not any(f.startswith('Shader/') for f in src.files):
+        return sorted(f for f in src.files if f.startswith(('Effect/', 'Event/', 'Pack/', 'Aoc/', 'Layout/', 'System/Rouleau/'))
+                      and f.endswith(('.sesetlist', '.sbeventpack', '.pack', '.sblarc', '.ssarc')))
     return sorted(f for f in src.files if f.startswith(('Shader/', 'Lib/', 'Effect/', 'Layout/', 'UI/LayoutArchive/'))
                   and f.endswith(('.zs', '.bnsh', '_nvn2_shader.bin')))
 
@@ -408,13 +481,14 @@ def main():
     rdbs = sorted(f for f in src.files if f.endswith(('.fdata', '.file')))
     link = ('LI_C0_R.IDX', 'LD_C0_R.BIN') if {'LI_C0_R.IDX', 'LD_C0_R.BIN'} <= src.files.keys() else None
     nintendo = nintendo_files(src)
-    if not rdbs and not link and not nintendo:
+    packs = [(extra, f) for extra in a.extra_romfs for f in nintendo_files(Source(extra))]
+    if not rdbs and not link and not nintendo and not packs:
         sys.exit(f'[RED] {a.romfs}: no RDB data files and no LINKDATA: not a Koei Tecmo RomFS this script reads')
     shaders, per_source, failed, startup = {}, {}, [], set()
     with concurrent.futures.ProcessPoolExecutor(a.jobs) as ex:
         jobs = [ex.submit(scan_module, m) for m in a.modules] + [ex.submit(scan_rdb, a.romfs, f) for f in rdbs]
         jobs += [ex.submit(scan_nintendo, a.romfs, f) for f in nintendo]
-        jobs += [ex.submit(scan_nintendo, extra, f) for extra in a.extra_romfs for f in nintendo_files(Source(extra))]
+        jobs += [ex.submit(scan_nintendo, extra, f) for extra, f in packs]
         if link:
             jobs.append(ex.submit(scan_linkdata, a.romfs, *link))
         for j in concurrent.futures.as_completed(jobs):

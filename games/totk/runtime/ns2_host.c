@@ -122,7 +122,7 @@ static void gs_frame_length(unsigned mode) {
         fprintf(stderr, "[ns2] gs::SetGraphicsFrameLengthMode(%u): the game targets %s; the host's presenter keeps the NVN swap interval\n", mode, rate[mode]);
 }
 static void aoc_lost(const int *idx, int n) { (void)idx; fprintf(stderr, "[ns2] aoc::ShowAddOnContentLostError (%d entries): the error applet is not shown\n", n); }
-#ifndef GAME_DKB   /* Bananza's add-on content is mounted by aoc_romfs.c */
+#if !defined(GAME_DKB) && !defined(GAME_BOTW2)   /* their add-on content is mounted by aoc_romfs.c */
 /* Add-on content is not packed for this Switch 2 game (docs/ns2-port.md, open): no volume to mount. */
 static Result aoc_query(uint64_t *size, int index) { (void)index; if (size) *size = 0; return RES_OK; }
 static Result aoc_mount(const char *name, int index, void *cache, size_t size) {
@@ -178,6 +178,11 @@ void *runtime_ns2_override(const char *name) {
         {"_ZN2nn5audio26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEf", audio_set_volume},
         {"_ZN2nn5audio26GetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameE", audio_volume},
         {"_ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE", audio_notification},
+        /* SDK 21's name of the same call (Splatoon Raiders main+0x353b4d8; seedds/nxnative hle_audren.c, MIT). The SDK
+           asks aud:u for it and aborts on the unserved session. The output never changes, so the event is bound and never
+           signaled. The release destroys the event in nxnative; the host's event layer has no destroy, so it is a no-op. */
+        {"_ZN2nn5audio36AcquireAudioOutputDeviceNotificationEPNS_2os11SystemEventE", audio_notification},
+        {"_ZN2nn5audio36ReleaseAudioOutputDeviceNotificationEPNS_2os11SystemEventE", no_op},
         {"_ZN2nn3hid14InitializeJcmsEPvm", jcms_init},
         {"_ZN2nn3hid12FinalizeJcmsEv", jcms_fini},
         {"_ZN2nn3hid13GetJcmsHandleERKjRKNS0_8JcmsTypeE", jcms_handle},
@@ -247,7 +252,7 @@ void *runtime_ns2_override(const char *name) {
         {"_ZN2nn2ec19ShopServiceAccessor13AsyncResponse3GetEPvm", ec_get},
         {"_ZN2nn2ec22ShowShopProductDetailsENS0_5NsUidERKNS_7account10UserHandleE", ec_show_product},
         {"_ZN2nn3aoc25ShowAddOnContentLostErrorEPKii", aoc_lost},
-#ifndef GAME_DKB
+#if !defined(GAME_DKB) && !defined(GAME_BOTW2)
         {"_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi", aoc_query}, {"_ZN2nn2fs17MountAddOnContentEPKciPvm", aoc_mount},
 #endif
         {"_ZN2nn2oe24SetAlbumImageOrientationENS_5album16ImageOrientationE", album_orientation},

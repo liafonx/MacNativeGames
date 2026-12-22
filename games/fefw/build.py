@@ -15,6 +15,7 @@ GAME = Path(__file__).resolve().parent
 if str(GAME.parents[1]) not in sys.path:
     sys.path.append(str(GAME.parents[1]))
 from tools.port_app.make_path import make_path  # noqa: E402
+from tools.port_app import adapter  # noqa: E402  a step that fails names its log (run_logged, run_to_log)
 
 VERSION = 'fefw'
 TITLE = '04007EF01F8AE000'
@@ -94,6 +95,16 @@ def prebuilt_runtime(work):
     return all(prebuilt.keep_placed(GAME.parents[1], name, work / 'build' / made) for name, made in prebuilt.FEFW_PROGRAMS.items())
 
 
+def step_runner(work, env, tree):
+    """run(cmd, name[, cwd]): one step of the build, its whole output in <work>/logs/<name>.log. A failure is a ValueError
+    naming the step and its log (tools/port_app/adapter.run_logged), as games/oot/build.py step_runner: build_app.py and
+    update_runtime.py print it as the ERROR line and MNG Launcher sends that log with the error report."""
+    def run(cmd, name, cwd=tree):
+        print(name, flush=True)
+        adapter.run_logged(cmd, work, name, env=env, cwd=cwd)
+    return run
+
+
 def build_runtime(work, log, jobs, env):
     """Build fefw-native and pool-sources-list into work/build; rebuild with -B when source content changed."""
     stamp = work / 'build' / RUNTIME_STAMP
@@ -109,8 +120,7 @@ def build_runtime(work, log, jobs, env):
     if old != digest:
         cmd.append('-B')
         print('runtime: built anew, ' + ('its sources differ from the last build' if old else 'no record of the sources it was built from'), flush=True)
-    with Path(log).open('w') as f:
-        subprocess.run(cmd, cwd=work, stdout=f, stderr=subprocess.STDOUT, check=True, env=env)
+    adapter.run_to_log(cmd, log, Path(log).stem, env=env, cwd=work)   # a failure names the log (step_runner)
     stamp.parent.mkdir(parents=True, exist_ok=True)
     stamp.write_text(digest + '\n')
 
@@ -221,10 +231,8 @@ def resolve_lists(tree, folder, logs, shared=None, mode='full'):
     for path in (title, manifest):
         path.unlink(missing_ok=True)
     log = Path(logs) / 'shader-list-resolve.log'
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open('w') as f:
-        subprocess.run([sys.executable, '-I', '-B', GAME / 'scripts/shader_list.py', 'resolve', seed, shared, manifest, title],
-                       cwd=GAME, stdout=f, stderr=subprocess.STDOUT, check=True)
+    adapter.run_to_log([sys.executable, '-I', '-B', GAME / 'scripts/shader_list.py', 'resolve', seed, shared, manifest, title],
+                       log, 'shader-list-resolve', cwd=GAME)
     for path in (title, manifest):
         if not path.is_file():
             raise ValueError(f'the shader list resolve wrote no {path}; see {log}')
@@ -631,9 +639,7 @@ def package_app(work, tree, out, game_data_mode='app', game_data_folder=None, sh
     prepared = shader_bundle(tree, shader_record, mode) if shader_record else None
     piped = pipeline_bundle(tree, pipelines, suffix) if pipelines else None
     took('shader data and pipeline bundles')
-    temporary = out.with_name('.' + out.name + '.ready')
-    if temporary.exists():
-        raise ValueError('unfinished App staging directory exists; left untouched: ' + str(temporary))
+    temporary = build_helpers().new_app_staging(out)
     mac = temporary / 'Contents/MacOS'
     res = temporary / 'Contents/Resources'
     data = res / 'totk'
@@ -751,7 +757,7 @@ def seed_context_matches(tree, metadata):
     return False
 
 
-def update_blocker(work, mode='full', remake=False):
+def update_blocker(work, mode='full', remake=False, app=None):
     work = Path(work)
     tree = work / 'fefw'
     seed, libraries, _ = shader_dirs(tree, 'title' if mode == 'title' else 'full')
@@ -760,6 +766,10 @@ def update_blocker(work, mode='full', remake=False):
     for needed in (*shaders, tree / 'extracted/fefw/romfs/index.json', tree / 'rewritten/fefw'):
         if not needed.exists():
             return f'{needed} is missing: run the full build once with this work folder'
+    if app:   # the app's own game data stands in for a work folder's that is gone
+        why = build_helpers().image_blocker(tree, 'fefw', app)
+        if why:
+            return why
     if mode != 'title' and not remake:
         try:
             metadata = json.loads(manifest.read_text())
@@ -784,7 +794,7 @@ def update_runtime(app, work=None, remake=False, shared=None):
     mode = shader_mode(app)
     if mode == 'none':
         mode = 'full'
-    blocker = update_blocker(work, mode, remake=remake)
+    blocker = update_blocker(work, mode, remake=remake, app=app)
     if blocker:
         raise ValueError(blocker)
     if remake and mode != 'title':
@@ -796,6 +806,7 @@ def update_runtime(app, work=None, remake=False, shared=None):
             told = True
         time.sleep(5)
     start = time.monotonic()
+    build_helpers().restore_image(tree, 'fefw', app)
     sync_tree(GAME, tree)
     logs = work / 'logs'
     logs.mkdir(exist_ok=True)
@@ -803,10 +814,7 @@ def update_runtime(app, work=None, remake=False, shared=None):
     env = dict(os.environ, DM_RULESET='native', DM_PRIVATE_GATES='0')
     build_runtime(work, logs / 'native-runtime.log', os.cpu_count() or 4, env)
 
-    def run(cmd, name, cwd=tree):
-        print(name, flush=True)
-        with (logs / (name + '.log')).open('w') as f:
-            subprocess.run([str(x) for x in cmd], cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT, check=True)
+    run = step_runner(work, env, tree)
 
     install_translator(tree)
     shader_steps(work, tree, logs, run, shared=shared, mode=mode)
@@ -837,10 +845,7 @@ def update_shaders(app, listfile, work=None):
     logs.mkdir(exist_ok=True)
     env = dict(os.environ, DM_RULESET='native', DM_PRIVATE_GATES='0')
 
-    def run(cmd, name, cwd=tree):
-        print(name, flush=True)
-        with (logs / (name + '.log')).open('w') as f:
-            subprocess.run([str(x) for x in cmd], cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT, check=True)
+    run = step_runner(work, env, tree)
 
     install_translator(tree)
     shader_steps(work, tree, logs, run, shared=listfile)
@@ -947,14 +952,11 @@ def build(args, source):
     sync_tree(GAME, tree)
     env = dict(os.environ, DM_RULESET='native', DM_PRIVATE_GATES='0')
 
-    def run(cmd, name, cwd=tree):
-        print(name, flush=True)
-        with (logs / (name + '.log')).open('w') as f:
-            subprocess.run([str(x) for x in cmd], cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT, check=True)
+    run = step_runner(work, env, tree)
 
     py = work / 'venv/bin/python'
     if not py.exists():
-        run([sys.executable, '-m', 'venv', work / 'venv'], 'python-environment', work)
+        run([sys.executable, '-m', 'venv', '--clear', work / 'venv'], 'python-environment', work)
     dependencies = subprocess.run([py, '-c', 'import cryptography,lz4.block,capstone,zbic'], capture_output=True)
     if dependencies.returncode:
         run([py, '-m', 'pip', 'install', '-r', GAME / 'requirements.txt'], 'python-dependencies', work)
@@ -990,7 +992,7 @@ def build(args, source):
                          '--romfs-output', romfs], 'import-adopted-romfs')
                     print(f'RomFS: taken from the game library ({library}), verified and indexed without repacking', flush=True)
                     adopted = True
-                except subprocess.CalledProcessError as e:
+                except ValueError as e:
                     print(f'RomFS: could not adopt {library} ({e}); packing from source', flush=True)
                     shutil.rmtree(extracted, ignore_errors=True)
             if not adopted:
@@ -1035,7 +1037,7 @@ def build(args, source):
     if icon_spec.is_file():
         try:
             run([py, 'scripts/extract_app_icon.py', '--original', icon_spec, '--output', 'build/AppIcon.icns'], 'app-icon')
-        except subprocess.CalledProcessError:
+        except ValueError:
             print('   no app icon, the app gets the default one (logs/app-icon.log says why)', flush=True)
     mode = shader_mode()
     if mode == 'none':

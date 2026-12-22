@@ -66,6 +66,7 @@ typedef struct {
  const Symbol *symbols; unsigned nsym; const Reloc *relocs; unsigned nreloc;
  const Gate *gates; unsigned ngate; unsigned *hash, hash_mask;
  uint8_t *base; unsigned relative, symbolic, cross, weak;
+ unsigned interposed; const char *first_interposed;   /* references bound to an earlier module's definition (symbol_bind.h) */
 } Module;
 extern pthread_key_t runtime_keys[8];
 _Noreturn void runtime_fail(const char *message);
@@ -1057,6 +1058,15 @@ int runtime_controls_handle_key(unsigned code,unsigned modifiers);
 void runtime_front_control_test(const char *command);
 int runtime_render_configure(unsigned w,unsigned h,int quality);
 uint64_t runtime_render_applied(void);
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+
+/* Save sync through a folder the player chooses (runtime/cloud_save.m; fs_host.c and runtime/frontend.m call it) */
+#define RUNTIME_SAVE_SYNC_DEFAULTS "org.macnativegames.save-sync"
+void runtime_cloud_save_start(const char *save_dir, const char *profile_dir);
+void runtime_cloud_save_changed(void);
+void runtime_cloud_save_quit(void);   /* the Mac window closes: uploads what is not uploaded yet */
+void runtime_front_notice(const char *title, const char *detail);   /* runtime/frontend.m: tell the player */
+#endif
 #elif defined(GAME_TOMODACHI)
 /* Forget held buttons and sticks: macOS stops delivering controller events (including releases) while the app is in
    the background, so a button held at focus loss would otherwise stay pressed for the game. */

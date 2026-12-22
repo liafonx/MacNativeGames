@@ -82,6 +82,9 @@
 #endif
 #include <math.h>
 #include <pthread.h>
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+#include <stdatomic.h>
+#endif
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_WONDER)
 #include <stdatomic.h>
 #elif defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_UNICORN)
@@ -140,6 +143,12 @@
 #endif
 #endif
 #include "runtime.h"
+#if TARGET_OS_OSX
+#define MNG_PHONE_GAMEPAD
+#include "phone_input.h"
+#else
+#define phone_merge(seat, next, physical) ((void)0)
+#endif
 #if defined(GAME_MVDK) || defined(GAME_WONDER)
 #include "gamepad_layout.h"   // face buttons by position (PlayStation, Xbox) or label (Nintendo)
 #include "controller_map.h"   // the player's button layout (controls.txt)
@@ -616,6 +625,9 @@ static void refresh_gamepads(void) {
     uint64_t physical2 = 0;
     int index = 0;
     uint64_t physical = (uint64_t)mouseButtons << CONTROLLER_MOUSE_FIRST;
+    phone_merge(0, &next, &physical);
+    if (two_players()) phone_merge(1, &second, &physical2);
+    else phone_merge(1, &next, &physical);
     int32_t nativeLx = 0, nativeLy = 0;
     uint64_t rawAt = 0;
     for (GCController *controller in GCController.controllers) {
@@ -968,6 +980,7 @@ void runtime_gamepad_set_overlay(int (*hook)(uint64_t held, uint64_t pressed)) {
 static void refresh_gamepads(void) {   // on the main queue (controller value handlers and notifications)
     RuntimeGamepadState next = {0};
     uint64_t physical = 0;
+    phone_merge(0, &next, &physical);
     int capture = captureDown;
     for (GCController *controller in GCController.controllers) {
         GCExtendedGamepad *pad = controller.extendedGamepad;
@@ -1141,8 +1154,56 @@ static int32_t stronger_axis(int32_t a, int32_t b) {
     return abs(b) > abs(a) ? b : a;
 }
 
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+static _Atomic int gamepadTypeOverride;   /* 0=auto, 1=Xbox, 2=PlayStation, 3=Switch */
+static _Atomic int gamepadBgEvents;
+
+void runtime_gamepad_type_set(int type) {
+    if (type < 0 || type > 3) type = 0;
+    atomic_store(&gamepadTypeOverride, type);
+}
+int runtime_gamepad_type_get(void) { return atomic_load(&gamepadTypeOverride); }
+void runtime_gamepad_background_set(int on) {
+    atomic_store(&gamepadBgEvents, on ? 1 : 0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        GCController.shouldMonitorBackgroundEvents = on ? YES : NO;
+    });
+}
+void runtime_gamepad_detected_name(char *out, size_t cap) {
+    if (!out || !cap) return;
+    out[0] = 0;
+    for (GCController *c in GCController.controllers) {
+        if (!c.extendedGamepad) continue;
+        const char *name = c.vendorName.UTF8String ?: c.productCategory.UTF8String;
+        if (name && *name) { snprintf(out, cap, "%s", name); return; }
+    }
+}
+
+static int gamepad_names_playstation(const char *text) {
+    if (!text) return 0;
+    return strcasestr(text, "playstation") || strcasestr(text, "dualsense") ||
+           strcasestr(text, "dualshock") || strcasestr(text, "sony");
+}
+
+#endif
 static int face_by_position(GCController *controller) {
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+    int ov = atomic_load(&gamepadTypeOverride);
+    const char *cat = controller.productCategory.UTF8String;
+    const char *ven = controller.vendorName.UTF8String;
+    int is_nintendo = gamepad_names_nintendo(cat) || gamepad_names_nintendo(ven);
+    if (ov == 1) return 0;                    /* Xbox: match A/B/X/Y labels (Xbox A->A, B->B, X->X, Y->Y) */
+    if (ov == 2 || ov == 3) return is_nintendo ? 0 : 1;   /* PlayStation / Switch physical positions (right->A, bottom->B) */
+    /* Auto: respect explicit TOTK_FACE_BUTTONS if set; otherwise Xbox & Nintendo match A/B/X/Y labels, PlayStation uses physical positions. */
+    const char *e = getenv("TOTK_FACE_BUTTONS");
+    if (e && !strcmp(e, "label")) return 0;
+    if (e && !strcmp(e, "position")) return 1;
+    if (is_nintendo) return 0;
+    if (gamepad_names_playstation(cat) || gamepad_names_playstation(ven)) return 1;
+    return 0;
+#else
     return gamepad_face_by_position(controller.productCategory.UTF8String, controller.vendorName.UTF8String);
+#endif
 }
 
 /* The physical buttons held, bit i = controller_physical_names[i]; the face buttons by where they sit
@@ -1176,6 +1237,7 @@ void runtime_gamepad_set_overlay(int (*hook)(uint64_t held, uint64_t pressed)) {
 static void refresh_gamepads(void) {   // on the main queue (controller value handlers and notifications)
     RuntimeGamepadState next = {0};
     uint64_t physical = 0;
+    phone_merge(0, &next, &physical);
     for (GCController *controller in GCController.controllers) {
         GCExtendedGamepad *pad = controller.extendedGamepad;
         if (!pad) continue;
@@ -1318,6 +1380,9 @@ static void refresh_gamepads(void) {
             next.buttons |= runtime_title_physical_buttons?runtime_title_physical_buttons(buttons,controller.productCategory.UTF8String,controller.vendorName.UTF8String):buttons;
         }
     }
+    uint64_t phone = 0;
+    phone_merge(0, &next, &phone);
+    next.buttons |= (phone & ~15ULL) | ((phone & 5) << 1) | ((phone & 10) >> 1);
     next.buttons = gamepad_swap_abxy(next.buttons);
     pthread_mutex_lock(&gamepadLock);
     uint64_t prev = gamepadState.buttons;
@@ -1405,6 +1470,7 @@ static uint64_t gamepad_buttons(GCExtendedGamepad *pad, int by_position) {
 static void refresh_gamepads(void) {
     RuntimeGamepadState next = {0};
     uint64_t physical = 0;
+    phone_merge(0, &next, &physical);
     for (GCController *controller in GCController.controllers) {
         GCExtendedGamepad *pad = controller.extendedGamepad;
         if (!pad) continue;
@@ -1896,6 +1962,7 @@ void runtime_mouse_release(void) {   /* main thread: the window let the pointer 
 static void refresh_gamepads(void) {
     RuntimeGamepadState next = {0};
     uint64_t physical = (uint64_t)mouseButtons << CONTROLLER_MOUSE_FIRST;
+    phone_merge(0, &next, &physical);
     int32_t nativeLx = 0, nativeLy = 0, nativeRx = 0, nativeRy = 0;
     uint64_t rawAt = 0, rawRightAt = 0;
     for (GCController *controller in GCController.controllers) {
@@ -2160,6 +2227,7 @@ static uint64_t gamepad_buttons(GCExtendedGamepad *pad, int by_position) {
 static void refresh_gamepads(void) {
     RuntimeGamepadState next = {0};
     uint64_t physical = 0;
+    phone_merge(0, &next, &physical);
     for (GCController *controller in GCController.controllers) {
         GCExtendedGamepad *pad = controller.extendedGamepad;
         if (!pad) continue;
@@ -2753,6 +2821,7 @@ void runtime_mouse_release(void) {   /* main thread: the window let the pointer 
 static void refresh_gamepads(void) {
     RuntimeGamepadState next = {0};
     uint64_t physical = (uint64_t)mouseButtons << CONTROLLER_MOUSE_FIRST;
+    phone_merge(0, &next, &physical);
     int32_t nativeLx = 0, nativeLy = 0, nativeRx = 0, nativeRy = 0;
     uint64_t rawAt = 0, rawRightAt = 0;
     for (GCController *controller in GCController.controllers) {
@@ -2863,6 +2932,7 @@ static uint64_t gamepad_buttons(GCExtendedGamepad *pad, int by_position) {
 static void refresh_gamepads(void) {
     RuntimeGamepadState next = {0};
     uint64_t physical = 0;
+    phone_merge(0, &next, &physical);
     for (GCController *controller in GCController.controllers) {
         GCExtendedGamepad *pad = controller.extendedGamepad;
         if (!pad) continue;
@@ -3382,6 +3452,7 @@ static void awake_note_input(void) {   /* any thread */
 static void refresh_gamepads(void) {
     RuntimeGamepadState next = {0};
     uint64_t physical = (uint64_t)mouseButtons << CONTROLLER_MOUSE_FIRST;
+    phone_merge(0, &next, &physical);
     for (GCController *controller in GCController.controllers) {
         GCExtendedGamepad *pad = controller.extendedGamepad;
         if (!pad) continue;
@@ -3638,6 +3709,7 @@ static uint64_t gamepad_buttons(GCExtendedGamepad *pad, int by_position) {
 static void refresh_gamepads(void) {
     RuntimeGamepadState next = {0};
     uint64_t physical = 0;
+    phone_merge(0, &next, &physical);
     for (GCController *controller in GCController.controllers) {
         GCExtendedGamepad *pad = controller.extendedGamepad;
         if (!pad) continue;
@@ -4167,6 +4239,7 @@ void runtime_mouse_release(void) {   /* main thread: the window let the pointer 
 static void refresh_gamepads(void) {
     RuntimeGamepadState next = {0};
     uint64_t physical = (uint64_t)mouseButtons << CONTROLLER_MOUSE_FIRST;
+    phone_merge(0, &next, &physical);
     int32_t nativeLx = 0, nativeLy = 0, nativeRx = 0, nativeRy = 0;
     uint64_t rawAt = 0, rawRightAt = 0;
     for (GCController *controller in GCController.controllers) {
@@ -4250,6 +4323,7 @@ static uint64_t gamepad_buttons(GCExtendedGamepad *pad, int by_position) {
 static void refresh_gamepads(void) {
     RuntimeGamepadState next = {0};
     uint64_t physical = 0;
+    phone_merge(0, &next, &physical);
     for (GCController *controller in GCController.controllers) {
         GCExtendedGamepad *pad = controller.extendedGamepad;
         if (!pad) continue;
@@ -4327,9 +4401,16 @@ static void refresh_gamepads(void) {
 #endif
     RuntimeGamepadState next = {0};
     uint64_t physical = mouse_physical();
+    phone_merge(0, &next, &physical);
+#if TARGET_OS_OSX
+    if (phonePads[0].connected) gamepad_game_dsu_input(phonePads[0].buttons || next.lx || next.ly || next.rx || next.ry);
+#endif
     int32_t nativeLx = 0, nativeLy = 0, nativeRx = 0, nativeRy = 0;
     uint64_t rawAt = 0, rawRightAt = 0;
     int capture = captureDown;
+#ifdef GAMEPAD_GAME_TOUCHPAD
+    GamepadTouchpad touchpad = {0};
+#endif
     for (GCController *controller in GCController.controllers) {
         GCExtendedGamepad *pad = controller.extendedGamepad;
         if (!pad) continue;
@@ -4338,6 +4419,9 @@ static void refresh_gamepads(void) {
         float rx = pad.rightThumbstick.xAxis.value, ry = pad.rightThumbstick.yAxis.value;
         const float axes[] = {lx, ly, rx, ry};
         gamepad_game_pad_input(controller, padPhysical, axes, atomic_load(&controllerType));
+#ifdef GAMEPAD_GAME_TOUCHPAD
+        gamepad_game_touchpad_sample(&touchpad, pad);
+#endif
         next.connected = 1;
         physical |= padPhysical;
         if (!capture && pad.buttons[GCInputButtonShare].isPressed) capture = 1;   /* the capture button (see runtime_capture_set_hook) */
@@ -4378,6 +4462,28 @@ static RuntimeGamepadState pad_state(const PadSample *s) {
     if (s->leftAt && now - s->leftAt <= 250000000ULL) {
         out.lx = stronger_axis(out.lx, s->lx); out.ly = stronger_axis(out.ly, s->ly);
 #else
+#if defined(GAME_OOT) && TARGET_OS_OSX && defined(MNG_SWITCH2_PRO)
+    // Merge before tap/toggle mapping. Keep the calibrated radial dead zone from the BLE report.
+    Switch2ProInput pro;
+    static int homeDown;
+    if (switch2_pro_read(&pro)) {
+        next.connected = 1;
+        physical |= pro.buttons;
+        capture |= pro.capture;
+        next.lx = stronger_axis(next.lx, pro.axes[0]);
+        next.ly = stronger_axis(next.ly, pro.axes[1]);
+        next.rx = stronger_axis(next.rx, pro.axes[2]);
+        next.ry = stronger_axis(next.ry, pro.axes[3]);
+        const float axes[] = {pro.axes[0]/32767.f, pro.axes[1]/32767.f, pro.axes[2]/32767.f, pro.axes[3]/32767.f};
+        gamepad_game_hid_input(pro.buttons, axes);
+        if (pro.home && !homeDown) {
+            pthread_mutex_lock(&gamepadLock);
+            if (settingsShortcutEnabled) settingsShortcutPending = 1;
+            pthread_mutex_unlock(&gamepadLock);
+        }
+        homeDown = pro.home;
+    } else homeDown = 0;
+#endif
     if (hidPad.present) {
         const float axes[] = {hidPad.lx / 32767.f, hidPad.ly / 32767.f, hidPad.rx / 32767.f, hidPad.ry / 32767.f};
         gamepad_game_hid_input(hidPad.buttons, axes);
@@ -4646,6 +4752,7 @@ static void refresh_gamepads(void) {
         merge_pad(&next[EXTRA_PADS].native, &pad);
     }
 #endif
+    for (int i = 0; i < 2; i++) phone_merge(i, &next[i].native, &next[i].native.buttons);
     next[0].native.buttons |= mouse_physical();
     PadSample combined = combined_sample(next);
     if (capture && !captureSeen && captureHook) captureHook();
@@ -4703,6 +4810,7 @@ static void refresh_gamepads(void) {
         merge_pad(&next[EXTRA_PADS].native, &pad);
     }
 #endif
+    for (int i = 0; i < 2; i++) phone_merge(i, &next[i].native, &next[i].native.buttons);
     next[0].native.buttons |= mouse_physical();
     PadSample combined = combined_sample(next);
     if (capture && !captureSeen && captureHook) captureHook();
@@ -4835,6 +4943,9 @@ static void refresh_gamepads(void) {
 #else
     textEdges |= (physical & CONTROLLER_OWN_BUTTONS) & ~textPad.buttons;
     textPad = next; textPad.buttons = physical & CONTROLLER_OWN_BUTTONS;
+#ifdef GAMEPAD_GAME_TOUCHPAD
+    gamepad_game_touchpad_update(touchpad);
+#endif
     pressedEdges |= next.buttons & ~gamepadState.buttons;
     int changed = next.buttons != gamepadState.buttons || next.lx != gamepadState.lx || next.ly != gamepadState.ly ||
                   next.rx != gamepadState.rx || next.ry != gamepadState.ry;
@@ -6057,6 +6168,9 @@ void runtime_gamepad_clear_player(int player) {     /* -1: focus loss or shared 
     settingsShortcutDown = settingsShortcutPending = 0;
     captureDown = captureSeen = 0;   /* a button held at focus loss must not shoot on the way back */
     screenshotHold = (ControllerHold){0};   /* nor finish a screenshot hold */
+#ifdef GAMEPAD_GAME_TOUCHPAD
+    gamepad_game_touchpad_clear();   /* focus or UI capture changed, the device is still attached */
+#endif
     mouse_reset_locked();
 #endif
     pthread_mutex_unlock(&gamepadLock);

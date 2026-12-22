@@ -1,3 +1,4 @@
+#include "exit_reason.h"   /* every way out says why (each game's part below) */
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_UNICORN) || defined(GAME_WONDER)
 /* Game slot: at most one game (or GPU probe) runs at a time on this Mac.
    One game takes about 6.6 GB of the 16 GB; two need about 13 GB, and exhausted memory is what made the GPU driver
@@ -261,7 +262,7 @@ static void dry_run(void) {   /* tests: hold the slot like a game would, without
     double s = atof(e);
     fprintf(stderr, "[game-slot] dry run: holding the slot %.1f s\n", s);
     for (double t = 0; t < s; t += 0.05) usleep(50000);
-    exit(0);
+    mng_exit(0, "exit-slot-dryrun", "TOTK_GAME_SLOT_DRYRUN: held the slot %.1f s (a test)", s);
 }
 
 void runtime_game_slot_acquire(const char *mode) {
@@ -296,7 +297,9 @@ void runtime_game_slot_acquire(const char *mode) {
 
     lock_fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lock_fd < 0) slot_fail("cannot open", lock_path);
-    int user = !strcmp(owner, "user"), ignore_legacy = test_ignores_legacy();
+    /* the user's game never waits for games in other slots: several games may run at once (user 2026-12-13: "允许 同时启动多个游戏，
+       除非测试性能"); a test game (owner not user) still waits until no other game runs, so its numbers are its own */
+    int user = !strcmp(owner, "user"), ignore_legacy = user || test_ignores_legacy();
     const char *mw = getenv("TOTK_GAME_SLOT_WAIT");
     double max_wait = mw ? atof(mw) : -1;
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
@@ -334,7 +337,7 @@ void runtime_game_slot_acquire(const char *mode) {
         time_t now = time(NULL);
         if (max_wait >= 0 && now - start >= max_wait) {
             fprintf(stderr, "[game-slot] 等了 %lld 秒还没轮到（%s）；TOTK_GAME_SLOT_WAIT=%s，退出 75\n", (long long)(now - start), reason, mw);
-            exit(75);
+            mng_exit(75, "exit-slot-wait", "waited %lld s for the game slot (%s); TOTK_GAME_SLOT_WAIT=%s", (long long)(now - start), reason, mw);
         }
         if (strcmp(key, last_key) || now - last_log >= 30) {
             fprintf(stderr, "[game-slot] 等待游戏位置：%s\n", reason);
@@ -618,7 +621,7 @@ static void dry_run(void) {   /* tests: hold the slot like a game would, without
     double s = atof(e);
     fprintf(stderr, "[game-slot] dry run: holding the slot %.1f s\n", s);
     for (double t = 0; t < s; t += 0.05) usleep(50000);
-    exit(0);
+    mng_exit(0, "exit-slot-dryrun", "TOTK_GAME_SLOT_DRYRUN: held the slot %.1f s (a test)", s);
 }
 
 void runtime_game_slot_acquire(const char *mode) {
@@ -653,7 +656,9 @@ void runtime_game_slot_acquire(const char *mode) {
 
     lock_fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lock_fd < 0) slot_fail("cannot open", lock_path);
-    int user = !strcmp(owner, "user"), ignore_legacy = test_ignores_legacy();
+    /* the user's game never waits for games in other slots: several games may run at once (user 2026-12-13: "允许 同时启动多个游戏，
+       除非测试性能"); a test game (owner not user) still waits until no other game runs, so its numbers are its own */
+    int user = !strcmp(owner, "user"), ignore_legacy = user || test_ignores_legacy();
     const char *mw = getenv("TOTK_GAME_SLOT_WAIT");
     double max_wait = mw ? atof(mw) : -1;
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
@@ -691,7 +696,7 @@ void runtime_game_slot_acquire(const char *mode) {
         time_t now = time(NULL);
         if (max_wait >= 0 && now - start >= max_wait) {
             fprintf(stderr, "[game-slot] 等了 %lld 秒还没轮到（%s）；TOTK_GAME_SLOT_WAIT=%s，退出 75\n", (long long)(now - start), reason, mw);
-            exit(75);
+            mng_exit(75, "exit-slot-wait", "waited %lld s for the game slot (%s); TOTK_GAME_SLOT_WAIT=%s", (long long)(now - start), reason, mw);
         }
         if (strcmp(key, last_key) || now - last_log >= 30) {
             fprintf(stderr, "[game-slot] 等待游戏位置：%s\n", reason);
@@ -975,7 +980,7 @@ static void dry_run(void) {   /* tests: hold the slot like a game would, without
     double s = atof(e);
     fprintf(stderr, "[game-slot] dry run: holding the slot %.1f s\n", s);
     for (double t = 0; t < s; t += 0.05) usleep(50000);
-    exit(0);
+    mng_exit(0, "exit-slot-dryrun", "TOTK_GAME_SLOT_DRYRUN: held the slot %.1f s (a test)", s);
 }
 
 void runtime_game_slot_acquire(const char *mode) {
@@ -1010,7 +1015,9 @@ void runtime_game_slot_acquire(const char *mode) {
 
     lock_fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lock_fd < 0) slot_fail("cannot open", lock_path);
-    int user = !strcmp(owner, "user"), ignore_legacy = test_ignores_legacy();
+    /* the user's game never waits for games in other slots: several games may run at once (user 2026-12-13: "允许 同时启动多个游戏，
+       除非测试性能"); a test game (owner not user) still waits until no other game runs, so its numbers are its own */
+    int user = !strcmp(owner, "user"), ignore_legacy = user || test_ignores_legacy();
     const char *mw = getenv("TOTK_GAME_SLOT_WAIT");
     double max_wait = mw ? atof(mw) : -1;
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
@@ -1048,7 +1055,7 @@ void runtime_game_slot_acquire(const char *mode) {
         time_t now = time(NULL);
         if (max_wait >= 0 && now - start >= max_wait) {
             fprintf(stderr, "[game-slot] 等了 %lld 秒还没轮到（%s）；TOTK_GAME_SLOT_WAIT=%s，退出 75\n", (long long)(now - start), reason, mw);
-            exit(75);
+            mng_exit(75, "exit-slot-wait", "waited %lld s for the game slot (%s); TOTK_GAME_SLOT_WAIT=%s", (long long)(now - start), reason, mw);
         }
         if (strcmp(key, last_key) || now - last_log >= 30) {
             fprintf(stderr, "[game-slot] 等待游戏位置：%s\n", reason);
@@ -1331,7 +1338,7 @@ static void dry_run(void) {   /* tests: hold the slot like a game would, without
     double s = atof(e);
     fprintf(stderr, "[game-slot] dry run: holding the slot %.1f s\n", s);
     for (double t = 0; t < s; t += 0.05) usleep(50000);
-    exit(0);
+    mng_exit(0, "exit-slot-dryrun", "TOTK_GAME_SLOT_DRYRUN: held the slot %.1f s (a test)", s);
 }
 
 void runtime_game_slot_acquire(const char *mode) {
@@ -1366,7 +1373,9 @@ void runtime_game_slot_acquire(const char *mode) {
 
     lock_fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lock_fd < 0) slot_fail("cannot open", lock_path);
-    int user = !strcmp(owner, "user"), ignore_legacy = test_ignores_legacy();
+    /* the user's game never waits for games in other slots: several games may run at once (user 2026-12-13: "允许 同时启动多个游戏，
+       除非测试性能"); a test game (owner not user) still waits until no other game runs, so its numbers are its own */
+    int user = !strcmp(owner, "user"), ignore_legacy = user || test_ignores_legacy();
     const char *mw = getenv("PSV_GAME_SLOT_WAIT");
     double max_wait = mw ? atof(mw) : -1;
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
@@ -1404,7 +1413,7 @@ void runtime_game_slot_acquire(const char *mode) {
         time_t now = time(NULL);
         if (max_wait >= 0 && now - start >= max_wait) {
             fprintf(stderr, "[game-slot] 等了 %lld 秒还没轮到（%s）；PSV_GAME_SLOT_WAIT=%s，退出 75\n", (long long)(now - start), reason, mw);
-            exit(75);
+            mng_exit(75, "exit-slot-wait", "waited %lld s for the game slot (%s); PSV_GAME_SLOT_WAIT=%s", (long long)(now - start), reason, mw);
         }
         if (strcmp(key, last_key) || now - last_log >= 30) {
             fprintf(stderr, "[game-slot] 等待游戏位置：%s\n", reason);
@@ -1688,7 +1697,7 @@ static void dry_run(void) {   /* tests: hold the slot like a game would, without
     double s = atof(e);
     fprintf(stderr, "[game-slot] dry run: holding the slot %.1f s\n", s);
     for (double t = 0; t < s; t += 0.05) usleep(50000);
-    exit(0);
+    mng_exit(0, "exit-slot-dryrun", "TOTK_GAME_SLOT_DRYRUN: held the slot %.1f s (a test)", s);
 }
 
 void runtime_game_slot_acquire(const char *mode) {
@@ -1723,7 +1732,9 @@ void runtime_game_slot_acquire(const char *mode) {
 
     lock_fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lock_fd < 0) slot_fail("cannot open", lock_path);
-    int user = !strcmp(owner, "user"), ignore_legacy = test_ignores_legacy();
+    /* the user's game never waits for games in other slots: several games may run at once (user 2026-12-13: "允许 同时启动多个游戏，
+       除非测试性能"); a test game (owner not user) still waits until no other game runs, so its numbers are its own */
+    int user = !strcmp(owner, "user"), ignore_legacy = user || test_ignores_legacy();
     const char *mw = getenv("TOTK_GAME_SLOT_WAIT");
     double max_wait = mw ? atof(mw) : -1;
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
@@ -1761,7 +1772,7 @@ void runtime_game_slot_acquire(const char *mode) {
         time_t now = time(NULL);
         if (max_wait >= 0 && now - start >= max_wait) {
             fprintf(stderr, "[game-slot] 等了 %lld 秒还没轮到（%s）；TOTK_GAME_SLOT_WAIT=%s，退出 75\n", (long long)(now - start), reason, mw);
-            exit(75);
+            mng_exit(75, "exit-slot-wait", "waited %lld s for the game slot (%s); TOTK_GAME_SLOT_WAIT=%s", (long long)(now - start), reason, mw);
         }
         if (strcmp(key, last_key) || now - last_log >= 30) {
             fprintf(stderr, "[game-slot] 等待游戏位置：%s\n", reason);
@@ -2045,7 +2056,7 @@ static void dry_run(void) {   /* tests: hold the slot like a game would, without
     double s = atof(e);
     fprintf(stderr, "[game-slot] dry run: holding the slot %.1f s\n", s);
     for (double t = 0; t < s; t += 0.05) usleep(50000);
-    exit(0);
+    mng_exit(0, "exit-slot-dryrun", "TOTK_GAME_SLOT_DRYRUN: held the slot %.1f s (a test)", s);
 }
 
 void runtime_game_slot_acquire(const char *mode) {
@@ -2080,7 +2091,9 @@ void runtime_game_slot_acquire(const char *mode) {
 
     lock_fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lock_fd < 0) slot_fail("cannot open", lock_path);
-    int user = !strcmp(owner, "user"), ignore_legacy = test_ignores_legacy();
+    /* the user's game never waits for games in other slots: several games may run at once (user 2026-12-13: "允许 同时启动多个游戏，
+       除非测试性能"); a test game (owner not user) still waits until no other game runs, so its numbers are its own */
+    int user = !strcmp(owner, "user"), ignore_legacy = user || test_ignores_legacy();
     const char *mw = getenv("TOTK_GAME_SLOT_WAIT");
     double max_wait = mw ? atof(mw) : -1;
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
@@ -2118,7 +2131,7 @@ void runtime_game_slot_acquire(const char *mode) {
         time_t now = time(NULL);
         if (max_wait >= 0 && now - start >= max_wait) {
             fprintf(stderr, "[game-slot] 等了 %lld 秒还没轮到（%s）；TOTK_GAME_SLOT_WAIT=%s，退出 75\n", (long long)(now - start), reason, mw);
-            exit(75);
+            mng_exit(75, "exit-slot-wait", "waited %lld s for the game slot (%s); TOTK_GAME_SLOT_WAIT=%s", (long long)(now - start), reason, mw);
         }
         if (strcmp(key, last_key) || now - last_log >= 30) {
             fprintf(stderr, "[game-slot] 等待游戏位置：%s\n", reason);
@@ -2402,7 +2415,7 @@ static void dry_run(void) {   /* tests: hold the slot like a game would, without
     double s = atof(e);
     fprintf(stderr, "[game-slot] dry run: holding the slot %.1f s\n", s);
     for (double t = 0; t < s; t += 0.05) usleep(50000);
-    exit(0);
+    mng_exit(0, "exit-slot-dryrun", "TOTK_GAME_SLOT_DRYRUN: held the slot %.1f s (a test)", s);
 }
 
 void runtime_game_slot_acquire(const char *mode) {
@@ -2437,7 +2450,9 @@ void runtime_game_slot_acquire(const char *mode) {
 
     lock_fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lock_fd < 0) slot_fail("cannot open", lock_path);
-    int user = !strcmp(owner, "user"), ignore_legacy = test_ignores_legacy();
+    /* the user's game never waits for games in other slots: several games may run at once (user 2026-12-13: "允许 同时启动多个游戏，
+       除非测试性能"); a test game (owner not user) still waits until no other game runs, so its numbers are its own */
+    int user = !strcmp(owner, "user"), ignore_legacy = user || test_ignores_legacy();
     const char *mw = getenv("TOTK_GAME_SLOT_WAIT");
     double max_wait = mw ? atof(mw) : -1;
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
@@ -2475,7 +2490,7 @@ void runtime_game_slot_acquire(const char *mode) {
         time_t now = time(NULL);
         if (max_wait >= 0 && now - start >= max_wait) {
             fprintf(stderr, "[game-slot] 等了 %lld 秒还没轮到（%s）；TOTK_GAME_SLOT_WAIT=%s，退出 75\n", (long long)(now - start), reason, mw);
-            exit(75);
+            mng_exit(75, "exit-slot-wait", "waited %lld s for the game slot (%s); TOTK_GAME_SLOT_WAIT=%s", (long long)(now - start), reason, mw);
         }
         if (strcmp(key, last_key) || now - last_log >= 30) {
             fprintf(stderr, "[game-slot] 等待游戏位置：%s\n", reason);
@@ -2617,8 +2632,8 @@ static int pid_same(pid_t pid, uint64_t start) { return start && pid_start(pid) 
 static int slot_path_is_game(const char *path) {
     const char *b = strrchr(path, '/'); b = b ? b + 1 : path;
     if (b - path >= 16 && !strncmp(b - 16, "/Contents/MacOS/", 16) &&
-        (!strcmp(b, "TOTK") || !strcmp(b, "TOTK2") || !strcmp(b, "BotW") || !strcmp(b, "Bananza") || !strcmp(b, "Pokopia") ||
-         !strcmp(b, "FortunesWeave") || !strcmp(b, "OcarinaOfTime"))) return 1;   /* the Mac apps' games (build_app.py APPS; games/oot/build.py) */
+        (!strcmp(b, "TOTK") || !strcmp(b, "TOTK2") || !strcmp(b, "BotW") || !strcmp(b, "BotW2") || !strcmp(b, "Bananza") || !strcmp(b, "Pokopia") ||
+         !strcmp(b, "FortunesWeave") || !strcmp(b, "OcarinaOfTime") || !strcmp(b, "SplatoonRaiders"))) return 1;   /* the Mac apps' games (build_app.py APPS; games/oot/build.py) */
     return !strncmp(b, "totk-native", 11) || !strncmp(b, "oot-native", 10) || !strncmp(b, "fefw-native", 11);   /* also renamed copies such as totk-native.base */
 }
 static int pid_is_game(pid_t pid) {
@@ -2780,7 +2795,7 @@ static void dry_run(void) {   /* tests: hold the slot like a game would, without
     double s = atof(e);
     fprintf(stderr, "[game-slot] dry run: holding the slot %.1f s\n", s);
     for (double t = 0; t < s; t += 0.05) usleep(50000);
-    exit(0);
+    mng_exit(0, "exit-slot-dryrun", "TOTK_GAME_SLOT_DRYRUN: held the slot %.1f s (a test)", s);
 }
 
 /* An agent's game closes itself when nobody uses it (agent_slot_limit.h). input.c reports each input-file command and
@@ -2813,6 +2828,9 @@ static void agent_close(AgentLimit why, double now, double shown, double last) {
     }
     fprintf(stderr, "[slot] agent game %s closed: %s\n", owner, line);
     history("agent-close", extra);
+    static char close_why[320];   /* kept: mng_close_because keeps the pointer */
+    snprintf(close_why, sizeof close_why, "the test slot's watchdog (agent game %s: %s)", owner, line);
+    mng_close_because(close_why);
     runtime_front_request_close();
 }
 
@@ -2827,9 +2845,7 @@ static void *agent_watch(void *arg) {
             if (now - closed_at < AGENT_CLOSE_STOP_S) continue;
             fprintf(stderr, "[slot] agent game %s still running %d s after its close request: stopping it (SIGTERM)\n", owner, AGENT_CLOSE_STOP_S);
             history("agent-stop", "reason=close-request-ignored");
-            kill(getpid(), SIGTERM);
-            closed_at = now;   /* once more after another AGENT_CLOSE_STOP_S if it is still there */
-            continue;
+            mng__fail(128 + SIGTERM, "exit-agent-stop", "an agent\'s game still running %d s after its close request", AGENT_CLOSE_STOP_S);
         }
         if (shown < 0 && dm_nvn_frame_count()) shown = now;
         double cmd = agent_clock_s(atomic_load(&agent_command_ns)), user = agent_clock_s(atomic_load(&agent_user_ns));
@@ -2900,7 +2916,9 @@ void runtime_game_slot_acquire(const char *mode) {
 
     lock_fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lock_fd < 0) slot_fail("cannot open", lock_path);
-    int user = !strcmp(owner, "user"), ignore_legacy = test_ignores_legacy();
+    /* the user's game never waits for games in other slots: several games may run at once (user 2026-12-13: "允许 同时启动多个游戏，
+       除非测试性能"); a test game (owner not user) still waits until no other game runs, so its numbers are its own */
+    int user = !strcmp(owner, "user"), ignore_legacy = user || test_ignores_legacy();
     const char *mw = getenv("TOTK_GAME_SLOT_WAIT");
     double max_wait = mw ? atof(mw) : -1;
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
@@ -2938,7 +2956,7 @@ void runtime_game_slot_acquire(const char *mode) {
         time_t now = time(NULL);
         if (max_wait >= 0 && now - start >= max_wait) {
             fprintf(stderr, "[game-slot] 等了 %lld 秒还没轮到（%s）；TOTK_GAME_SLOT_WAIT=%s，退出 75\n", (long long)(now - start), reason, mw);
-            exit(75);
+            mng_exit(75, "exit-slot-wait", "waited %lld s for the game slot (%s); TOTK_GAME_SLOT_WAIT=%s", (long long)(now - start), reason, mw);
         }
         if (strcmp(key, last_key) || now - last_log >= 30) {
             fprintf(stderr, "[game-slot] 等待游戏位置：%s\n", reason);

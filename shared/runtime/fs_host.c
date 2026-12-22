@@ -13,6 +13,7 @@ int runtime_module_offset(uint64_t pc, const char **name, uint64_t *off);   /* l
 #endif
 #endif
 #include "fs_host.h"
+#include "handle_close.h"   /* the closes of files and directories (PR #2564) */
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_WONDER)
 #else
 #if defined(GAME_OT0) || defined(GAME_PLA)
@@ -190,6 +191,9 @@ struct RomEntry; typedef struct { DIR *dir; char path[1024]; int mode; struct Ro
 #endif
 static Mount mounts[16];
 static File files[NFILES];
+/* Whether each file slot is open, and what each file and directory slot last held (handle_close.h): a host file can
+   have descriptor 0, so a free file slot is not "fd 0". */
+static HandleNote file_notes[NFILES], dir_notes[NDIRS];
 static Dir dirs[NDIRS];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_WONDER)
@@ -226,6 +230,13 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 
 static void need(int c, const char *m) { if (!c) runtime_fail(m); }
 
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+/* cloud_save.m (the game binary); standalone tests that link this file alone keep their saves local. */
+__attribute__((weak)) void runtime_cloud_save_start(const char *save_dir, const char *profile_dir) { (void)save_dir; (void)profile_dir; }
+__attribute__((weak)) void runtime_cloud_save_changed(void) {}
+__attribute__((weak)) void runtime_cloud_save_quit(void) {}
+
+#endif
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_WONDER)
 /* Save in progress: a save-data file open for writing, or save data changed in the last 3 s and not committed yet (TOTK
    writes a slot's files back to back and then commits; between the files nothing is open for a moment). */
@@ -288,6 +299,9 @@ static void init(void) {
     snprintf(p, sizeof p, "%s/save", profile); make_dir(p);
     need(snprintf(save_root, sizeof save_root, "%s/save/%016llx%016llx", profile, (unsigned long long)uid[1], (unsigned long long)uid[0]) < (int)sizeof save_root, "save path");
     make_dir(save_root);                                   /* launcher-style EnsureSaveData */
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+    runtime_cloud_save_start(save_root, profile);          /* the sync folder's copy, when it is newer, before the game reads a save */
+#endif
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_WONDER)
 #else
 #if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_PSV) || defined(GAME_SSBU) || defined(GAME_XC3)
@@ -620,6 +634,17 @@ static void close_cache_list(uint64_t h) { free((void *)(uintptr_t)h); }
 static unsigned char save_exists_own(const uint64_t *uid) { return save_exists(TOTK_APPLICATION_ID, uid); }
 static unsigned ensure_save(const uint64_t *uid) { return save_exists_own(uid) ? 0 : R_TARGET_NOT_FOUND; }
 static void set_allocator(void *allocate, void *release) { (void)allocate; (void)release; }
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+static unsigned char is_mounted(const char *name) {
+    if (!name || !*name) return 0;
+    if (runtime_romfs_mounted(name)) return 1;
+    pthread_mutex_lock(&lock);
+    int found = 0;
+    for (int i = 0; i < 16; i++) if (mounts[i].kind && !strcmp(mounts[i].name, name)) { found = 1; break; }
+    pthread_mutex_unlock(&lock);
+    return (unsigned char)found;
+}
+#endif
 #endif
 static void unmount(const char *name) {
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_WONDER)
@@ -640,7 +665,11 @@ static void unmount(const char *name) {
 #if defined(GAME_MVDK) || defined(GAME_WONDER)
     BOTW_AOC_UNMOUNT(name) if (!runtime_romfs_owns(name)) runtime_fail("unmount of unknown fs mount");
 #elif defined(GAME_LM3) || defined(GAME_ORI) || defined(GAME_TOMODACHI)
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+    if (!runtime_romfs_unmount(name)) runtime_fail("unmount of unknown fs mount");
+#else
     if (!runtime_romfs_owns(name)) runtime_fail("unmount of unknown fs mount");
+#endif
 #else
 #if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_PSV) || defined(GAME_XC3)
     if (!runtime_romfs_owns(name)) runtime_fail("unmount of unknown fs mount");
@@ -664,7 +693,11 @@ static void unmount(const char *name) {
     char rom[40]; snprintf(rom, sizeof rom, "%s:", name ? name : "");
     if (!name || !runtime_romfs_owns(rom)) runtime_fail("unmount of unknown fs mount");
 #else
+#if defined(GAME_JAMBOREE)
+    if (!runtime_romfs_unmount(name)) runtime_fail("unmount of unknown fs mount");
+#else
     if (!runtime_romfs_owns(name)) runtime_fail("unmount of unknown fs mount");
+#endif
 #endif
 #endif
 #endif
@@ -694,9 +727,12 @@ static unsigned commit(const char *name) {
     for (int i = 0; i < 16; i++) if (mounts[i].kind && !strcmp(mounts[i].name, name)) { found = 1; save = mounts[i].kind == M_SAVE; }
     pthread_mutex_unlock(&lock);
     if (!found) return R_PATH_NOT_FOUND;
-    for (int i = 0; i < NFILES; i++) { pthread_mutex_lock(&lock); int fd = files[i].fd; pthread_mutex_unlock(&lock); if (fd > 0) fcntl(fd, F_FULLFSYNC); }
+    for (int i = 0; i < NFILES; i++) { pthread_mutex_lock(&lock); int fd = file_notes[i].open ? files[i].fd : -1; pthread_mutex_unlock(&lock); if (fd >= 0) fcntl(fd, F_FULLFSYNC); }
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_WONDER)
     if (save && !(getenv("TOTK_PROBE_NEGATIVE") && atoi(getenv("TOTK_PROBE_NEGATIVE")) == 23)) atomic_store(&save_dirty, 0);   /* 23: probe-save's negative control */
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+    if (save) runtime_cloud_save_changed();                /* a complete save: copied to the sync folder shortly */
+#endif
 #else
 #if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_SSBU) || defined(GAME_XC3)
     if (save && !(getenv("TOTK_PROBE_NEGATIVE") && atoi(getenv("TOTK_PROBE_NEGATIVE")) == 23)) atomic_store(&save_dirty, 0);   /* 23: probe-save's negative control */
@@ -737,8 +773,8 @@ int runtime_fs_save_file_exists(const char *name) {
 /* ---------- files ---------- */
 static File *file_of(uint64_t h, int *fd, int *mode) {
     if (h < FILE_BASE || h >= FILE_BASE + NFILES) return NULL;
-    pthread_mutex_lock(&lock); File *f = &files[h - FILE_BASE]; int v = f->fd; if (fd) *fd = f->fd; if (mode) *mode = f->mode; pthread_mutex_unlock(&lock);
-    return v > 0 ? f : NULL;
+    pthread_mutex_lock(&lock); File *f = &files[h - FILE_BASE]; int v = file_notes[h - FILE_BASE].open; if (fd) *fd = f->fd; if (mode) *mode = f->mode; pthread_mutex_unlock(&lock);
+    return v ? f : NULL;
 }
 void runtime_fs_log(const char *what, const char *path);
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_WONDER)
@@ -871,20 +907,20 @@ static unsigned open_file(uint64_t *out, const char *path, int mode) {
 #endif
 #endif
     pthread_mutex_lock(&lock);
-    for (int i = 0; i < NFILES; i++) if (files[i].fd <= 0) {
+    for (int i = 0; i < NFILES; i++) if (!file_notes[i].open) {
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_WONDER)
-        files[i] = (File){fd, mode, save_writer}; *out = FILE_BASE + (uint64_t)i; pthread_mutex_unlock(&lock);
+        files[i] = (File){fd, mode, save_writer}; handle_note_open(&file_notes[i], path); *out = FILE_BASE + (uint64_t)i; pthread_mutex_unlock(&lock);
 #else
 #if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_PSV) || defined(GAME_SSBU) || defined(GAME_TMNT) || defined(GAME_XC3)
-        files[i] = (File){fd, mode, save_writer}; *out = FILE_BASE + (uint64_t)i; pthread_mutex_unlock(&lock);
+        files[i] = (File){fd, mode, save_writer}; handle_note_open(&file_notes[i], path); *out = FILE_BASE + (uint64_t)i; pthread_mutex_unlock(&lock);
 #else
 #if defined(GAME_ALC) || defined(GAME_DREAD) || defined(GAME_EOW) || defined(GAME_XCX)
-        files[i] = (File){fd, mode, save_writer}; *out = FILE_BASE + (uint64_t)i; pthread_mutex_unlock(&lock);
+        files[i] = (File){fd, mode, save_writer}; handle_note_open(&file_notes[i], path); *out = FILE_BASE + (uint64_t)i; pthread_mutex_unlock(&lock);
 #else
 #if defined(GAME_ACNH)
-        files[i] = (File){fd, mode, save_writer, dlc, base, size}; *out = FILE_BASE + (uint64_t)i; pthread_mutex_unlock(&lock);
+        files[i] = (File){fd, mode, save_writer, dlc, base, size}; handle_note_open(&file_notes[i], path); *out = FILE_BASE + (uint64_t)i; pthread_mutex_unlock(&lock);
 #else
-        files[i] = (File){fd, mode, save_writer}; *out = FILE_BASE + (uint64_t)i; pthread_mutex_unlock(&lock);
+        files[i] = (File){fd, mode, save_writer}; handle_note_open(&file_notes[i], path); *out = FILE_BASE + (uint64_t)i; pthread_mutex_unlock(&lock);
 #endif
 #endif
 #endif
@@ -1066,8 +1102,13 @@ static void close_file(uint64_t h) {
 #endif
 #endif
 #endif
-    if (!file_of(h, NULL, NULL)) runtime_fail("close invalid file handle");
-    pthread_mutex_lock(&lock); int fd = files[h - FILE_BASE].fd, save = files[h - FILE_BASE].save; files[h - FILE_BASE].fd = 0; pthread_mutex_unlock(&lock);
+    if (h < FILE_BASE || h >= FILE_BASE + NFILES) handle_close_fail("close invalid file handle", h, NULL, 0);
+    pthread_mutex_lock(&lock);   /* the check and the release under one lock (PR #2564) */
+    HandleNote *note = &file_notes[h - FILE_BASE];
+    if (!note->open) { HandleNote was = *note; pthread_mutex_unlock(&lock); handle_close_fail("close invalid file handle", h, was.held, was.closer); }
+    int fd = files[h - FILE_BASE].fd, save = files[h - FILE_BASE].save;
+    files[h - FILE_BASE].fd = -1; handle_note_close(note);
+    pthread_mutex_unlock(&lock);
     close(fd);
     if (save) { save_touched(); atomic_fetch_sub(&save_writers, 1); }
 }
@@ -1145,7 +1186,7 @@ static unsigned open_directory(uint64_t *out, const char *path, int mode) {
     char p[1100]; unsigned r = host_path(path, p, sizeof p); if (r) return r; if (!out || mode < 1 || mode > 3) return R_INVALID_ARGUMENT;
     DIR *d = opendir(p); if (!d) return errno_result();
     pthread_mutex_lock(&lock);
-    for (int i = 0; i < NDIRS; i++) if (!dirs[i].dir) { dirs[i].dir = d; dirs[i].mode = mode; strcpy(dirs[i].path, p); *out = DIR_BASE + (uint64_t)i; pthread_mutex_unlock(&lock); return 0; }
+    for (int i = 0; i < NDIRS; i++) if (!dirs[i].dir) { dirs[i].dir = d; dirs[i].mode = mode; strcpy(dirs[i].path, p); handle_note_open(&dir_notes[i], path); *out = DIR_BASE + (uint64_t)i; pthread_mutex_unlock(&lock); return 0; }
 #elif defined(GAME_ORI)
 unsigned runtime_romfs_list(const char *path, int mode, void (*add)(void *, const char *, size_t, int, int64_t), void *ctx);
 typedef struct { DirectoryEntry *e; int64_t n, cap; } RomList;
@@ -1162,7 +1203,7 @@ static unsigned open_directory(uint64_t *out, const char *path, int mode) {
     pthread_mutex_lock(&lock);
     for (int i = 0; i < NDIRS; i++) if (!dirs[i].dir && !dirs[i].rom) {
         dirs[i] = (Dir){.dir = d, .mode = mode, .rom = l.e, .nrom = l.n}; strcpy(dirs[i].path, p);
-        *out = DIR_BASE + (uint64_t)i; pthread_mutex_unlock(&lock); return 0;
+        handle_note_open(&dir_notes[i], path); *out = DIR_BASE + (uint64_t)i; pthread_mutex_unlock(&lock); return 0;
     }
 #else
 #if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_PSV) || defined(GAME_SSBU) || defined(GAME_TMNT) || defined(GAME_XC3)
@@ -1217,7 +1258,7 @@ static unsigned open_rom_directory(uint64_t *out, const char *path, int mode) {
     pthread_mutex_lock(&lock);
     for (int i = 0; i < NDIRS; i++) if (!dirs[i].dir && !dirs[i].rom) {
         dirs[i] = (Dir){.mode = mode, .rom = l.list ? l.list : calloc(1, sizeof *l.list), .nrom = l.n};
-        snprintf(dirs[i].path, sizeof dirs[i].path, "%s", path); *out = DIR_BASE + (uint64_t)i; pthread_mutex_unlock(&lock); return 0;
+        snprintf(dirs[i].path, sizeof dirs[i].path, "%s", path); handle_note_open(&dir_notes[i], path); *out = DIR_BASE + (uint64_t)i; pthread_mutex_unlock(&lock); return 0;
     }
     pthread_mutex_unlock(&lock); runtime_fail("host directory handle table full");
 }
@@ -1245,7 +1286,7 @@ static unsigned open_directory(uint64_t *out, const char *path, int mode) {
     char p[1100]; unsigned r = host_path(path, p, sizeof p); if (r) return r; if (!out || mode < 1 || mode > 3) return R_INVALID_ARGUMENT;
     DIR *d = opendir(p); if (!d) return errno_result();
     pthread_mutex_lock(&lock);
-    for (int i = 0; i < NDIRS; i++) if (!dirs[i].dir && !dirs[i].rom) { dirs[i].dir = d; dirs[i].mode = mode; strcpy(dirs[i].path, p); *out = DIR_BASE + (uint64_t)i; pthread_mutex_unlock(&lock); return 0; }
+    for (int i = 0; i < NDIRS; i++) if (!dirs[i].dir && !dirs[i].rom) { dirs[i].dir = d; dirs[i].mode = mode; strcpy(dirs[i].path, p); handle_note_open(&dir_notes[i], path); *out = DIR_BASE + (uint64_t)i; pthread_mutex_unlock(&lock); return 0; }
 #endif
     pthread_mutex_unlock(&lock); runtime_fail("host directory handle table full");
 }
@@ -1283,18 +1324,22 @@ static unsigned read_directory(int64_t *count, DirectoryEntry *out, uint64_t h, 
 }
 static void close_directory(uint64_t h) {
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_TOMODACHI) || defined(GAME_WONDER)
-    if (h < DIR_BASE || h >= DIR_BASE + NDIRS || !dirs[h - DIR_BASE].dir) runtime_fail("close invalid directory handle");
-    pthread_mutex_lock(&lock); closedir(dirs[h - DIR_BASE].dir); dirs[h - DIR_BASE].dir = NULL; pthread_mutex_unlock(&lock);
+    if (h < DIR_BASE || h >= DIR_BASE + NDIRS) handle_close_fail("close invalid directory handle", h, NULL, 0);
+    pthread_mutex_lock(&lock); Dir *d = &dirs[h - DIR_BASE]; HandleNote *note = &dir_notes[h - DIR_BASE];   /* one lock (PR #2564) */
+    if (!d->dir) { HandleNote was = *note; pthread_mutex_unlock(&lock); handle_close_fail("close invalid directory handle", h, was.held, was.closer); }
+    closedir(d->dir); d->dir = NULL; handle_note_close(note); pthread_mutex_unlock(&lock);
 #elif defined(GAME_ORI)
-    if (h < DIR_BASE || h >= DIR_BASE + NDIRS || (!dirs[h - DIR_BASE].dir && !dirs[h - DIR_BASE].rom)) runtime_fail("close invalid directory handle");
-    pthread_mutex_lock(&lock); Dir *d = &dirs[h - DIR_BASE];
+    if (h < DIR_BASE || h >= DIR_BASE + NDIRS) handle_close_fail("close invalid directory handle", h, NULL, 0);
+    pthread_mutex_lock(&lock); Dir *d = &dirs[h - DIR_BASE]; HandleNote *note = &dir_notes[h - DIR_BASE];   /* one lock (PR #2564) */
+    if (!d->dir && !d->rom) { HandleNote was = *note; pthread_mutex_unlock(&lock); handle_close_fail("close invalid directory handle", h, was.held, was.closer); }
     if (d->dir) closedir(d->dir);
-    free(d->rom); *d = (Dir){0}; pthread_mutex_unlock(&lock);
+    free(d->rom); *d = (Dir){0}; handle_note_close(note); pthread_mutex_unlock(&lock);
 #else
-    if (h < DIR_BASE || h >= DIR_BASE + NDIRS || (!dirs[h - DIR_BASE].dir && !dirs[h - DIR_BASE].rom)) runtime_fail("close invalid directory handle");
-    pthread_mutex_lock(&lock); Dir *d = &dirs[h - DIR_BASE];
+    if (h < DIR_BASE || h >= DIR_BASE + NDIRS) handle_close_fail("close invalid directory handle", h, NULL, 0);
+    pthread_mutex_lock(&lock); Dir *d = &dirs[h - DIR_BASE]; HandleNote *note = &dir_notes[h - DIR_BASE];   /* one lock (PR #2564) */
+    if (!d->dir && !d->rom) { HandleNote was = *note; pthread_mutex_unlock(&lock); handle_close_fail("close invalid directory handle", h, was.held, was.closer); }
     if (d->rom) { free(d->rom); d->rom = NULL; } else { closedir(d->dir); d->dir = NULL; }
-    pthread_mutex_unlock(&lock);
+    handle_note_close(note); pthread_mutex_unlock(&lock);
 #endif
 }
 #if defined(GAME_MVDK) || defined(GAME_WONDER)
@@ -1570,6 +1615,11 @@ static unsigned directory_entry_count(int64_t *out, uint64_t h);
 #endif
 #endif
 void runtime_save_probe(void) {
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+    char dir[] = "build/probe-save-XXXXXX";  /* 每次新建测试目录，不删除已有存档。 */
+    need(mkdtemp(dir) != NULL, "create unique save probe directory"); setenv("TOTK_PROFILE_DIR", dir, 1);
+    unsigned checks = 0; uint64_t uid[2]; runtime_account_uid(uid); uint64_t h = 0;
+#else
     const char *dir = "build/probe-save-profile";   /* a fresh profile each run (a failed run leaves it for a look) */
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_WONDER)
     remove_tree(dir); setenv("TOTK_PROFILE_DIR", dir, 1);
@@ -1581,8 +1631,12 @@ void runtime_save_probe(void) {
 #endif
 #endif
     unsigned checks = 0; uint64_t uid[2]; runtime_account_uid(uid); uint64_t h = 0;
+#endif
 #define CHECK(c, what) do { checks++; if (!(c)) { fprintf(stderr, "save probe: %s\n", what); runtime_fail("save probe failed"); } } while (0)
     CHECK(mount_save("save", uid) == 0 && mount_temp("temp") == 0, "mount save and temporary storage");
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+    CHECK(is_mounted("save") && is_mounted("temp") && !is_mounted("absent") && !is_mounted(NULL), "mount status matches host state");
+#endif
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_WONDER)
 #else
 #if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_PSV) || defined(GAME_SSBU) || defined(GAME_TMNT) || defined(GAME_XC3)
@@ -1615,6 +1669,10 @@ void runtime_save_probe(void) {
     CHECK(create_file("temp:/t.bin", 4) == 0 && !runtime_fs_save_busy(), "temporary storage does not count");
     CHECK(rename_file("save:/b.sav", "save:/c.sav") == 0 && runtime_fs_save_busy(), "renaming save data");
     CHECK(commit("save") == 0 && !runtime_fs_save_busy() && delete_file("save:/c.sav") == 0 && runtime_fs_save_busy() && commit("save") == 0, "delete and commit");
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+    unmount("temp"); CHECK(!is_mounted("temp") && is_mounted("save"), "unmounted temporary storage is absent");
+    unmount("save"); CHECK(!is_mounted("save"), "unmounted save storage is absent");
+#endif
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_WONDER)
 #else
 #if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_PSV) || defined(GAME_SSBU) || defined(GAME_TMNT) || defined(GAME_XC3)
@@ -2009,6 +2067,9 @@ static unsigned query_mount_system_data(size_t *out, uint64_t data_id) {
 #endif
 void *runtime_fs_host_override(const char *name) {
     static const struct { const char *name; void *fn; } map[] = {
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+        {"_ZN2nn2fs9IsMountedEPKc", is_mounted},
+#endif
 #if defined(GAME_MVDK) || defined(GAME_WONDER)
         {"_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", open_file}, {"_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", file_size}, BOTW_AOC_TABLE
 #elif defined(GAME_LM3) || defined(GAME_ORI) || defined(GAME_TOMODACHI)

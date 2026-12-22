@@ -6,8 +6,13 @@
 // translation ("variant") also records the translator answers it depended on (texture slot types, vertex
 // input and colour output component types). A variant is reused only when those answers match the current
 // bound state; otherwise a new one is produced by the translation service and cached on disk: the native program
+#if defined(GAME_DAVE)   /* Dave the Diver (#2545): Ori plus these lines */
+// build/shader-service/totk_xlate --service (tools/totk_xlate/Service.cs, NativeAOT).
+// Runtime translation needs neither Python nor .NET; a missing native tool stops with a diagnostic.
+#else
 // build/shader-service/totk_xlate --service when it is there (tools/totk_xlate/Service.cs, NativeAOT: no Python, no .NET
 // runtime; 2026-10-17), else scripts/shader_service.py with the .NET translator. Same requests, replies and cache files.
+#endif
 #import <Foundation/Foundation.h>
 #if defined(GAME_MVDK) || defined(GAME_WONDER)
 #include "compute_shared.h"
@@ -48,6 +53,7 @@
 #endif
 #include "dmsh_chain.h"
 #include "../../host/hle.h"
+#include "../../host/service_exit.h"   /* the service's exit code or signal when its answers stop (#2559) */
 #include <CommonCrypto/CommonDigest.h>
 #include <mach-o/dyld.h>
 #include <pthread.h>
@@ -300,7 +306,7 @@ NSString *totk_rt_dir(void) {
 #else
         g_dir = e ? @(e) : [root_dir() stringByAppendingFormat:@"/build/shader-cache/rt-%s", DMSH_CHAIN];
 #endif
-        [NSFileManager.defaultManager createDirectoryAtPath:g_dir withIntermediateDirectories:YES attributes:nil error:nil];
+        if (!dm_make_folder(g_dir)) LOG("[shader-cache] [RED] cannot make the cache folder %s: %s (every translation written there fails)", g_dir.UTF8String, dm_file_why());
 #if defined(GAME_MVDK) || defined(GAME_WONDER)
         const char *seedMode = getenv("TOTK_SHADER_SEED");
         if (!(seedMode && !strcmp(seedMode, "off"))) {
@@ -723,56 +729,6 @@ static void service_spawn(FILE **svc_in, FILE **svc_out) {
 #endif
 #endif
     NSString *r = root_dir();
-    int to[2], from[2];
-    if (pipe(to) || pipe(from)) die("shader service pipes");
-    posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_adddup2(&fa, to[0], 0); posix_spawn_file_actions_adddup2(&fa, from[1], 1);
-#if defined(GAME_MVDK) || defined(GAME_WONDER)
-    posix_spawn_file_actions_adddup2(&fa, 2, 2);   // the same descriptor: only clears close-on-exec
-    /* An empty signal mask: a child inherits the spawning thread's, and a GCD worker (bg_translate) blocks SIGCHLD among
-       others. The .NET translator then never learns that its spirv-cross child exited and waits forever (2026-10-21). */
-    posix_spawnattr_t sa; posix_spawnattr_init(&sa); sigset_t none; sigemptyset(&none); posix_spawnattr_setsigmask(&sa, &none);
-    posix_spawnattr_setflags(&sa, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK);
-#elif defined(GAME_LM3) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_UNICORN)
-    posix_spawn_file_actions_addclose(&fa, to[1]); posix_spawn_file_actions_addclose(&fa, from[0]);
-#else
-#if defined(GAME_W3)
-    posix_spawn_file_actions_addclose(&fa, to[1]); posix_spawn_file_actions_addclose(&fa, from[0]);
-    /* Only stdin / stdout (its own pipes) and stderr reach the service. Without this every worker inherited the earlier
-       workers' pipe ends, so after the game exited each kept another's stdin open, never read EOF and lived on (35
-       orphaned translators by 22 October 08:20, all holding Metal's shader cache open). */
-    posix_spawn_file_actions_addinherit_np(&fa, 2);
-    posix_spawnattr_t sa; posix_spawnattr_init(&sa); sigset_t none; sigemptyset(&none); posix_spawnattr_setsigmask(&sa, &none);
-    // From games/totk: a service started from a GCD thread would inherit its blocked SIGCHLD and wait for spirv-cross for ever
-    posix_spawnattr_setflags(&sa, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK);
-#else
-#if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_XC3)
-    posix_spawn_file_actions_addclose(&fa, to[1]); posix_spawn_file_actions_addclose(&fa, from[0]);
-#elif defined(GAME_SSBU) || defined(GAME_TMNT)
-    posix_spawn_file_actions_adddup2(&fa, 2, 2);   // the same descriptor: only clears close-on-exec
-    /* An empty signal mask: a child inherits the spawning thread's, and a GCD worker (bg_translate) blocks SIGCHLD among
-       others. The .NET translator then never learns that its spirv-cross child exited and waits forever (2026-10-21). */
-    posix_spawnattr_t sa; posix_spawnattr_init(&sa); sigset_t none; sigemptyset(&none); posix_spawnattr_setsigmask(&sa, &none);
-    posix_spawnattr_setflags(&sa, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK);
-#else
-    posix_spawn_file_actions_addclose(&fa, to[1]); posix_spawn_file_actions_addclose(&fa, from[0]);
-#if defined(GAME_ALC) || defined(GAME_BY3) || defined(GAME_DREAD) || defined(GAME_EOW) || defined(GAME_XCX)
-#else
-    /* Only stdin / stdout (its own pipes) and stderr reach the service. Without this every worker inherited the earlier
-       workers' pipe ends, so after the game exited each kept another's stdin open, never read EOF and lived on (35
-       orphaned translators by 22 October 08:20, all holding Metal's shader cache open). */
-    posix_spawn_file_actions_addinherit_np(&fa, 2);
-#if defined(GAME_ACNH) || defined(GAME_KIRBY)
-    posix_spawnattr_t sa; posix_spawnattr_init(&sa); posix_spawnattr_setflags(&sa, POSIX_SPAWN_CLOEXEC_DEFAULT);
-#else
-    posix_spawnattr_t sa; posix_spawnattr_init(&sa); sigset_t none; sigemptyset(&none); posix_spawnattr_setsigmask(&sa, &none);
-    // From games/totk: a service started from a GCD thread would inherit its blocked SIGCHLD and wait for spirv-cross for ever
-    posix_spawnattr_setflags(&sa, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK);
-#endif
-#endif
-#endif
-#endif
-#endif
     NSString *sc = [r stringByAppendingString:@"/build/spirv-cross/spirv-cross"];
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_UNICORN) || defined(GAME_WONDER)
     // The translator is the native program build/shader-service/totk_xlate (build_app.py / this game's packaging puts it
@@ -803,85 +759,35 @@ static void service_spawn(FILE **svc_in, FILE **svc_out) {
     if (want && *want && strcmp(want, "native")) die("TOTK_SHADER_SERVICE=%s: only the native translator exists (the Python service was removed); unset it", want);
     NSString *native = xe && *xe ? @(xe) : [r stringByAppendingString:@"/build/shader-service/totk_xlate"];
     if (access(native.fileSystemRepresentation, X_OK)) die("shader translator %s is missing (make shader-service, or build the app again)", native.UTF8String);
-#if defined(GAME_LM3) || defined(GAME_ORI)
-    /* The service inherits the spawning thread's signal mask and ignored signals. Started from a thread that blocks
-       SIGCHLD (a GCD worker: LM3's background pre-translation), the .NET service never saw its spirv-cross child exit
-       and waited on the zombie forever. Start it with an empty mask and default dispositions from any thread. */
-    posix_spawnattr_t sa; posix_spawnattr_init(&sa);
-    sigset_t none, all; sigemptyset(&none); sigfillset(&all);
-    posix_spawnattr_setsigmask(&sa, &none); posix_spawnattr_setsigdefault(&sa, &all);
-    posix_spawnattr_setflags(&sa, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-#endif
-    pid_t pid;
     const char *argv[] = {native.UTF8String, "--service", "--spirv-cross", sc.UTF8String, "--out", totk_rt_dir().UTF8String,
                           "--chain", DMSH_CHAIN, NULL};
-#if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_WONDER)
-    if (posix_spawn(&pid, argv[0], &fa, &sa, (char *const *)argv, environ)) die("start shader service %s", argv[0]);
-#elif defined(GAME_TOMODACHI) || defined(GAME_UNICORN)
-    if (posix_spawn(&pid, argv[0], &fa, NULL, (char *const *)argv, environ)) die("start shader service %s", argv[0]);
-#else
-#if defined(GAME_W3)
-    if (posix_spawn(&pid, argv[0], &fa, &sa, (char *const *)argv, environ)) die("start shader service %s", argv[0]);
-#else
-#if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_XC3)
-    if (posix_spawn(&pid, argv[0], &fa, NULL, (char *const *)argv, environ)) die("start shader service %s", argv[0]);
-#elif defined(GAME_SSBU) || defined(GAME_TMNT)
-    if (posix_spawn(&pid, argv[0], &fa, &sa, (char *const *)argv, environ)) die("start shader service %s", argv[0]);
-#else
-#if defined(GAME_ALC) || defined(GAME_BY3) || defined(GAME_DREAD) || defined(GAME_EOW) || defined(GAME_XCX)
-    if (posix_spawn(&pid, argv[0], &fa, NULL, (char *const *)argv, environ)) die("start shader service %s", argv[0]);
-#else
-    if (posix_spawn(&pid, argv[0], &fa, &sa, (char *const *)argv, environ)) die("start shader service %s", argv[0]);
-#endif
-#endif
-#endif
-#endif
+    int to, from; pid_t pid;
+    int failed = mng_service_spawn(argv, &to, &from, &pid);   // signal mask, dispositions and descriptors: service_exit.h
+    if (failed) die("start shader service %s: %s", argv[0], strerror(failed));
     if ((xe && *xe) || dm) LOG("[shader] translator %s, DebugMode %s", native.UTF8String, dm ? dm : "default");
-#if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_WONDER)
-    posix_spawn_file_actions_destroy(&fa); posix_spawnattr_destroy(&sa);
-#elif defined(GAME_TOMODACHI) || defined(GAME_UNICORN)
-    posix_spawn_file_actions_destroy(&fa);
-#else
-#if defined(GAME_W3)
-    posix_spawn_file_actions_destroy(&fa); posix_spawnattr_destroy(&sa);
-#else
-#if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_XC3)
-    posix_spawn_file_actions_destroy(&fa);
-#elif defined(GAME_SSBU) || defined(GAME_TMNT)
-    posix_spawn_file_actions_destroy(&fa); posix_spawnattr_destroy(&sa);
-#else
-#if defined(GAME_ALC) || defined(GAME_BY3) || defined(GAME_DREAD) || defined(GAME_EOW) || defined(GAME_XCX)
-    posix_spawn_file_actions_destroy(&fa);
-#else
-    posix_spawn_file_actions_destroy(&fa); posix_spawnattr_destroy(&sa);
-#endif
-#endif
-#endif
-#endif
-    close(to[0]); close(from[1]);
 #if defined(GAME_MVDK) || defined(GAME_WONDER)
-    svc->in = fdopen(to[1], "w"); svc->out = fdopen(from[0], "r");
+    svc->in = fdopen(to, "w"); svc->out = fdopen(from, "r");
     if (!svc->in || !svc->out) die("shader service streams");
 #elif defined(GAME_LM3) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_UNICORN)
-    g_svc_in = fdopen(to[1], "w"); g_svc_out = fdopen(from[0], "r");
+    g_svc_in = fdopen(to, "w"); g_svc_out = fdopen(from, "r");
     if (!g_svc_in || !g_svc_out) die("shader service streams");
 #else
 #if defined(GAME_W3)
-    *svc_in = fdopen(to[1], "w"); *svc_out = fdopen(from[0], "r");
+    *svc_in = fdopen(to, "w"); *svc_out = fdopen(from, "r");
     if (!*svc_in || !*svc_out) die("shader service streams");
 #else
 #if defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_XC3)
-    g_svc_in = fdopen(to[1], "w"); g_svc_out = fdopen(from[0], "r");
+    g_svc_in = fdopen(to, "w"); g_svc_out = fdopen(from, "r");
     if (!g_svc_in || !g_svc_out) die("shader service streams");
 #elif defined(GAME_SSBU) || defined(GAME_TMNT)
-    svc->in = fdopen(to[1], "w"); svc->out = fdopen(from[0], "r");
+    svc->in = fdopen(to, "w"); svc->out = fdopen(from, "r");
     if (!svc->in || !svc->out) die("shader service streams");
 #else
 #if defined(GAME_ALC) || defined(GAME_BY3) || defined(GAME_DREAD) || defined(GAME_EOW) || defined(GAME_XCX)
-    g_svc_in = fdopen(to[1], "w"); g_svc_out = fdopen(from[0], "r");
+    g_svc_in = fdopen(to, "w"); g_svc_out = fdopen(from, "r");
     if (!g_svc_in || !g_svc_out) die("shader service streams");
 #else
-    *svc_in = fdopen(to[1], "w"); *svc_out = fdopen(from[0], "r");
+    *svc_in = fdopen(to, "w"); *svc_out = fdopen(from, "r");
     if (!*svc_in || !*svc_out) die("shader service streams");
 #endif
 #endif
@@ -1394,7 +1300,7 @@ static NSMutableDictionary *variant_request(NSString *shader, int stage, const u
     size_t skip = stage == 5 ? 0 : 0x30;
     NSData *bytes = [NSData dataWithBytes:code + skip length:c1t - skip];
     if (code_out) *code_out = bytes;
-    else if (![bytes writeToFile:code_path atomically:YES]) die("write shader code %s", code_path.UTF8String);
+    else if (!dm_write_file(bytes, code_path)) die("write shader code %s: %s", code_path.UTF8String, dm_file_why());
     NSMutableDictionary *rq = [NSMutableDictionary dictionaryWithDictionary:@{@"variant": variant, @"stage": stage_name(stage), @"code": code_path, @"c1": hex(code + c1o, c1t - c1o)}];
     [rq addEntriesFromDictionary:answers];
     if (local) rq[@"local"] = local;
@@ -1477,7 +1383,7 @@ static NSDictionary *translate(rt_svc *svc, NSDictionary *rq, uint64_t started) 
     service_start(svc);
     fprintf(svc->in, "%s\n", json_string(rq).UTF8String); fflush(svc->in);
     char line[2048];
-    if (!fgets(line, sizeof line, svc->out)) die("shader service exited while translating %s", variant.UTF8String);
+    if (!fgets(line, sizeof line, svc->out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(svc->out));
     NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
     if (![reply[@"ok"] boolValue]) {
         LOG("[survey-shader] frame %llu translation FAILED %s %s after %.2f ms: %s",
@@ -1548,7 +1454,7 @@ uint64_t totk_rt_ready_gen(void) { return atomic_load(&g_rt_gen); }
 /* One job: translate on svc, compile its Metal library (the ready hook), record it and wake the waiters. */
 static void rt_job_run(NSString *shader, NSMutableArray *job, rt_svc *svc, uint64_t queued) {
     NSDictionary *rq = job[1]; int stage = [job[2] intValue]; BOOL existed = [job[3] boolValue]; NSData *code = job[4];
-    if (![code writeToFile:rq[@"code"] atomically:YES]) die("write shader code %s", [rq[@"code"] UTF8String]);
+    if (!dm_write_file(code, rq[@"code"])) die("write shader code %s: %s", [rq[@"code"] UTF8String], dm_file_why());
     uint64_t started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     NSDictionary *refl = translate(svc, rq, started);
     if (g_rt_ready_hook) g_rt_ready_hook(rq[@"variant"], stage);   // the Metal library too, off the submit thread
@@ -1735,7 +1641,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     NSString *code_path = [totk_rt_dir() stringByAppendingFormat:@"/%@.code", variant];
     // Graphics code drops the 0x30-byte NVN header (the translator wants SPH + instructions); compute keeps it, as in D2R's build.
     size_t skip = stage == 5 ? 0 : 0x30;
-    if (![[NSData dataWithBytes:code + skip length:c1t - skip] writeToFile:code_path atomically:YES]) die("write shader code %s", code_path.UTF8String);
+    if (!dm_write_file([NSData dataWithBytes:code + skip length:c1t - skip], code_path)) die("write shader code %s: %s", code_path.UTF8String, dm_file_why());
     NSMutableDictionary *rq = [NSMutableDictionary dictionaryWithDictionary:@{@"variant": variant, @"stage": stage_name, @"code": code_path, @"c1": hex(code + c1o, c1t - c1o)}];
     [rq addEntriesFromDictionary:answers];
     if (local) rq[@"local"] = local;
@@ -1766,7 +1672,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     if (trace) { LOG("[rt-trace] send %s soft=%d len=%lu nil=%d", variant.UTF8String, g_rt_soft, (unsigned long)rqs.length, rqs == nil); }
     fprintf(g_svc_in, "%s\n", rqs.UTF8String); fflush(g_svc_in);
     char line[2048];
-    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s", variant.UTF8String);
+    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(g_svc_out));
     if (trace) LOG("[rt-trace] reply %.200s", line);
     NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
     if (![reply[@"ok"] boolValue]) {
@@ -1890,7 +1796,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     NSString *code_path = [totk_rt_dir() stringByAppendingFormat:@"/%@.code", variant];
     // Graphics code drops the 0x30-byte NVN header (the translator wants SPH + instructions); compute keeps it, as in D2R's build.
     size_t skip = stage == 5 ? 0 : 0x30;
-    if (![[NSData dataWithBytes:code + skip length:c1t - skip] writeToFile:code_path atomically:YES]) die("write shader code %s", code_path.UTF8String);
+    if (!dm_write_file([NSData dataWithBytes:code + skip length:c1t - skip], code_path)) die("write shader code %s: %s", code_path.UTF8String, dm_file_why());
     NSMutableDictionary *rq = [NSMutableDictionary dictionaryWithDictionary:@{@"variant": variant, @"stage": stage_name, @"code": code_path, @"c1": hex(code + c1o, c1t - c1o)}];
     [rq addEntriesFromDictionary:answers];
     if (local) rq[@"local"] = local;
@@ -1921,7 +1827,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     if (trace) { LOG("[rt-trace] send %s soft=%d len=%lu nil=%d", variant.UTF8String, g_rt_soft, (unsigned long)rqs.length, rqs == nil); }
     fprintf(g_svc_in, "%s\n", rqs.UTF8String); fflush(g_svc_in);
     char line[2048];
-    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s", variant.UTF8String);
+    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(g_svc_out));
     if (trace) LOG("[rt-trace] reply %.200s", line);
     NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
     if (![reply[@"ok"] boolValue]) {
@@ -2049,7 +1955,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     NSString *code_path = [totk_rt_dir() stringByAppendingFormat:@"/%@.code", variant];
     // Graphics code drops the 0x30-byte NVN header (the translator wants SPH + instructions); compute keeps it, as in D2R's build.
     size_t skip = stage == 5 ? 0 : 0x30;
-    if (![[NSData dataWithBytes:code + skip length:c1t - skip] writeToFile:code_path atomically:YES]) die("write shader code %s", code_path.UTF8String);
+    if (!dm_write_file([NSData dataWithBytes:code + skip length:c1t - skip], code_path)) die("write shader code %s: %s", code_path.UTF8String, dm_file_why());
     NSMutableDictionary *rq = [NSMutableDictionary dictionaryWithDictionary:@{@"variant": variant, @"stage": stage_name, @"code": code_path, @"c1": hex(code + c1o, c1t - c1o)}];
     [rq addEntriesFromDictionary:answers];
     if (local) rq[@"local"] = local;
@@ -2077,7 +1983,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     service_start();
     fprintf(g_svc_in, "%s\n", json_string(rq).UTF8String); fflush(g_svc_in);
     char line[2048];
-    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s", variant.UTF8String);
+    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(g_svc_out));
     NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
     if (![reply[@"ok"] boolValue]) {
         LOG("[survey-shader] frame %llu translation FAILED %s %s after %.2f ms: %s",
@@ -2162,7 +2068,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     NSString *code_path = [totk_rt_dir() stringByAppendingFormat:@"/%@.code", variant];
     // Graphics code drops the 0x30-byte NVN header (the translator wants SPH + instructions); compute keeps it, as in D2R's build.
     size_t skip = stage == 5 ? 0 : 0x30;
-    if (![[NSData dataWithBytes:code + skip length:c1t - skip] writeToFile:code_path atomically:YES]) die("write shader code %s", code_path.UTF8String);
+    if (!dm_write_file([NSData dataWithBytes:code + skip length:c1t - skip], code_path)) die("write shader code %s: %s", code_path.UTF8String, dm_file_why());
     NSMutableDictionary *rq = [NSMutableDictionary dictionaryWithDictionary:@{@"variant": variant, @"stage": stage_name, @"code": code_path, @"c1": hex(code + c1o, c1t - c1o)}];
     [rq addEntriesFromDictionary:answers];
     if (local) rq[@"local"] = local;
@@ -2191,7 +2097,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     service_start();
     fprintf(g_svc_in, "%s\n", json_string(rq).UTF8String); fflush(g_svc_in);
     char line[2048];
-    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s", variant.UTF8String);
+    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(g_svc_out));
     NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
     if (![reply[@"ok"] boolValue]) {
         LOG("[survey-shader] frame %llu translation FAILED %s %s after %.2f ms: %s",
@@ -2304,7 +2210,7 @@ static NSMutableDictionary *variant_request(NSString *shader, int stage, const u
     size_t skip = stage == 5 ? 0 : 0x30;
     NSData *bytes = [NSData dataWithBytes:code + skip length:c1t - skip];
     if (code_out) *code_out = bytes;
-    else if (![bytes writeToFile:code_path atomically:YES]) die("write shader code %s", code_path.UTF8String);
+    else if (!dm_write_file(bytes, code_path)) die("write shader code %s: %s", code_path.UTF8String, dm_file_why());
     NSMutableDictionary *rq = [NSMutableDictionary dictionaryWithDictionary:@{@"variant": variant, @"stage": stage_name(stage), @"code": code_path, @"c1": hex(code + c1o, c1t - c1o)}];
     [rq addEntriesFromDictionary:answers];
     if (local) rq[@"local"] = local;
@@ -2387,7 +2293,7 @@ static NSDictionary *translate(rt_svc *svc, NSDictionary *rq, uint64_t started) 
     service_start(svc);
     fprintf(svc->in, "%s\n", json_string(rq).UTF8String); fflush(svc->in);
     char line[2048];
-    if (!fgets(line, sizeof line, svc->out)) die("shader service exited while translating %s", variant.UTF8String);
+    if (!fgets(line, sizeof line, svc->out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(svc->out));
     NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
     if (![reply[@"ok"] boolValue]) {
         LOG("[survey-shader] frame %llu translation FAILED %s %s after %.2f ms: %s",
@@ -2458,7 +2364,7 @@ uint64_t totk_rt_ready_gen(void) { return atomic_load(&g_rt_gen); }
 /* One job: translate on svc, compile its Metal library (the ready hook), record it and wake the waiters. */
 static void rt_job_run(NSString *shader, NSMutableArray *job, rt_svc *svc, uint64_t queued) {
     NSDictionary *rq = job[1]; int stage = [job[2] intValue]; BOOL existed = [job[3] boolValue]; NSData *code = job[4];
-    if (![code writeToFile:rq[@"code"] atomically:YES]) die("write shader code %s", [rq[@"code"] UTF8String]);
+    if (!dm_write_file(code, rq[@"code"])) die("write shader code %s: %s", [rq[@"code"] UTF8String], dm_file_why());
     uint64_t started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     NSDictionary *refl = translate(svc, rq, started);
     if (g_rt_ready_hook) g_rt_ready_hook(rq[@"variant"], stage);   // the Metal library too, off the submit thread
@@ -2688,7 +2594,7 @@ static void *async_worker(void *arg) {
         uint64_t started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         fprintf(in, "%s\n", json_string(rq).UTF8String); fflush(in);
         char line[2048];
-        if (!fgets(line, sizeof line, out)) die("shader service exited while translating %s", variant.UTF8String);
+        if (!fgets(line, sizeof line, out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(out));
         NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
         BOOL ok = [reply[@"ok"] boolValue];
         NSDictionary *rec = ok ? variant_record(variant, [rq[@"depth_minus_w"] boolValue]) : nil;
@@ -2787,7 +2693,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     NSString *code_path = [totk_rt_dir() stringByAppendingFormat:@"/%@.code", variant];
     // Graphics code drops the 0x30-byte NVN header (the translator wants SPH + instructions); compute keeps it, as in D2R's build.
     size_t skip = stage == 5 ? 0 : 0x30;
-    if (![[NSData dataWithBytes:code + skip length:c1t - skip] writeToFile:code_path atomically:YES]) die("write shader code %s", code_path.UTF8String);
+    if (!dm_write_file([NSData dataWithBytes:code + skip length:c1t - skip], code_path)) die("write shader code %s: %s", code_path.UTF8String, dm_file_why());
     NSMutableDictionary *rq = [NSMutableDictionary dictionaryWithDictionary:@{@"variant": variant, @"stage": stage_name, @"code": code_path, @"c1": hex(code + c1o, c1t - c1o)}];
     [rq addEntriesFromDictionary:answers];
     if (local) rq[@"local"] = local;
@@ -2829,7 +2735,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     DM_SP_BEGIN(sp, "shader-translate", "%{public}s %{public}s", stage_name.UTF8String, variant.UTF8String);   // Odyssey: synchronous translation on the calling thread
     fprintf(g_svc_in, "%s\n", json_string(rq).UTF8String); fflush(g_svc_in);
     char line[2048];
-    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s", variant.UTF8String);
+    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(g_svc_out));
     DM_SP_END(sp, "shader-translate");
     NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
     if (![reply[@"ok"] boolValue]) {
@@ -2941,7 +2847,7 @@ int totk_rt_fix_bindless(NSString *base) {
         }
         if (!changed) return 0;
         NSData *jo = [NSJSONSerialization dataWithJSONObject:j options:NSJSONWritingPrettyPrinted error:nil];
-        if (!jo || ![jo writeToFile:jp atomically:YES]) die("bindless fix: cannot write %s", jp.UTF8String);
+        if (!dm_write_file(jo, jp)) die("bindless fix: cannot write %s: %s", jp.UTF8String, dm_file_why());
         return 1;
     }
     NSRegularExpression *decl = [NSRegularExpression regularExpressionWithPattern:@"array<((?:texture\\w*<[^>]*>)|sampler), (\\d+)> ([vfc]p_(?:t|tb|s)_cb0_[0-9A-Fa-f]+) \\[\\[id\\((\\d+)\\)\\]\\];" options:0 error:nil];
@@ -2972,7 +2878,7 @@ int totk_rt_fix_bindless(NSString *base) {
     if (expanded != (int)decls.count) return 0;
     j[@"bindings"] = bindings; j[@"bindless_slots"] = @YES;
     NSData *jo = [NSJSONSerialization dataWithJSONObject:j options:NSJSONWritingPrettyPrinted error:nil];
-    if (!jo || ![jo writeToFile:jp atomically:YES]) die("bindless fix: cannot write %s", jp.UTF8String);
+    if (!dm_write_file(jo, jp)) die("bindless fix: cannot write %s: %s", jp.UTF8String, dm_file_why());
     LOG("[shader] bindless arrays bound by slot (handles in c2 are slot numbers for this shader): %s", base.lastPathComponent.UTF8String);
     return 1;
 }
@@ -3017,7 +2923,7 @@ static NSString *rt_translate(NSDictionary *rq, NSString *shader, NSString *vari
     service_start();
     fprintf(g_svc_in, "%s\n", json_string(rq).UTF8String); fflush(g_svc_in);
     char line[2048];
-    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s", variant.UTF8String);
+    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(g_svc_out));
     pthread_mutex_unlock(&g_svc_lock);
     NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
     if (![reply[@"ok"] boolValue] && !fatal) {
@@ -3056,7 +2962,7 @@ static NSString *rt_translate(NSDictionary *rq, NSString *shader, NSString *vari
 static NSMutableDictionary *rt_request(NSString *shader, NSString *variant, NSString *stage_name, int stage, const uint8_t *control, const uint8_t *code, uint32_t c1o, uint32_t c1t, NSDictionary *answers, NSArray *local) {
     NSString *code_path = [totk_rt_dir() stringByAppendingFormat:@"/%@.code", variant];
     size_t skip = stage == 5 ? 0 : 0x30;
-    if (![[NSData dataWithBytes:code + skip length:c1t - skip] writeToFile:code_path atomically:YES]) die("write shader code %s", code_path.UTF8String);
+    if (!dm_write_file([NSData dataWithBytes:code + skip length:c1t - skip], code_path)) die("write shader code %s: %s", code_path.UTF8String, dm_file_why());
     NSMutableDictionary *rq = [NSMutableDictionary dictionaryWithDictionary:@{@"variant": variant, @"stage": stage_name, @"code": code_path, @"c1": hex(code + c1o, c1t - c1o)}];
     [rq addEntriesFromDictionary:answers];
     if (local) rq[@"local"] = local;
@@ -3230,7 +3136,7 @@ int totk_rt_fix_bindless(NSString *base) {
         }
         if (!changed) return 0;
         NSData *jo = [NSJSONSerialization dataWithJSONObject:j options:NSJSONWritingPrettyPrinted error:nil];
-        if (!jo || ![jo writeToFile:jp atomically:YES]) die("bindless fix: cannot write %s", jp.UTF8String);
+        if (!dm_write_file(jo, jp)) die("bindless fix: cannot write %s: %s", jp.UTF8String, dm_file_why());
         return 1;
     }
     NSRegularExpression *decl = [NSRegularExpression regularExpressionWithPattern:@"array<((?:texture\\w*<[^>]*>)|sampler), (\\d+)> ([vfc]p_(?:t|tb|s)_cb0_[0-9A-Fa-f]+) \\[\\[id\\((\\d+)\\)\\]\\];" options:0 error:nil];
@@ -3261,7 +3167,7 @@ int totk_rt_fix_bindless(NSString *base) {
     if (expanded != (int)decls.count) return 0;
     j[@"bindings"] = bindings; j[@"bindless_slots"] = @YES;
     NSData *jo = [NSJSONSerialization dataWithJSONObject:j options:NSJSONWritingPrettyPrinted error:nil];
-    if (!jo || ![jo writeToFile:jp atomically:YES]) die("bindless fix: cannot write %s", jp.UTF8String);
+    if (!dm_write_file(jo, jp)) die("bindless fix: cannot write %s: %s", jp.UTF8String, dm_file_why());
     LOG("[shader] bindless arrays bound by slot (handles in c2 are slot numbers for this shader): %s", base.lastPathComponent.UTF8String);
     return 1;
 }
@@ -3306,7 +3212,7 @@ static NSString *rt_translate(NSDictionary *rq, NSString *shader, NSString *vari
     service_start();
     fprintf(g_svc_in, "%s\n", json_string(rq).UTF8String); fflush(g_svc_in);
     char line[2048];
-    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s", variant.UTF8String);
+    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(g_svc_out));
     pthread_mutex_unlock(&g_svc_lock);
     NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
     if (![reply[@"ok"] boolValue] && !fatal) {
@@ -3345,7 +3251,7 @@ static NSString *rt_translate(NSDictionary *rq, NSString *shader, NSString *vari
 static NSMutableDictionary *rt_request(NSString *shader, NSString *variant, NSString *stage_name, int stage, const uint8_t *control, const uint8_t *code, uint32_t c1o, uint32_t c1t, NSDictionary *answers, NSArray *local) {
     NSString *code_path = [totk_rt_dir() stringByAppendingFormat:@"/%@.code", variant];
     size_t skip = stage == 5 ? 0 : 0x30;
-    if (![[NSData dataWithBytes:code + skip length:c1t - skip] writeToFile:code_path atomically:YES]) die("write shader code %s", code_path.UTF8String);
+    if (!dm_write_file([NSData dataWithBytes:code + skip length:c1t - skip], code_path)) die("write shader code %s: %s", code_path.UTF8String, dm_file_why());
     NSMutableDictionary *rq = [NSMutableDictionary dictionaryWithDictionary:@{@"variant": variant, @"stage": stage_name, @"code": code_path, @"c1": hex(code + c1o, c1t - c1o)}];
     [rq addEntriesFromDictionary:answers];
     if (local) rq[@"local"] = local;
@@ -3456,14 +3362,14 @@ NSString *totk_rt_vtg(NSString *gs_shader, NSString *part, const uint8_t *vs_ctl
     uint32_t c1o, c1t; memcpy(&c1o, ctl + 0x700, 4); memcpy(&c1t, ctl + 0x704, 4);
     if (!c1t || c1t > 16u << 20 || c1o > c1t || c1o < 0x30) die("geometry part %s: code area %#x / c1 %#x", variant.UTF8String, c1t, c1o);
     NSString *code_path = [dir stringByAppendingFormat:@"/%@.code", variant];
-    if (![[NSData dataWithBytes:code + 0x30 length:c1t - 0x30] writeToFile:code_path atomically:YES]) die("write shader code %s", code_path.UTF8String);
+    if (!dm_write_file([NSData dataWithBytes:code + 0x30 length:c1t - 0x30], code_path)) die("write shader code %s: %s", code_path.UTF8String, dm_file_why());
     NSMutableDictionary *rq = [NSMutableDictionary dictionaryWithDictionary:@{@"variant": variant, @"stage": part, @"code": code_path, @"c1": hex(code + c1o, c1t - c1o), @"topology": topology}];
     [rq addEntriesFromDictionary:answers ?: @{}];
     if (!vs) {
         uint32_t v1o, v1t; memcpy(&v1o, vs_ctl + 0x700, 4); memcpy(&v1t, vs_ctl + 0x704, 4);
         if (!v1t || v1t > 16u << 20 || v1o > v1t || v1o < 0x30) die("geometry part %s: vertex code area %#x / c1 %#x", variant.UTF8String, v1t, v1o);
         NSString *vs_path = [dir stringByAppendingFormat:@"/%@.vs.code", variant];
-        if (![[NSData dataWithBytes:vs_code + 0x30 length:v1t - 0x30] writeToFile:vs_path atomically:YES]) die("write shader code %s", vs_path.UTF8String);
+        if (!dm_write_file([NSData dataWithBytes:vs_code + 0x30 length:v1t - 0x30], vs_path)) die("write shader code %s: %s", vs_path.UTF8String, dm_file_why());
         rq[@"vs_code"] = vs_path;
         rq[@"vs_c1"] = hex(vs_code + v1o, v1t - v1o);
     }
@@ -3565,7 +3471,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     NSString *code_path = [totk_rt_dir() stringByAppendingFormat:@"/%@.code", variant];
     // Graphics code drops the 0x30-byte NVN header (the translator wants SPH + instructions); compute keeps it, as in D2R's build.
     size_t skip = stage == 5 ? 0 : 0x30;
-    if (![[NSData dataWithBytes:code + skip length:c1t - skip] writeToFile:code_path atomically:YES]) die("write shader code %s", code_path.UTF8String);
+    if (!dm_write_file([NSData dataWithBytes:code + skip length:c1t - skip], code_path)) die("write shader code %s: %s", code_path.UTF8String, dm_file_why());
     NSMutableDictionary *rq = [NSMutableDictionary dictionaryWithDictionary:@{@"variant": variant, @"stage": stage_name, @"code": code_path, @"c1": hex(code + c1o, c1t - c1o)}];
     [rq addEntriesFromDictionary:answers];
     if (local) rq[@"local"] = local;
@@ -3594,7 +3500,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     service_start();
     fprintf(g_svc_in, "%s\n", json_string(rq).UTF8String); fflush(g_svc_in);
     char line[2048];
-    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s", variant.UTF8String);
+    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(g_svc_out));
     NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
     if (![reply[@"ok"] boolValue]) {
         LOG("[survey-shader] frame %llu translation FAILED %s %s after %.2f ms: %s",
@@ -3687,7 +3593,7 @@ static NSMutableDictionary *variant_request(NSString *shader, int stage, const u
     size_t skip = stage == 5 ? 0 : 0x30;
     NSData *bytes = [NSData dataWithBytes:code + skip length:c1t - skip];
     if (code_out) *code_out = bytes;
-    else if (![bytes writeToFile:code_path atomically:YES]) die("write shader code %s", code_path.UTF8String);
+    else if (!dm_write_file(bytes, code_path)) die("write shader code %s: %s", code_path.UTF8String, dm_file_why());
     NSMutableDictionary *rq = [NSMutableDictionary dictionaryWithDictionary:@{@"variant": variant, @"stage": stage_name(stage), @"code": code_path, @"c1": hex(code + c1o, c1t - c1o)}];
     [rq addEntriesFromDictionary:answers];
     if (local) rq[@"local"] = local;
@@ -3774,7 +3680,7 @@ static NSDictionary *translate(rt_svc *svc, NSDictionary *rq, uint64_t started) 
     service_start(svc);
     fprintf(svc->in, "%s\n", json_string(rq).UTF8String); fflush(svc->in);
     char line[2048];
-    if (!fgets(line, sizeof line, svc->out)) die("shader service exited while translating %s", variant.UTF8String);
+    if (!fgets(line, sizeof line, svc->out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(svc->out));
     NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
     static _Atomic int fail_test = -1, fail_tested; if (fail_test < 0) { const char *e = getenv("TOTK_SHADER_FAIL_TEST"); fail_test = e ? atoi(e) : 0; }
     BOOL forced = fail_test > 0 && atomic_fetch_add(&fail_tested, 1) < fail_test;
@@ -3854,7 +3760,7 @@ uint64_t totk_rt_ready_gen(void) { return atomic_load(&g_rt_gen); }
 /* One job: translate on svc, compile its Metal library (the ready hook), record it and wake the waiters. */
 static void rt_job_run(NSString *shader, NSMutableArray *job, rt_svc *svc, uint64_t queued) {
     NSDictionary *rq = job[1]; int stage = [job[2] intValue]; BOOL existed = [job[3] boolValue]; NSData *code = job[4];
-    if (![code writeToFile:rq[@"code"] atomically:YES]) die("write shader code %s", [rq[@"code"] UTF8String]);
+    if (!dm_write_file(code, rq[@"code"])) die("write shader code %s: %s", [rq[@"code"] UTF8String], dm_file_why());
     uint64_t started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     NSDictionary *refl = translate(svc, rq, started);
     if (refl && g_rt_ready_hook) g_rt_ready_hook(rq[@"variant"], stage);   // the Metal library too, off the submit thread
@@ -4039,7 +3945,7 @@ static NSMutableDictionary *variant_request(NSString *shader, int stage, const u
     size_t skip = stage == 5 ? 0 : 0x30;
     NSData *bytes = [NSData dataWithBytes:code + skip length:c1t - skip];
     if (code_out) *code_out = bytes;
-    else if (![bytes writeToFile:code_path atomically:YES]) die("write shader code %s", code_path.UTF8String);
+    else if (!dm_write_file(bytes, code_path)) die("write shader code %s: %s", code_path.UTF8String, dm_file_why());
     NSMutableDictionary *rq = [NSMutableDictionary dictionaryWithDictionary:@{@"variant": variant, @"stage": stage_name(stage), @"code": code_path, @"c1": hex(code + c1o, c1t - c1o)}];
     [rq addEntriesFromDictionary:answers];
     if (local) rq[@"local"] = local;
@@ -4131,7 +4037,7 @@ static NSDictionary *translate(rt_svc *svc, NSDictionary *rq, uint64_t started) 
 #else
     fprintf(svc->in, "%s\n", json_string(rq).UTF8String); fflush(svc->in);
     char line[2048];
-    if (!fgets(line, sizeof line, svc->out)) die("shader service exited while translating %s", variant.UTF8String);
+    if (!fgets(line, sizeof line, svc->out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(svc->out));
 #endif
     NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
     static _Atomic int fail_test = -1, fail_tested; if (fail_test < 0) { const char *e = getenv("TOTK_SHADER_FAIL_TEST"); fail_test = e ? atoi(e) : 0; }
@@ -4212,7 +4118,7 @@ uint64_t totk_rt_ready_gen(void) { return atomic_load(&g_rt_gen); }
 /* One job: translate on svc, compile its Metal library (the ready hook), record it and wake the waiters. */
 static void rt_job_run(NSString *shader, NSMutableArray *job, rt_svc *svc, uint64_t queued) {
     NSDictionary *rq = job[1]; int stage = [job[2] intValue]; BOOL existed = [job[3] boolValue]; NSData *code = job[4];
-    if (![code writeToFile:rq[@"code"] atomically:YES]) die("write shader code %s", [rq[@"code"] UTF8String]);
+    if (!dm_write_file(code, rq[@"code"])) die("write shader code %s: %s", [rq[@"code"] UTF8String], dm_file_why());
     uint64_t started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     NSDictionary *refl = translate(svc, rq, started);
     if (refl && g_rt_ready_hook) g_rt_ready_hook(rq[@"variant"], stage);   // the Metal library too, off the submit thread
@@ -4380,7 +4286,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     NSString *code_path = [totk_rt_dir() stringByAppendingFormat:@"/%@.code", variant];
     // Graphics code drops the 0x30-byte NVN header (the translator wants SPH + instructions); compute keeps it, as in D2R's build.
     size_t skip = stage == 5 ? 0 : 0x30;
-    if (![[NSData dataWithBytes:code + skip length:c1t - skip] writeToFile:code_path atomically:YES]) die("write shader code %s", code_path.UTF8String);
+    if (!dm_write_file([NSData dataWithBytes:code + skip length:c1t - skip], code_path)) die("write shader code %s: %s", code_path.UTF8String, dm_file_why());
     NSMutableDictionary *rq = [NSMutableDictionary dictionaryWithDictionary:@{@"variant": variant, @"stage": stage_name, @"code": code_path, @"c1": hex(code + c1o, c1t - c1o)}];
     [rq addEntriesFromDictionary:answers];
     if (local) rq[@"local"] = local;
@@ -4409,7 +4315,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     service_start();
     fprintf(g_svc_in, "%s\n", json_string(rq).UTF8String); fflush(g_svc_in);
     char line[2048];
-    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s", variant.UTF8String);
+    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(g_svc_out));
     NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
     if (![reply[@"ok"] boolValue]) {
         LOG("[survey-shader] frame %llu translation FAILED %s %s after %.2f ms: %s",
@@ -4485,7 +4391,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     NSString *code_path = [totk_rt_dir() stringByAppendingFormat:@"/%@.code", variant];
     // Graphics code drops the 0x30-byte NVN header (the translator wants SPH + instructions); compute keeps it, as in D2R's build.
     size_t skip = stage == 5 ? 0 : 0x30;
-    if (![[NSData dataWithBytes:code + skip length:c1t - skip] writeToFile:code_path atomically:YES]) die("write shader code %s", code_path.UTF8String);
+    if (!dm_write_file([NSData dataWithBytes:code + skip length:c1t - skip], code_path)) die("write shader code %s: %s", code_path.UTF8String, dm_file_why());
     NSMutableDictionary *rq = [NSMutableDictionary dictionaryWithDictionary:@{@"variant": variant, @"stage": stage_name, @"code": code_path, @"c1": hex(code + c1o, c1t - c1o)}];
     [rq addEntriesFromDictionary:answers];
     if (local) rq[@"local"] = local;
@@ -4514,7 +4420,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     service_start();
     fprintf(g_svc_in, "%s\n", json_string(rq).UTF8String); fflush(g_svc_in);
     char line[2048];
-    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s", variant.UTF8String);
+    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(g_svc_out));
     NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
     if (![reply[@"ok"] boolValue]) {
         LOG("[survey-shader] frame %llu translation FAILED %s %s after %.2f ms: %s",
@@ -4604,7 +4510,7 @@ static void *async_worker(void *arg) {
         uint64_t started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         fprintf(in, "%s\n", json_string(rq).UTF8String); fflush(in);
         char line[2048];
-        if (!fgets(line, sizeof line, out)) die("shader service exited while translating %s", variant.UTF8String);
+        if (!fgets(line, sizeof line, out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(out));
         NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
         BOOL ok = [reply[@"ok"] boolValue];
         NSDictionary *rec = ok ? variant_record(variant, [rq[@"depth_minus_w"] boolValue]) : nil;
@@ -4703,7 +4609,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     NSString *code_path = [totk_rt_dir() stringByAppendingFormat:@"/%@.code", variant];
     // Graphics code drops the 0x30-byte NVN header (the translator wants SPH + instructions); compute keeps it, as in D2R's build.
     size_t skip = stage == 5 ? 0 : 0x30;
-    if (![[NSData dataWithBytes:code + skip length:c1t - skip] writeToFile:code_path atomically:YES]) die("write shader code %s", code_path.UTF8String);
+    if (!dm_write_file([NSData dataWithBytes:code + skip length:c1t - skip], code_path)) die("write shader code %s: %s", code_path.UTF8String, dm_file_why());
     NSMutableDictionary *rq = [NSMutableDictionary dictionaryWithDictionary:@{@"variant": variant, @"stage": stage_name, @"code": code_path, @"c1": hex(code + c1o, c1t - c1o)}];
     [rq addEntriesFromDictionary:answers];
     if (local) rq[@"local"] = local;
@@ -4746,7 +4652,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     DM_SP_BEGIN(sp, "shader-translate", "%{public}s %{public}s", stage_name.UTF8String, variant.UTF8String);   // Odyssey: synchronous translation on the calling thread
     fprintf(g_svc_in, "%s\n", json_string(rq).UTF8String); fflush(g_svc_in);
     char line[2048];
-    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s", variant.UTF8String);
+    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(g_svc_out));
     DM_SP_END(sp, "shader-translate");
     NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
     if (![reply[@"ok"] boolValue]) {
@@ -4886,7 +4792,7 @@ static void *async_worker(void *arg) {
         uint64_t started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         fprintf(in, "%s\n", json_string(rq).UTF8String); fflush(in);
         char line[2048];
-        if (!fgets(line, sizeof line, out)) die("shader service exited while translating %s", variant.UTF8String);
+        if (!fgets(line, sizeof line, out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(out));
         NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
         BOOL ok = [reply[@"ok"] boolValue];
         NSDictionary *rec = ok ? variant_record(variant, [rq[@"depth_minus_w"] boolValue]) : nil;
@@ -4984,7 +4890,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     NSString *code_path = [totk_rt_dir() stringByAppendingFormat:@"/%@.code", variant];
     // Graphics code drops the 0x30-byte NVN header (the translator wants SPH + instructions); compute keeps it, as in D2R's build.
     size_t skip = stage == 5 ? 0 : 0x30;
-    if (![[NSData dataWithBytes:code + skip length:c1t - skip] writeToFile:code_path atomically:YES]) die("write shader code %s", code_path.UTF8String);
+    if (!dm_write_file([NSData dataWithBytes:code + skip length:c1t - skip], code_path)) die("write shader code %s: %s", code_path.UTF8String, dm_file_why());
     NSMutableDictionary *rq = [NSMutableDictionary dictionaryWithDictionary:@{@"variant": variant, @"stage": stage_name, @"code": code_path, @"c1": hex(code + c1o, c1t - c1o)}];
     [rq addEntriesFromDictionary:answers];
     if (local) rq[@"local"] = local;
@@ -5026,7 +4932,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     DM_SP_BEGIN(sp, "shader-translate", "%{public}s %{public}s", stage_name.UTF8String, variant.UTF8String);   // Odyssey: synchronous translation on the calling thread
     fprintf(g_svc_in, "%s\n", json_string(rq).UTF8String); fflush(g_svc_in);
     char line[2048];
-    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s", variant.UTF8String);
+    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(g_svc_out));
     DM_SP_END(sp, "shader-translate");
     NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
     if (![reply[@"ok"] boolValue]) {
@@ -5125,7 +5031,7 @@ static void *async_worker(void *arg) {
         uint64_t started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         fprintf(in, "%s\n", json_string(rq).UTF8String); fflush(in);
         char line[2048];
-        if (!fgets(line, sizeof line, out)) die("shader service exited while translating %s", variant.UTF8String);
+        if (!fgets(line, sizeof line, out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(out));
         NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
         BOOL ok = [reply[@"ok"] boolValue];
         NSDictionary *rec = ok ? variant_record(variant, [rq[@"depth_minus_w"] boolValue]) : nil;
@@ -5224,7 +5130,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     NSString *code_path = [totk_rt_dir() stringByAppendingFormat:@"/%@.code", variant];
     // Graphics code drops the 0x30-byte NVN header (the translator wants SPH + instructions); compute keeps it, as in D2R's build.
     size_t skip = stage == 5 ? 0 : 0x30;
-    if (![[NSData dataWithBytes:code + skip length:c1t - skip] writeToFile:code_path atomically:YES]) die("write shader code %s", code_path.UTF8String);
+    if (!dm_write_file([NSData dataWithBytes:code + skip length:c1t - skip], code_path)) die("write shader code %s: %s", code_path.UTF8String, dm_file_why());
     NSMutableDictionary *rq = [NSMutableDictionary dictionaryWithDictionary:@{@"variant": variant, @"stage": stage_name, @"code": code_path, @"c1": hex(code + c1o, c1t - c1o)}];
     [rq addEntriesFromDictionary:answers];
     if (local) rq[@"local"] = local;
@@ -5266,7 +5172,7 @@ NSString *totk_rt_variant(NSString *shader, int stage, const uint8_t *control, c
     DM_SP_BEGIN(sp, "shader-translate", "%{public}s %{public}s", stage_name.UTF8String, variant.UTF8String);   // Odyssey: synchronous translation on the calling thread
     fprintf(g_svc_in, "%s\n", json_string(rq).UTF8String); fflush(g_svc_in);
     char line[2048];
-    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s", variant.UTF8String);
+    if (!fgets(line, sizeof line, g_svc_out)) die("shader service exited while translating %s (%s)", variant.UTF8String, mng_service_why(g_svc_out));
     DM_SP_END(sp, "shader-translate");
     NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:strlen(line)] options:0 error:nil];
     if (![reply[@"ok"] boolValue]) {

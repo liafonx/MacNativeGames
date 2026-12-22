@@ -11,6 +11,7 @@ typedef struct {
  const Symbol *symbols; unsigned nsym; const Reloc *relocs; unsigned nreloc;
  const Gate *gates; unsigned ngate; unsigned *hash, hash_mask;
  uint8_t *base; unsigned relative, symbolic, cross, weak;
+ unsigned interposed; const char *first_interposed;   /* references bound to an earlier module's definition (symbol_bind.h) */
 } Module;
 extern pthread_key_t runtime_keys[8];
 _Noreturn void runtime_fail(const char *message);
@@ -191,6 +192,12 @@ extern int (*runtime_vr_pad)(int plain, uint64_t *buttons, int32_t *lx, int32_t 
 void runtime_gamepad_text_capture(int on);
 void runtime_gamepad_text_read(RuntimeGamepadState *out);
 int runtime_gamepad_game_input(void);   /* any thread: 1 while the game gets the controllers (no capture, nor its release wait) */
+int runtime_oot_note_wait(void);   /* Mac: the game's active, playable ocarina wait */
+void runtime_oot_touchpad_set(int on);
+int runtime_oot_touchpad_enabled(void);
+int runtime_oot_touchpad_active(void);   /* connected and enabled, for the non-VR note hook */
+typedef struct { int zone; float x,y; } RuntimeOotTouchpadPreview;  /* -1 disconnected, 0 released, otherwise the touched zone */
+RuntimeOotTouchpadPreview runtime_oot_touchpad_preview(void);
 /* macOS opts in; the controller's settings button (L3 + R3 together, or the one picked in the key bindings) is latched
    independently of guest polling. */
 void runtime_gamepad_settings_enable(int enabled);
@@ -221,6 +228,10 @@ void runtime_controller_map_reset(void);
 int runtime_mouse_sensitivity(void);          /* runtime/gamepad.m: mouse mode's sensitivity, 1-100 (50) */
 int runtime_mouse_sensitivity_locked(void);   /* TOTK_MOUSE_SENSITIVITY decides (the panel's slider greyed out) */
 void runtime_mouse_sensitivity_set(int value);   /* the settings panel's slider: at once, saved in mouse-sensitivity.txt */
+#define RUNTIME_L2_DEADZONE 10               /* L2 (ZL, the lock-on) ignores this much of its travel, in percent, until the player picks */
+int runtime_l2_deadzone(void);               /* runtime/gamepad_core.h: the dead zone in force, 0-50; 0 is off */
+int runtime_l2_deadzone_locked(void);        /* TOTK_L2_DEADZONE decides (the panel's row greyed out) */
+void runtime_l2_deadzone_set(int percent);   /* the settings panel's row: at once, saved in l2-deadzone.txt */
 int runtime_mouse_set(int on);              /* runtime/gamepad.m: the settings panel's mouse mode, saved; returns it */
 int runtime_mouse_enabled(void);
 void runtime_mouse_set_hook(void (*hook)(void));   /* the window (frontend.m): mouse mode changed, on the main queue */
@@ -272,6 +283,13 @@ int runtime_rumble_gain_locked(void);
 float runtime_rumble_gain(void);
 void runtime_rumble_gain_set(float gain);
 void runtime_hid_feedback_stats(uint64_t *values, uint64_t *motion_reads);
+/* The settings panel's DualSense haptics switch (runtime/dualsense_haptics.h, main queue): the game's HD rumble on the grips of a
+   DualSense on a cable instead of through Core Haptics. Locked when TOTK_DUALSENSE_HAPTICS is set; choosing saves
+   dualsense-haptics.txt and acts at once. */
+int runtime_haptics_available(void);
+int runtime_haptics_locked(void);
+int runtime_haptics_choice(void);
+void runtime_haptics_choose(int on);
 void runtime_rumble_set(unsigned side, float amp_low, float freq_low, float amp_high, float freq_high);   /* side 0 left, 1 right */
 /* The settings panel's DualSense bow trigger switch (runtime/gamepad_feedback.m, main queue): available for Breath of the Wild
    1.9.0 and Tears of the Kingdom 1.4.3; locked when TOTK_DUALSENSE_TRIGGERS or an agent's test session decides; the choice

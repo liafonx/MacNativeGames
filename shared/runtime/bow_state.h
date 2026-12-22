@@ -32,6 +32,10 @@ enum { BOW_UNKNOWN = -1, BOW_NOT_DRAWN = 0, BOW_DRAWN = 1, BOW_PAUSED = 2 };
 static inline int bow_resists(int state, int game_has_input, int app_active) {
     return state == BOW_DRAWN && game_has_input && app_active;
 }
+/* Link is in play and could draw, or draws: what R2 can be made ready for before the pull (trigger_ready.h says when). */
+static inline int bow_ready(int state, int game_has_input, int app_active) {
+    return (state == BOW_NOT_DRAWN || state == BOW_DRAWN) && game_has_input && app_active;
+}
 
 static inline int bow_read_u64(BowRead read, uint64_t address, uint64_t *out) { *out = 0; return address && read(address, out, 8) && *out; }
 
@@ -68,16 +72,26 @@ static inline uint64_t bow_totk_link_actor(uint64_t links, int32_t i, BowRead re
 /* The Player actor and its place in the resident links, kept between calls. A cached actor is used only while the live
    link at that place still holds it (a world reload frees the actor, whose memory may keep reading "Player"); otherwise
    the links are searched again. */
+/* The Nintendo Switch 2 Edition (GAME_TOTK2, 1.4.3's code built again): its scene slot, which the same eleven reads take
+   as 1.4.3's (adrp / add, ldr x0, bl the scene getter, cbz, the count at +0x50 against 0x2c / 0x32; 1.4.3 main+0x3add238
+   with getter main+0xaebdb4, the Edition main+0x3c28300 with main+0xa139e4, the same code with a pacibsp in front). The
+   Player's pause bit +0x5ac / 0x40 is set and cleared as on 1.4.3.
+   Its scene module keeps the scene at +0x2b0, not 1.4.3's +0x1e8: the getter returns [module+0x2b0] (main+0xa13a20 /
+   0xa13a34) where 1.4.3's returns [module+0x1e8] (main+0xaebdec / 0xaebe00); the scene's count +0x50 and components +0x58
+   are the same (the eleven reads above). */
+enum { TOTK2_SCENE_SLOT = 0x3c28300, TOTK2_SCENE = 0x2b0, TOTK2_ACTOR_NAME = 0x218 };
 typedef struct { uint64_t actor; int32_t index; } BowTotkCache;
-static inline int bow_state_totk143(uint64_t main_base, uint64_t scene_slot, uint64_t actor_name, BowRead read, BowTotkCache *cache) {
+/* The Player actor (0: none: the title, a world being loaded); also VR's first person on the NS2 Edition (world_survey.c). */
+static inline uint64_t bow_totk_player(uint64_t main_base, uint64_t scene_slot, uint64_t scene_at, uint64_t actor_name, BowRead read,
+                                       BowTotkCache *cache) {
     uint64_t module, scene, components, resident, links, actor = 0; int32_t scene_count, count;
-    if (!bow_read_u64(read, main_base + scene_slot, &module) || !bow_read_u64(read, module + TOTK_SCENE, &scene) ||
+    if (!bow_read_u64(read, main_base + scene_slot, &module) || !bow_read_u64(read, module + scene_at, &scene) ||
         !read(scene + TOTK_SCENE_COUNT, &scene_count, 4) || scene_count <= TOTK_RESIDENT || scene_count > 256 ||
         !bow_read_u64(read, scene + TOTK_SCENE_COMPONENTS, &components) ||
         !bow_read_u64(read, components + TOTK_RESIDENT * 8, &resident) ||
         !read(resident + TOTK_LINK_COUNT, &count, 4) || count < 1 || count > 64 || !bow_read_u64(read, resident + TOTK_LINKS, &links)) {
         *cache = (BowTotkCache){0, 0};
-        return BOW_UNKNOWN;
+        return 0;
     }
     if (cache->actor && cache->index >= 0 && cache->index < count && bow_totk_link_actor(links, cache->index, read) == cache->actor &&
         bow_totk_is_player(cache->actor, actor_name, read))
@@ -86,11 +100,20 @@ static inline int bow_state_totk143(uint64_t main_base, uint64_t scene_slot, uin
         uint64_t candidate = bow_totk_link_actor(links, i, read);
         if (candidate && bow_totk_is_player(candidate, actor_name, read)) { actor = candidate; *cache = (BowTotkCache){actor, i}; }
     }
-    if (!actor) { *cache = (BowTotkCache){0, 0}; return BOW_UNKNOWN; }
+    if (!actor) *cache = (BowTotkCache){0, 0};
+    return actor;
+}
+static inline int bow_state_totk_at(uint64_t main_base, uint64_t scene_slot, uint64_t scene_at, uint64_t actor_name, BowRead read,
+                                    BowTotkCache *cache) {
+    const uint64_t actor = bow_totk_player(main_base, scene_slot, scene_at, actor_name, read, cache);
+    if (!actor) return BOW_UNKNOWN;
     uint64_t block, state; uint8_t flags; uint32_t actor_flags;
     if (!read(actor + TOTK143_ACTOR_FLAGS, &actor_flags, 4) || !bow_read_u64(read, actor + TOTK143_PLAYER_BLOCK, &block) ||
         !bow_read_u64(read, block + TOTK143_BLOCK_STATE, &state) || !read(state + TOTK143_STATE_BYTE, &flags, 1))
         return BOW_UNKNOWN;
     if (actor_flags & TOTK143_ACTOR_PAUSED) return BOW_PAUSED;   /* a menu holds the world: the drawn bit is frozen */
     return flags & TOTK143_STATE_DRAWN ? BOW_DRAWN : BOW_NOT_DRAWN;
+}
+static inline int bow_state_totk143(uint64_t main_base, uint64_t scene_slot, uint64_t actor_name, BowRead read, BowTotkCache *cache) {
+    return bow_state_totk_at(main_base, scene_slot, TOTK_SCENE, actor_name, read, cache);
 }

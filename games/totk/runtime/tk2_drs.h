@@ -81,7 +81,7 @@ static void tk2_drs_levels_install(Module *m, uint64_t block) {
     if (mode == DL_OFF) { fprintf(stderr, "[totk] Tears of the Kingdom NS2 dynamic resolution levels: the game's own (TOTK_DRS_STEPS=0)\n"); return; }
     if (mode == DL_BAD) fprintf(stderr, "[totk] TOTK_DRS_STEPS=%s ignored (0, 95, 90, 85, 80, 75 or 70): levels 95 to 70 %%\n", e);
     const uint64_t stub = block + TK2_DRS_LEVELS;
-    const Tk2Word words[] = {
+    const EditionWord words[] = {
         {TK2_DRS_SETUP, 0x940001ec /* bl main+0x6bbc00: the builder, from the mode setup */, dl_branch(TK2_DRS_SETUP, stub, 1)},
         {TK2_DRS_START, 0x17ed2441 /* b main+0x6bbc00: the constructor path's tail call */, dl_branch(TK2_DRS_START, stub + DL_STUB_ENTRY_START, 0)},
         {0xb72af8, 0xd50323ff /* autibsp: the tail call's return address is the caller's, unsigned */, 0xd50323ff},
@@ -90,13 +90,13 @@ static void tk2_drs_levels_install(Module *m, uint64_t block) {
         {0x6b8a50, 0xf940ae68 /* the picker's walk: head */, 0xf940ae68}, {0x6b8a68, 0xb940114b /* id +0x10 */, 0xb940114b},
         {0x6b8a8c, 0xb9400557 /* scale +0x4 */, 0xb9400557},
     };
-    tk2_check(m, words, sizeof words / sizeof *words, "Tears of the Kingdom NS2: dynamic resolution level code differs from verified 1.4.3");
+    edition_check(m, words, sizeof words / sizeof *words, "Tears of the Kingdom NS2: dynamic resolution level code differs from verified 1.4.3");
     uint32_t code[DL_STUB_WORDS];
     if (!dl_stub(code, stub, TK2_DRS_BUILDER, 0) || !words[0].patched || !words[1].patched)
         runtime_fail("Tears of the Kingdom NS2: dynamic resolution levels veneer out of range");
     dl_stub(code, stub, TK2_DRS_BUILDER, (uint64_t)(uintptr_t)runtime_hle_wrap_named((void *)tk2_drs_levels_built, "dynamic resolution levels"));
-    tk2_place(m, stub, code, sizeof code, "Tears of the Kingdom NS2: dynamic resolution levels veneer space in use");
-    tk2_write(m, words, 2);
+    edition_place(m, stub, code, sizeof code, "Tears of the Kingdom NS2: dynamic resolution levels veneer space in use");
+    edition_write(m, words, 2);
     char steps[48]; tk2_drs_steps_describe(steps, sizeof steps);
     fprintf(stderr, "[totk] Tears of the Kingdom NS2 dynamic resolution levels %s %% with FSR in place of the game's (main+%#x, main+%#x -> veneer main+%#llx)\n",
             steps, TK2_DRS_SETUP, TK2_DRS_START, (unsigned long long)stub);
@@ -106,12 +106,12 @@ _Static_assert(4 * DL_STUB_WORDS == TK2_LEN_DRS_LEVELS && TK2_DRS_LEVELS % 8 == 
 static void patch_drs(Module *m, uint64_t block) {
     const char *e = getenv("TOTK_FIXED_RES");
     if (!e || strcmp(e, "0")) {   /* default: the game's scale held at 100 % */
-        const Tk2Word words[] = {
+        const EditionWord words[] = {
             {TK2_DRS_FIXED, 0x2a1703e9 /* mov w9, w23: the level's scale into the result */, 0x52a7f009 /* mov w9, #0x3f800000 */},
             {0x6b8b90, 0xa94a4ff4 /* ldp x20, x19, [sp, #0xa0] */, 0xa94a4ff4}, {0x6b8b94, 0xaa090100 /* orr x0, x8, x9 */, 0xaa090100},
         };
-        tk2_check(m, words, sizeof words / sizeof *words, "Tears of the Kingdom NS2: dynamic resolution code differs from verified 1.4.3");
-        tk2_write(m, words, 1);
+        edition_check(m, words, sizeof words / sizeof *words, "Tears of the Kingdom NS2: dynamic resolution code differs from verified 1.4.3");
+        edition_write(m, words, 1);
         fprintf(stderr, "[totk] Tears of the Kingdom NS2 fixed resolution: the dynamic resolution scale is held at 100 %% (main+%#x; TOTK_FIXED_RES=0 lets it step)\n",
                 TK2_DRS_FIXED);
         return;
@@ -125,8 +125,8 @@ static void patch_drs(Module *m, uint64_t block) {
     const uint64_t data = (m->file_size + 0x3fff) & ~0x3fffULL, stub = block + TK2_DRS;
     if (data + 0x4000 != m->size) runtime_fail("Tears of the Kingdom NS2: dynamic resolution data page layout");
     const uintptr_t base = (uintptr_t)m->base;
-    const Tk2Word words[] = {
-        {TK2_DRS_INPUT, 0xbd400d21 /* ldr s1, [x9, #0xc]: the GPU-time input */, tk2_branch(TK2_DRS_INPUT, stub)},
+    const EditionWord words[] = {
+        {TK2_DRS_INPUT, 0xbd400d21 /* ldr s1, [x9, #0xc]: the GPU-time input */, edition_branch(TK2_DRS_INPUT, stub)},
         {TK2_DRS_UP, 0x2a1403f8 /* mov w24, w20: an up move commits the picker's level */, 0x51000718 /* sub w24, w24, #1: one level up */},
         {0x6b8718, 0x52a88f49 /* mov w9, #1000.0: sets x9 again */, 0x52a88f49},
         {0x6b871c, 0x1e270122 /* fmov s2, w9: sets s2 again */, 0x1e270122},
@@ -134,17 +134,17 @@ static void patch_drs(Module *m, uint64_t block) {
         {0x6b8728, 0xbd000a61 /* str s1, [x19, #8]: x19 is the controller */, 0xbd000a61},
         {0x6b8684, 0xbd000e61 /* str s1, [x19, #0xc]: its budget, set before */, 0xbd000e61},
     };
-    tk2_check(m, words, sizeof words / sizeof *words, "Tears of the Kingdom NS2: dynamic resolution code differs from verified 1.4.3");
+    edition_check(m, words, sizeof words / sizeof *words, "Tears of the Kingdom NS2: dynamic resolution code differs from verified 1.4.3");
     const uint32_t code[TK2_LEN_DRS / 4] = {
-        tk2_adrp(9, base + stub, base + data),
+        edition_adrp(9, base + stub, base + data),
         0xbd400121u | ((TK2_PAGE_DRS / 4) << 10),   /* ldr s1, [x9, #TK2_PAGE_DRS]: GPU ms / target */
         0xbd400e62,                                 /* ldr s2, [x19, #0xc]: the budget */
         0x1e220821,                                 /* fmul s1, s1, s2 */
-        tk2_branch(stub + 16, TK2_DRS_INPUT + 4),
+        edition_branch(stub + 16, TK2_DRS_INPUT + 4),
     };
-    tk2_place(m, stub, code, sizeof code, "Tears of the Kingdom NS2: dynamic resolution veneer space in use");
+    edition_place(m, stub, code, sizeof code, "Tears of the Kingdom NS2: dynamic resolution veneer space in use");
     atomic_store((_Atomic uint32_t *)(void *)(m->base + data + TK2_PAGE_DRS), 0);
-    tk2_write(m, words, 2);
+    edition_write(m, words, 2);
     tk2_drs_input = (_Atomic uint32_t *)(void *)(m->base + data + TK2_PAGE_DRS);
     fprintf(stderr, "[totk] Tears of the Kingdom NS2 dynamic resolution steers on the GPU time, target %.1f ms, one level up at a time (main+%#x -> veneer main+%#llx)\n",
             tk2_drs_target_ms, TK2_DRS_INPUT, (unsigned long long)stub);

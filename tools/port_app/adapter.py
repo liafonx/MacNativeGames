@@ -9,6 +9,7 @@ and update_runtime.py imports the same file to call blocker(app, work) and updat
 steps and blocker's file list, and uses these for the rest. Every function takes what differs as an argument: nothing
 here knows a game."""
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 REPO = Path(__file__).resolve().parents[2]
@@ -41,9 +43,32 @@ def stage(number, total, words):
     say(f'{number}/{total} {words}')   # tools/builder/progress.py reads the 'i/N' lines as the build's stages
 
 
+@contextlib.contextmanager
+def heartbeat(every=60):
+    """'   ... still running (N min)' once a minute while long steps run (tools/builder/progress.py _HEARTBEAT)."""
+    done, start = threading.Event(), time.time()
+
+    def beat():
+        while not done.wait(every):
+            say(f'   ... still running ({(time.time() - start) / 60:.0f} min)')
+    threading.Thread(target=beat, daemon=True).start()
+    try:
+        yield
+    finally:
+        done.set()
+
+
 def run_logged(cmd, work, name, env=None, cwd=REPO):
     """One step, its output in <work>/logs/<name>.log (MNG Launcher shows the logs a build starts as its steps)."""
-    log = Path(work) / 'logs' / f'{name}.log'
+    run_to_log(cmd, Path(work) / 'logs' / f'{name}.log', name, env=env, cwd=cwd)
+
+
+def run_to_log(cmd, log, name, env=None, cwd=REPO):
+    """One step with its whole output in log. A failure is a ValueError naming the step and the log, with the log's last
+    lines: build_app.py prints it as the ERROR line, and MNG Launcher sends the log a 'full output: <log>' names with
+    the error report (tools/builder_jobs/build_job.py). A bare subprocess.run(check=True) left the player a Python
+    traceback and the report no log of the step (Ocarina of Time's import_nup.py, reports 32-34 of 2026-12-14)."""
+    log = Path(log)
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open('w') as out:
         result = subprocess.run([str(c) for c in cmd], cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
@@ -59,10 +84,10 @@ _SCRIPT_STEP = re.compile(r'(\[[0-9]{2}:[0-9]{2}:[0-9]{2}\] )?([0-9]{1,2})\. (?:
 _SCRIPT_FAILED = re.compile(r'(?:\[[0-9]{2}:[0-9]{2}:[0-9]{2}\] )?(?:ERROR: |build stopped: )(.*)', re.DOTALL)
 
 
-def relay(cmd, *, total, names, cwd=REPO, env=None):
+def relay(cmd, *, total, names, cwd=REPO, env=None, first=0):
     """Run a game's own one-command build script with its output relayed line by line: its numbered steps as the stage
     lines MNG Launcher follows ('3/6 data: …', tools/builder/progress.py; a step without a name of its own takes names[n]),
-    every other line as it is. Its error and the lines after it are kept for the ERROR line build.py ends with (a
+    every other line as it is. `first` steps of the build came before the script's own: its step 1 is stage first + 1. Its error and the lines after it are kept for the ERROR line build.py ends with (a
     ValueError), not printed twice."""
     cmd = [str(c) for c in cmd]
     tool = Path(cmd[1] if len(cmd) > 1 else cmd[0]).name
@@ -76,9 +101,9 @@ def relay(cmd, *, total, names, cwd=REPO, env=None):
             failure.append(failed.group(1) if failed else line)
             continue
         step = _SCRIPT_STEP.fullmatch(line)
-        if step and 1 <= int(step.group(2)) <= total:
+        if step and 1 <= int(step.group(2)) <= total - first:
             number = int(step.group(2))
-            say(f'{step.group(1) or ""}{number}/{total} {step.group(3) or names.get(number, "build")}: {step.group(4)}')
+            say(f'{step.group(1) or ""}{first + number}/{total} {step.group(3) or names.get(number, "build")}: {step.group(4)}')
         else:
             say(line)
     if proc.wait():
@@ -135,17 +160,19 @@ def python_for(work, *, packages=None, requirements=None):
     venv = Path(work) / 'venv'
     python = venv / 'bin/python'
     base = shutil.which('python3.14') or sys.executable
+    # an environment whose Python is gone (a Launcher moved away): venv stops at its links, so it is made from nothing
+    clear = ['--clear'] if venv.is_dir() and not python.is_file() else []
     if packages is not None:
         marker = venv / '.packages'
         if not python.is_file() or not marker.is_file() or marker.read_text().split() != list(packages):
-            subprocess.run([base, '-m', 'venv', str(venv)], check=True)
+            subprocess.run([base, '-m', 'venv', *clear, str(venv)], check=True)
             subprocess.run([str(python), '-m', 'pip', 'install', '-q', '--disable-pip-version-check', *packages], check=True)
             marker.write_text('\n'.join(packages) + '\n')
         return python
     marker = venv / '.requirements.sha256'
     wanted = hashlib.sha256(Path(requirements).read_bytes()).hexdigest()
     if not python.is_file() or not marker.is_file() or marker.read_text().strip() != wanted:
-        run_logged([base, '-m', 'venv', venv], work, 'venv')
+        run_logged([base, '-m', 'venv', *clear, venv], work, 'venv')
         run_logged([python, '-m', 'pip', 'install', '-q', '-r', requirements], work, 'pip')
         marker.write_text(wanted + '\n')
     return python
@@ -299,12 +326,46 @@ def xcode_env():
     return {'DEVELOPER_DIR': str(XCODE)} if XCODE.parent.parent.is_dir() else {}
 
 
+def developer_dir():
+    """The developer folder a build script hands make and the compilers: DEVELOPER_DIR when it is set (MNG Launcher sets
+    it when the selected folder's SDK is older than macOS 26, tools/builder_jobs/checks.py build_sdk), else Xcode's when
+    Xcode is installed (its Metal compiler with it), else the folder xcode-select names: the command line tools, on a Mac
+    without Xcode. Super Mario Odyssey's build took Xcode's path whatever was installed, and six builds of 2026-12-14 on
+    Macs with only the command line tools stopped at "Xcode or the command line tools not found at
+    /Applications/Xcode.app/Contents/Developer" (reports 68-75). Xcode's path when nothing is selected either, so the
+    message names where it looked."""
+    given = os.environ.get('DEVELOPER_DIR')
+    if given:
+        return given
+    if (XCODE / 'usr/bin').is_dir():
+        return str(XCODE)
+    try:
+        selected = subprocess.run(['xcode-select', '-p'], capture_output=True, text=True).stdout.strip()
+    except OSError:
+        selected = ''
+    return selected or str(XCODE)
+
+
+def metal_runs(env=None):
+    """Whether the Metal compiler runs: `xcrun -f metal` finds a path even when Xcode lacks its Metal toolchain, and
+    that metal then prints nothing on stdout and exits non-zero (report 737, 2026-12-18: the shader seed stopped on an
+    IndexError instead of this check's message). So the compiler counts only when `metal --version` prints its line."""
+    env = {**os.environ, **(env or {})}
+    try:
+        found = subprocess.run(['xcrun', '-f', 'metal'], capture_output=True, text=True, env=env)
+        if found.returncode or not found.stdout.strip():
+            return False
+        version = subprocess.run([found.stdout.strip(), '--version'], capture_output=True, text=True, env=env)
+    except OSError:
+        return False
+    return version.returncode == 0 and bool(version.stdout.strip())
+
+
 def metal_env():
     """The Metal compiler for the shader libraries: the selected developer folder's, else Xcode's."""
-    if subprocess.run(['xcrun', '-f', 'metal'], capture_output=True).returncode == 0:
+    if metal_runs():
         return {}
-    if (XCODE / 'usr/bin').is_dir() and subprocess.run(['xcrun', '-f', 'metal'], capture_output=True,
-                                                       env={**os.environ, 'DEVELOPER_DIR': str(XCODE)}).returncode == 0:
+    if (XCODE / 'usr/bin').is_dir() and metal_runs({'DEVELOPER_DIR': str(XCODE)}):
         return {'DEVELOPER_DIR': str(XCODE)}
     raise ValueError('the shaders are compiled with the Metal compiler, which is not installed: install Xcode, then '
                      'xcodebuild -downloadComponent MetalToolchain')

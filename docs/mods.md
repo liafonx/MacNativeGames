@@ -129,7 +129,7 @@ that rewrite, so the app still matches the hash it is bound to; RomFS (data) mod
 loaded at start.
 
 ```bash
-python3.14 build_app.py "/path/to/Tears of the Kingdom.xci" -k "/path/to/prod.keys" --mod "/path/to/Mod"
+python3.14 build_app.py "/path/to/Tears of the Kingdom.xci" -k "/path/to/my-keys" --mod "/path/to/Mod"
 ```
 
 Several mods with code patches are combined in a mod manager first: TKMM's merged output is one folder with one
@@ -143,6 +143,14 @@ enough: without `exefs/` there is no code to merge, and without `romfs/` the ver
 carries on, its code half is in the app, and its data half takes effect once the folder is installed
 (`--install-mod-romfs`, or by hand). With `--update` the patch is merged into the updated module, which is the one
 the app runs.
+
+**Nintendo Switch 2 Edition.** `--mod` works the same way with the Edition's `.nup` or dump folder (it holds the
+update, so no `--update`), and MNG Launcher's full build merges the code switched on on the Mods page. Its main is
+another program than the Switch 1 game's: the `@nsobid-` line must name the Edition's main
+(`6FC84352F8FF29908D3E708F11BE183A9593C8E6`), so a patch made for the Switch 1 game's 1.4.3 is refused. A patch on a
+word the app's own patches check or write (`games/totk/scripts/tk2_runtime_sites.txt`, which
+`tests/test_tk2_patches.py` keeps equal to the runtime) or on a site the rewriter changes stops the build.
+`--install-mod-romfs` is refused here: put the data half on the Mods page.
 
 ### Code patches at launch (`TOTK_PCHTXT`, Mac)
 
@@ -194,7 +202,7 @@ Breath of the Wild's is `BotW/mods/botw160` or `botw190`, see [below](#breath-of
 build replaces it with the mod's `romfs/` and writes its `manifest.tsv`:
 
 ```bash
-python3.14 build_app.py "/path/to/Tears of the Kingdom.xci" -k "/path/to/prod.keys" \
+python3.14 build_app.py "/path/to/Tears of the Kingdom.xci" -k "/path/to/my-keys" \
   --mod "/path/to/Mod" --install-mod-romfs
 ```
 
@@ -997,7 +1005,7 @@ Mac 版王国之泪和旷野之息在一次完整核对之后为 mod 目录留�
 `--mod <模组文件夹>` 在构建 App 时把模组主模块的代码补丁（IPS、IPS32，或文本格式 `.pchtxt`）合并进去。
 
 ```bash
-python3.14 build_app.py "/path/to/Tears of the Kingdom.xci" -k "/path/to/prod.keys" --mod "/path/to/Mod"
+python3.14 build_app.py "/path/to/Tears of the Kingdom.xci" -k "/path/to/my-keys" --mod "/path/to/Mod"
 ```
 
 App 没有模块加载器：启动时它映射的是构建时的那三个代码模块（main、sdk、subsdk0），已经改写为 Apple 芯片版本
@@ -1049,7 +1057,7 @@ open --env TOTK_PCHTXT="/path/to/mods.pchtxt" "/path/to/Tears of the Kingdom.app
 `manifest.tsv`：
 
 ```bash
-python3.14 build_app.py "/path/to/Tears of the Kingdom.xci" -k "/path/to/prod.keys" \
+python3.14 build_app.py "/path/to/Tears of the Kingdom.xci" -k "/path/to/my-keys" \
   --mod "/path/to/Mod" --install-mod-romfs
 ```
 

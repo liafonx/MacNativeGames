@@ -116,12 +116,20 @@ enum { KEY_VR_DSTEREO = 32 };
 extern int vr_dstereo(void) __attribute__((weak_import));
 extern void vr_set_dstereo(int on) __attribute__((weak_import));
 static void vr_dstereo_key(void){
-#ifdef TOTK_GAME_V143
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)   /* the NS2 Edition: 1.4.3's VR design (totk_vr.m TOTK_VR_143) */
  extern void dm_gfx_set_flag(const char *name,int v);
  if(!vr_on()||!vr_dstereo||!vr_set_dstereo)return;
  const int depth=!vr_dstereo();
+#ifdef GAME_TOTK2
+ /* The NS2 Edition replays in queue order (nvn_queue_order.inc qo_run: its camera block is written after the submit,
+    before the event the queue waits on), and that replay has no per-eye pass: U switches between depth reprojection
+    and one picture for both eyes, both one render. */
+ vr_set_dstereo(depth);
+ fprintf(stderr,"[totk-input] U: VR %s\n",depth?"stereo by depth reprojection (one render)":"one picture for both eyes (one render)");
+#else
  if(depth){dm_gfx_set_flag("stereo_replay",0);vr_set_dstereo(1);}else{vr_set_dstereo(0);dm_gfx_set_flag("stereo_replay",2);}
  fprintf(stderr,"[totk-input] U: VR stereo by %s\n",depth?"depth reprojection (one render)":"rendering each eye (two renders)");
+#endif
 #endif
 }
 /* The screenshot action (keyboard_map.h KEYMAP_SCREENSHOT, P by default; user 2026-11-11): a press of one of its inputs takes
@@ -225,7 +233,7 @@ static uint32_t show_controller_support(ControllerSupportResult *out,const void 
  return 0;
 }
 /* Vibration devices and the six-axis sensor: runtime/hid_feedback.c (none unless TOTK_RUMBLE=1 / TOTK_GYRO=1). */
-#ifdef GAME_BOTW
+#if defined(GAME_BOTW) || defined(GAME_BOTW2)
 /* SDK 7 (Breath of the Wild 1.6.0, botw.md). The console sensor is absent;
    our camera consumes Quest tracking through its own native controller.
    Gyroscope zero-drift mode and the dual Joy-Con assignment change nothing for the host controller.
@@ -238,6 +246,9 @@ static uint32_t show_controller_support_v1(const void *arg){return show_controll
 #endif
 #if defined(GAME_BOTW) || defined(GAME_NS2)
 static void zero_drift_mode(const void *handle,const int *mode){(void)handle;(void)mode;}
+/* SDK 21's getter (Splatoon Raiders): the SDK reads it through the hid service, which this host does not serve. Standard
+   (1) is what the host's controllers report; the game compares it to what it set. */
+static int get_zero_drift_mode(const void *handle){(void)handle;return 1;}
 static void joy_dual(const uint32_t *id){(void)id;}
 #endif
 #ifdef GAME_NS2
@@ -249,6 +260,9 @@ static void touch_init(void) {}
 /* TouchScreenState<1>: sampling number, touch count, then one 0x28-byte TouchState. The SDK reads it from the hid shared
    memory the host does not map and aborts (Donkey Kong Bananza, sdk GetTouchScreenState<2> from main): no touches. */
 static void touch_state1(uint8_t *out) { static _Atomic int64_t sample; memset(out, 0, 0x10 + 0x28); int64_t n = ++sample; memcpy(out, &n, 8); }
+/* TouchScreenState<16>: 16 samples, no touches (Splatoon Raiders asks for them; the SDK's own reads hid shared memory the
+   host does not map). The count is 0: nothing to report. */
+static int touch_states16(uint8_t *out, int n) { (void)out; (void)n; return 0; }
 #endif
 void *runtime_input_override(const char *name){
  void *feedback=runtime_hid_feedback_override(name);if(feedback)return feedback;
@@ -261,7 +275,7 @@ void *runtime_input_override(const char *name){
  {"_ZN2nn3hid21ShowControllerSupportEPNS0_27ControllerSupportResultInfoERKNS0_20ControllerSupportArgE",show_controller_support},
  {"_ZN2nn3hid15InitializeMouseEv",initialize_mouse},{"_ZN2nn3hid18InitializeKeyboardEv",initialize_keyboard},
  {"_ZN2nn3hid14GetMouseStatesEPNS0_10MouseStateEi",mouse_states},{"_ZN2nn3hid16GetKeyboardStateEPNS0_13KeyboardStateE",keyboard_state}
-#ifdef GAME_BOTW
+#if defined(GAME_BOTW) || defined(GAME_BOTW2)
  ,{"_ZN2nn3hid28InitializeSevenSixAxisSensorEPvm",seven_axis_init},{"_ZN2nn3hid26FinalizeSevenSixAxisSensorEv",seven_axis_ok},
  {"_ZN2nn3hid23StartSevenSixAxisSensorEv",seven_axis_ok},{"_ZN2nn3hid22StopSevenSixAxisSensorEv",seven_axis_ok},
  {"_ZN2nn3hid32ResetSevenSixAxisSensorTimestampEv",seven_axis_reset},
@@ -270,6 +284,7 @@ void *runtime_input_override(const char *name){
 #endif
 #if defined(GAME_BOTW) || defined(GAME_NS2)
  ,{"_ZN2nn3hid25SetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleERKNS0_22GyroscopeZeroDriftModeE",zero_drift_mode},
+ {"_ZN2nn3hid25GetGyroscopeZeroDriftModeERKNS0_19SixAxisSensorHandleE",get_zero_drift_mode},
  {"_ZN2nn3hid28SetNpadJoyAssignmentModeDualERKj",joy_dual}
 #endif
 #ifdef GAME_NS2
@@ -278,7 +293,8 @@ void *runtime_input_override(const char *name){
  {"_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj",disconnected_state},{"_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj",disconnected_state},
  {"_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj",disconnected_state},{"_ZN2nn3hid18GetNpadJoyHoldTypeEv",get_hold_type},
  {"_ZN2nn3hid29SetNpadHandheldActivationModeENS0_26NpadHandheldActivationModeE",handheld_activation},
- {"_ZN2nn3hid21InitializeTouchScreenEv",touch_init},{"_ZN2nn3hid19GetTouchScreenStateILm1EEEvPNS0_16TouchScreenStateIXT_EEE",touch_state1}
+ {"_ZN2nn3hid21InitializeTouchScreenEv",touch_init},{"_ZN2nn3hid19GetTouchScreenStateILm1EEEvPNS0_16TouchScreenStateIXT_EEE",touch_state1},
+ {"_ZN2nn3hid20GetTouchScreenStatesILm16EEEiPNS0_16TouchScreenStateIXT_EEEi",touch_states16}
 #endif
  };
  for(unsigned i=0;i<sizeof(entries)/sizeof(*entries);i++)if(!strcmp(name,entries[i].name))return entries[i].fn;return NULL;
@@ -294,7 +310,7 @@ static int input_game_command(char *line) {
         fprintf(stderr, "[totk-input] file: settings page %d\n", page); runtime_settings_page(page);
     } else if (sscanf(line, "settings press %d %n", &page, &used) == 1 && used && !line[used]) {   /* "settings press <n>": the open page's target n pressed (tests) */
         fprintf(stderr, "[totk-input] file: settings press %d\n", page); runtime_settings_press(page);
-#if defined(GAME_BOTW160) || defined(TOTK_GAME_V143)
+#if defined(GAME_BOTW160) || defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
     } else if (!strncmp(line,"vr_resolution ",14)) {
         int w,h,n=0;extern int vr_set_resolution(int w,int h);
         if(sscanf(line+14,"%dx%d %n",&w,&h,&n)==2&&n&&!line[14+n]) {
@@ -308,13 +324,26 @@ static int input_game_command(char *line) {
             if(!runtime_output_size_set(w,h))fprintf(stderr,"[totk] " GAME_NAME " live resolution rejected: %ux%u\n",w,h);
         } else fprintf(stderr,"[totk] resolution command needs widthxheight\n");
 #endif
-#ifdef GAME_BOTW
+#ifdef GAME_SPLR
+    } else if (sscanf(line, "pshotn %d %n", &page, &used) == 1 && used && page > 0 && page <= 60) {
+        /* Raw RGBA, one sample per real presentation. No user-provided format string. */
+        line[strcspn(line, "\r\n")] = 0;
+        extern void splr_present_burst(const char *, int);
+        if (line[used]) splr_present_burst(line + used, page);
+    } else if (sscanf(line, "ashotn %d %n", &page, &used) == 1 && used && page > 0 && page <= 60) {
+        /* Consecutive game frames, with PNG encoding off the present thread (foliage flicker diagnostics). */
+        line[strcspn(line, "\r\n")] = 0; const char *fmt = line + used;
+        if (!*fmt || !strstr(fmt, "%d") || strchr(fmt, '%') != strstr(fmt, "%d") || strchr(strstr(fmt, "%d") + 2, '%')) runtime_fail("diagnostic ashotn path needs one %d");
+        extern void dm_gfx_ashot_at(const char *path, long k);
+        for (int i = 0; i < page; i++) { char p[1200]; snprintf(p, sizeof p, fmt, i); dm_gfx_ashot_at(p, 1 + (long)i); }
+#endif
+#if defined(GAME_BOTW) || defined(GAME_SPLR)
     } else if (!strncmp(line, "ashot ", 6)) {   /* "ashot <path>": the next game frame, written in the background, its present time logged (botw.md) */
         line[strcspn(line, "\r\n")] = 0; if (!line[6]) runtime_fail("diagnostic ashot path");
         extern void dm_gfx_ashot(const char *path); dm_gfx_ashot(line + 6);
 #endif
-#if defined(TOTK_GAME_V143) && !TARGET_OS_IPHONE   /* high-frame-rate diagnostics (game_patches_v143.c) */
-    } else if (!strncmp(line, "lodscale ", 9)) {   /* "lodscale <K>": model detail distance x K (the settings panel's effects page, game_patches_v143.c) */
+#if (defined(TOTK_GAME_V143) || defined(GAME_TOTK2)) && !TARGET_OS_IPHONE   /* the effects page's factors (effects_patch.h) */
+    } else if (!strncmp(line, "lodscale ", 9)) {   /* "lodscale <K>": model detail distance x K (the settings panel's effects page, effects_patch.h) */
         extern void runtime_lod_scale_set(double k);
         char *end; double k = strtod(line + 9, &end); if (end == line + 9 || !(k >= 0.1 && k <= 1e6)) runtime_fail("lodscale takes 0.1 to 1000000 (1000000: always the finest)");
         runtime_lod_scale_set(k);
@@ -330,6 +359,8 @@ static int input_game_command(char *line) {
         extern void runtime_fov_scale_set(double k);
         char *end; double k = strtod(line + 9, &end); if (end == line + 9 || !(k >= 0.5 && k <= 2)) runtime_fail("fovscale takes 0.5 to 2");
         runtime_fov_scale_set(k);
+#endif
+#if defined(TOTK_GAME_V143) && !TARGET_OS_IPHONE   /* high-frame-rate diagnostics (game_patches_v143.c) */
     } else if (!strncmp(line, "frmwatch ", 9) || !strncmp(line, "frmwatchx ", 10)) {   /* "frmwatch[x] <seconds> [hex offset]": who reads a time value */
         extern void runtime_diag_frm_watch(double secs, unsigned off, int in_x);
         int in_x = line[8] == 'x'; double secs; unsigned off = 0x10;

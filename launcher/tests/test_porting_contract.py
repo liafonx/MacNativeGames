@@ -48,7 +48,7 @@ class Games(unittest.TestCase):
     def test_every_game_with_pages_is_a_case(self):
         catalog = re.search(r'static let all = \[[^\]]*\]', (SWIFT / 'GameStrings.swift').read_text()).group(0)
         for game in ('fefw', 'acnh', 'eow', 'odyssey', 'xc3', 'kirby', 'mvdk', 'wonder', 'ssbu', 'ot0', 'ori',
-                     'pokesv', 'pla', 'unicorn', 'by3', 'alc', 'lm3', 'p5r', 'mk8dx'):
+                     'pokesv', 'pla', 'unicorn', 'by3', 'alc', 'lm3', 'p5r', 'mk8dx', 'ark', 'jamboree'):
             self.assertIn(f'"{game}"', catalog, game)
 
     def test_every_game_the_engine_builds_is_a_case_with_its_name(self):
@@ -62,10 +62,12 @@ class Games(unittest.TestCase):
         listed = re.findall(r'"(\w+)"', re.search(r'static let all = \[([^\]]*)\]', source).group(1))
         # the order the user set on 2026-12-04 and 2026-12-10 (GameStrings.swift says how), the Nintendo Switch 2 Edition
         # of Tears of the Kingdom since 2026-12-11 (tests/test_launcher_tk2.py), and the Zelda cases right after Donkey
-        # Kong Bananza since 2026-12-12 ("ns1王国 和 旷野 放在大金刚 后面", "ns2的王国也放大金刚后面", "ns2王国 放ns1前面")
-        self.assertEqual(listed, ['oot', 'dkb', 'tk2', 'totk', 'botw', 'acnh', 'mk8dx', 'odyssey', 'eow', 'pkp', 'p5r',
-                                  'fefw', 'xc3', 'kirby', 'mvdk', 'wonder', 'ssbu', 'lm3', 'pokesv', 'pla', 'ot0',
-                                  'ori', 'unicorn', 'by3', 'alc', 'dread', 'tmnt'])
+        # Kong Bananza since 2026-12-12 ("ns1王国 和 旷野 放在大金刚 后面", "ns2的王国也放大金刚后面", "ns2王国 放ns1前面"),
+        # Breath of the Wild's Switch 2 Edition the same way since 2026-12-16 (tests/test_launcher_bw2.py),
+        # Splatoon Raiders and Jamboree after Pokopia since 2026-12-21
+        self.assertEqual(listed, ['oot', 'dkb', 'tk2', 'totk', 'bw2', 'botw', 'acnh', 'mk8dx', 'odyssey', 'eow', 'pkp', 'splr',
+                                  'jamboree', 'p5r', 'fefw', 'xc3', 'kirby', 'mvdk', 'wonder', 'ssbu', 'lm3', 'pokesv', 'pla', 'ot0',
+                                  'ori', 'unicorn', 'by3', 'alc', 'dread', 'tmnt', 'ark'])
         self.assertEqual(set(listed), set(repo.GAMES))
         iphone = re.search(r'static let onIPhone = \[([^\]]*)\]', source).group(1)
         names = source[source.index('static func gameName'):source.index('static func gamePlatforms')]
@@ -73,7 +75,7 @@ class Games(unittest.TestCase):
         hints = (SWIFT / 'Strings.swift').read_text()
         hints = hints[hints.index('static func filesFor'):]
         for game in ('fefw', 'xc3', 'kirby', 'mvdk', 'wonder', 'ssbu', 'ot0', 'ori', 'pokesv', 'pla', 'unicorn', 'by3', 'alc', 'lm3', 'p5r',
-                     'mk8dx'):
+                     'mk8dx', 'ark', 'jamboree'):
             self.assertIn(f'case "{game}": return s(', names, game)
             self.assertIn(f'case "{game}": return [Color(', colors, game)
             self.assertIn(f'case "{game}": return s("Drop', hints, game)
@@ -110,6 +112,12 @@ class Games(unittest.TestCase):
         self.assertEqual(games.PAGES['mk8dx'], ('controls', 'storage', 'saves'))   # Odyssey's runtime and key bindings
         self.assertIn('"mk8dx": ["controls", "storage", "saves"]', model)
         self.assertIn('"lm3": ["controls", "storage", "saves"]', model)
+        self.assertEqual(games.PAGES['ark'], ('controls', 'storage', 'saves'))
+        self.assertIn('"ark": ["controls", "storage", "saves"]', model)
+        self.assertEqual(games.PAGES['splr'], ('controls', 'storage', 'saves'))
+        self.assertIn('"splr": ["controls", "storage", "saves"]', model)
+        self.assertEqual(games.PAGES['jamboree'], ('controls', 'storage', 'saves'))
+        self.assertIn('"jamboree": ["controls", "storage", "saves"]', model)
         for game in ('pla', 'by3'):   # a shader cache inside the app, an app that runs the game from its work folder
             self.assertEqual(games.PAGES[game], ('saves',))
             self.assertIn(f'"{game}": ["saves"]', model)

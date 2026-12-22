@@ -7,14 +7,14 @@
 /* A voice reaching the end of an end-of-stream buffer: plays on into the next queued one in the same frame (Breath of
    the Wild, 2b6fb60), or stops for the rest of the frame (Tears of the Kingdom, as before 2b6fb60: playing on left 1.1.2
    silent after the title). audio_renderer.c advance_voice and the mixer's walk follow it alike. */
-#ifdef GAME_BOTW
+#if defined(GAME_BOTW) || defined(GAME_BOTW2)
 #define AUDIO_EOS_PLAYS_ON 1
 #else
 #define AUDIO_EOS_PLAYS_ON 0
 #endif
 
-/* Volume ramps and depop (audio_mixer.c voice_ramp_mix): Breath of the Wild and Tears of the Kingdom 1.4.3 (Switch 1 and Switch 2 Edition). TOTK_AUDIO_RAMP=0 turns them off. */
-#if defined(GAME_BOTW) || defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
+/* Volume ramps and depop (audio_mixer.c voice_ramp_mix): Breath of the Wild (Switch 1 and Switch 2 Edition) and Tears of the Kingdom 1.4.3 (Switch 1 and Switch 2 Edition). TOTK_AUDIO_RAMP=0 turns them off. */
+#if defined(GAME_BOTW) || defined(GAME_BOTW2) || defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
 #define AUDIO_RAMP 1
 #endif
 
@@ -46,7 +46,7 @@ typedef struct AudioRenderer {
     float voice_drop; int voice_drop_set;   /* SetVoiceDropParameter (15.0.0+, Breath of the Wild 1.9.0): kept, never used */
 #endif
 #else
-#ifdef GAME_BOTW
+#if defined(GAME_BOTW) || defined(GAME_BOTW2)
     float voice_drop; int voice_drop_set;   /* SetVoiceDropParameter (15.0.0+, Breath of the Wild 1.9.0): kept, never used */
 #endif
 #endif

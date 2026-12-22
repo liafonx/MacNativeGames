@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "exit_reason.h"   /* mng_close_because: the close command names itself */
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -137,14 +138,14 @@ static void *input_file(void *arg) {
         } else if (!strncmp(line, "mscan ", 6) && runtime_mem_scan_command(line + 6)) {   /* results in memscan.txt */
         } else if (sscanf(line, "cheat %u %u %n", &code, &ms, &used) == 2 && used && !line[used] && ms <= 1) {
             /* "cheat <index> <0|1>": the 金手指 page's switch (cheats.c; the log names each index) */
-#if (defined(GAME_TOTK) || defined(GAME_BOTW)) && !TARGET_OS_IPHONE
+#if (defined(GAME_TOTK) || defined(GAME_BOTW) || defined(GAME_TOTK2)) && !TARGET_OS_IPHONE
             runtime_cheats_set((int)code, (int)ms);
 #else
             fprintf(stderr, "[cheats] this game has none\n");
 #endif
         } else if (!strcmp(line, "threads\n")) {   /* every guest thread's wait state and guest return chain, now (a hang: what is each thread waiting for) */
             runtime_dump_threads();
-        } else if (!strcmp(line, "close\n")) { runtime_front_request_close(); break; }
+        } else if (!strcmp(line, "close\n")) { mng_close_because("the input file's close command"); runtime_front_request_close(); break; }
         else runtime_fail("invalid diagnostic input command");
     }
     fclose(f); return NULL;

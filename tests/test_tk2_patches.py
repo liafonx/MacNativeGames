@@ -18,7 +18,8 @@ compiled without game files against a module image laid out as the NS2 main that
   previous request back as the game's own), a size the game sets later followed or kept under a pick, and the scaled
   output (flags bit 4) left to the game. The modes the panel gets: nothing before the game set its canvas, then its own
   2048x1152, 720p and 2K (with MetalFX as on 1.4.3), the screen size (as 1.4.3's: the main display's largest 16:9 size,
-  where the heaps hold it and it is neither 2K nor 4K), and 4K only with the 3840x2160 heap overlay build_app.py makes (the
+  where the heaps hold it and it is none of 2K, 4K and 5K), and 4K and 4K + MetalFX to 5K (1.4.3's picture_4k_to_5k: the
+  4K canvas, MetalFX to a fixed 5120x2880) only with the 3840x2160 heap overlay build_app.py makes (the
   game's own heaps crashed above 2560x1440; with the overlay its 4K canvas ran, run i4-canvas), whose extra_kib grows
   the application pool.
 - The settings panel's aspect ratio (aspect_patch.h through tk2_patches.h patch_aspect, as on 1.4.3; same user question,
@@ -70,11 +71,14 @@ TOTK = ROOT / 'games/totk'
 SWITCHES = ('TOTK_PCHTXT', 'TOTK_REALTIME', 'TOTK_HIGHFPS_FIX', 'TOTK_FADE_FIX', 'TOTK_EXCL_ACQUIRE', 'TOTK_OUTPUT_RES',
             'TOTK_ROMFS_PATCHES_OUT', 'TOTK_ASPECT', 'TOTK_ASPECT_VERT', 'TOTK_TELESCOPE_REALTIME', 'TOTK_FIXED_RES',
             'TOTK_DRS_TARGET_MS', 'TOTK_DRS_STEPS', 'TOTK_SUIT_EQUIP', 'TOTK_SALE_GUARD', 'TOTK_FOG', 'TOTK_FOG_TABLE', 'TOTK_FOG_SHRINES',
-            'TOTK_FOG_CAVES', 'TOTK_FOG_DEPTHS', 'TOTK_FOG_ROOT_RADIUS', 'TOTK_FOG_SHRINE_DIM', 'TOTK_FOG_SHRINE_PCT', 'TOTK_FOG_RADIUS', 'TOTK_FOG_DARK', 'TOTK_FOG_LOG', 'TOTK_PROFILE_DIR')
+            'TOTK_FOG_CAVES', 'TOTK_FOG_DEPTHS', 'TOTK_FOG_ROOT_RADIUS', 'TOTK_FOG_SHRINE_DIM', 'TOTK_FOG_SHRINE_PCT', 'TOTK_FOG_RADIUS', 'TOTK_FOG_DARK', 'TOTK_FOG_LOG', 'TOTK_PROFILE_DIR',
+            'TOTK_LOD_SCALE', 'TOTK_FAR_SCALE', 'TOTK_FOV_SCALE', 'TOTK_SHADOW_SCALE', 'TOTK_EXPORT_IOS', 'TOTK_VR_HEADLOOK',
+            'TOTK_VR_CONTROL', 'TOTK_CAMERA_SETTINGS')
 ASPECT_LINE = ('Tears of the Kingdom NS2 aspect ratio: the settings panel picks 16:9 / 16:10 / 21:9 / 32:9, starts at %s; '
                '4 site(s), vertical view kept below 16:9')
 OVERLAY_SCRIPT = TOTK / 'scripts/make_output_res_overlay.py'
 TK2_4K_EXTRA_KIB = 536576   # make_output_res_overlay.py --version tk2 3840x2160 (run i4-canvas, 2026-12-11)
+TK2_5K_EXTRA_KIB = 1118208  # make_output_res_overlay.py --version tk2 5120x2880 (the same formula, 6.25 times the pixels)
 
 
 @unittest.skipUnless(sys.platform == 'darwin', 'the runtime builds on macOS')
@@ -129,6 +133,8 @@ class Tk2Patches(unittest.TestCase):
         self.assertIn('sale-list guard enabled (main+0x21d8374', result.stderr)
         self.assertIn('sale-list guard: Test_Actor (record ', result.stderr)
         self.assertIn('fog map off: table user-data/fog-map/totk_fog.bin: missing', result.stderr)
+        self.assertIn('Tears of the Kingdom NS2 effects page: LOD distance x1 at 12 sites, render distance x1, field of view '
+                      'scaled, shadow resolution x1 (cascades and the sun\'s map), depth of field on', result.stderr)
 
     def fog_table(self, content=None, cave=False, depths=False):
         """A fog table with no tiles, shrines or towers: the 80-byte header and a region map of 255 (no tower) a cell.
@@ -230,7 +236,7 @@ class Tk2Patches(unittest.TestCase):
                 self.assertIn('a patch line is malformed or outside main', result.stdout)
 
     def test_pchtxt_reserved_table(self):
-        """tk2_pchtxt_sites.h holds the rewriter's sites for this build and every word the patches check, nothing else."""
+        """tk2_pchtxt_sites.h holds the rewriter's sites for this build and every word the patches check or write, nothing else."""
         sys.path.insert(0, str(TOTK / 'scripts'))
         try:
             import patch_sites
@@ -238,7 +244,7 @@ class Tk2Patches(unittest.TestCase):
             sys.path.pop(0)
         build_id = '6fc84352f8ff29908d3e708f11be183a'
         rewriter = {(s.offset, s.size) for s in patch_sites.rewriter_sites(build_id) + patch_sites.signed_table_sites(build_id)}
-        checked = {(int(line, 16), 4) for line in self.run_mode('sites').stdout.split()}
+        checked = {(int(line, 16), 4) for line in self.checked_words()}
         self.assertTrue(rewriter and checked)
         header = (TOTK / 'runtime/tk2_pchtxt_sites.h').read_text()
         table = {(int(a, 16), int(b, 16)) for a, b in re.findall(r'\{(0x[0-9a-f]+), (0x[0-9a-f]+)\}', header)}
@@ -249,6 +255,36 @@ class Tk2Patches(unittest.TestCase):
     def test_the_layout_table(self):
         self.assert_passes('layout')
 
+    def test_the_camera_distance_hook(self):
+        """1.4.3's camera hook (totk_vr_headlook.h) at this program's camera update and view-0 setter: the harness checks
+        the veneers and runs the real path, entry -> shared hook -> back, the camera moved 3 m back (2026-12-13)."""
+        result = self.assert_passes('patch')
+        self.assertIn('[vr] head look: camera hook at main+0x6e0664, all native views at main+0x2b8d7c', result.stderr)
+        self.assertIn('camera distance (third person): +300 cm', result.stderr)
+
+    def test_a_head_look_that_cannot_go_in_switches_off(self):
+        """As on 1.4.3: the camera code differs, its veneer space holds a byte, or TOTK_VR_HEADLOOK=0: the game's code
+        stays as it is and the settings panel leaves the camera distance row out; nothing else changes."""
+        for mode, env, message in (('mismatch-headlook', {}, "[vr] head look: the camera code is not Tears of the Kingdom NS2's"),
+                                   ('headlook-tail-in-use', {}, '[vr] head look: patch area tail at'),
+                                   ('no-headlook', {'TOTK_VR_HEADLOOK': '0'}, '')):
+            with self.subTest(mode):
+                result = self.assert_passes(mode, **env)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn('[vr] head look: camera hook', result.stderr)
+
+    def test_effects_page_from_the_environment(self):
+        """TOTK_*_SCALE set the start factors; out of range stops the start; the iOS export leaves the game's code."""
+        result = self.run_mode('as-shipped', TOTK_REALTIME='0', TOTK_HIGHFPS_FIX='0', TOTK_OUTPUT_RES='0',
+                               TOTK_TELESCOPE_REALTIME='0', TOTK_SUIT_EQUIP='0', TOTK_SALE_GUARD='0', TOTK_LOD_SCALE='4', TOTK_FAR_SCALE='2', TOTK_FOV_SCALE='1.2', TOTK_SHADOW_SCALE='2')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('LOD distance x4 at 12 sites, render distance x2, field of view scaled, shadow resolution x2', result.stderr)
+        result = self.run_mode('patch', TOTK_FOV_SCALE='3')
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn('factor out of range', result.stdout)
+        result = self.run_mode('patch', TOTK_EXPORT_IOS='1')
+        self.assertNotIn('effects page:', result.stderr)
+
     def test_aspect_ratio_from_the_start(self):
         """TOTK_ASPECT=21:9 starts on that ratio (the panel then offers it too); a malformed one stops the start."""
         result = self.assert_passes('aspect-start', TOTK_ASPECT='21:9')
@@ -257,14 +293,16 @@ class Tk2Patches(unittest.TestCase):
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertIn('TOTK_ASPECT must be <w>:<h>, <w>x<h> or a ratio between 0.5 and 8', result.stdout)
 
-    def overlay(self, **record):
-        """A 3840x2160 heap overlay's folder, its overlay.json written as make_output_res_overlay.py writes it."""
+    def overlay(self, sizes=(('3840x2160', TK2_4K_EXTRA_KIB),), **record):
+        """A folder of heap overlays (3840x2160, and 5120x2880 for native 5K), each overlay.json written as
+        make_output_res_overlay.py writes it."""
         root = Path(tempfile.mkdtemp(dir=self.directory.name))
-        (root / '3840x2160').mkdir()
-        fields = dict(script='make_output_res_overlay.py', script_sha256='0' * 64, version='tk2', size='3840x2160',
-                      scene=None, extra_kib=TK2_4K_EXTRA_KIB, heapdef=None, heapdef_sha256=None)
-        fields.update(record)
-        (root / '3840x2160/overlay.json').write_text(json.dumps(fields, indent=2) + '\n')
+        for size, kib in sizes:
+            (root / size).mkdir()
+            fields = dict(script='make_output_res_overlay.py', script_sha256='0' * 64, version='tk2', size=size,
+                          scene=None, extra_kib=kib, heapdef=None, heapdef_sha256=None)
+            fields.update(record)
+            (root / size / 'overlay.json').write_text(json.dumps(fields, indent=2) + '\n')
         return str(root)
 
     def test_4k_with_the_heap_overlay(self):
@@ -274,6 +312,46 @@ class Tk2Patches(unittest.TestCase):
         self.assertIn('resolution: up to 3840x2160 (the 3840x2160 heap overlay)', result.stderr)
         result = self.assert_passes('patch', TOTK_ROMFS_PATCHES_OUT=self.overlay(version='dkb'))
         self.assertIn('is not a tk2 heap overlay; the game\'s own heaps', result.stderr)
+
+    def test_native_5k_with_its_heap_overlay(self):
+        """build_app.py --native-5k adds the 5120x2880 overlay beside the 4K one: the panel then offers native 5K too, the
+        pool grows by the 5K overlay's extra_kib (romfs.c loads the capacity's folder), and 4K and 4K + MetalFX to 5K
+        stay. As on 1.4.3, native 5K is the Mac's only."""
+        result = self.assert_passes('overlay5k', TK2_TEST_EXTRA_KIB=str(TK2_5K_EXTRA_KIB), TOTK_ROMFS_PATCHES_OUT=self.overlay(
+            (('3840x2160', TK2_4K_EXTRA_KIB), ('5120x2880', TK2_5K_EXTRA_KIB))))
+        self.assertIn('resolution: up to 5120x2880 (the 5120x2880 heap overlay)', result.stderr)
+        self.assertIn('swapchain 5120x2880 (the largest canvas)', result.stderr)
+
+    def checked_words(self):
+        """The words of main's text the patches check or write (the harness's sites mode, every patch on), as 0x<offset>."""
+        result = self.run_mode('sites', TOTK_FOG_TABLE=self.fog_table(cave=True, depths=True), TOTK_ROMFS_PATCHES_OUT=self.overlay(
+            (('3840x2160', TK2_4K_EXTRA_KIB), ('5120x2880', TK2_5K_EXTRA_KIB))))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return [line for line in result.stdout.splitlines() if line.startswith('0x')]
+
+    def test_the_sites_a_code_mod_may_not_change(self):
+        """games/totk/scripts/tk2_runtime_sites.txt is what the runtime's patches check or write in main's text (the
+        harness's sites mode, every patch on): scripts/patch_sites.py refuses a code mod that edits one of them
+        (mod_exefs.py), so a patch added to the runtime cannot be left out of it. TK2_SITES_WRITE=1 writes it again."""
+        found = self.checked_words()
+        self.assertGreater(len(found), 50)   # 87 on 2026-12-13
+        self.assertIn('0xc0b22c', found)   # the swapchain's size, only written with the 5K overlay
+        table = TOTK / 'scripts/tk2_runtime_sites.txt'
+        text = ('# The words of the Nintendo Switch 2 Edition main\'s text that the runtime\'s patches check or write\n'
+                '# (tests/test_tk2_patches.py writes it with TK2_SITES_WRITE=1; scripts/patch_sites.py reads it)\n'
+                + ''.join(line + '\n' for line in found))
+        if os.environ.get('TK2_SITES_WRITE') == '1':
+            table.write_text(text)
+        self.assertEqual(table.read_text(), text, 'run the test with TK2_SITES_WRITE=1 after changing a tk2 patch')
+
+    def test_the_swapchain_code_is_checked(self):
+        """With the 5K overlay the game's display size is rewritten (main+0xc0b22c / 0xc0b230): a word that differs stops
+        the game; with only the 4K one those words are not read."""
+        overlays = self.overlay((('3840x2160', TK2_4K_EXTRA_KIB), ('5120x2880', TK2_5K_EXTRA_KIB)))
+        result = self.run_mode('mismatch-swapchain', TOTK_ROMFS_PATCHES_OUT=overlays)
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn('the display-size code differs from the verified program', result.stdout)
+        self.assertNotIn('swapchain', self.assert_passes('overlay', TOTK_ROMFS_PATCHES_OUT=self.overlay()).stderr)
 
     def test_the_overlay_script_writes_what_the_runtime_reads(self):
         """The runtime reads "version" and "extra_kib" from the overlay.json the script writes (json.dumps, indent 2),
@@ -287,6 +365,7 @@ class Tk2Patches(unittest.TestCase):
         space = dict(math=math, BASE_W=2048, BASE_H=1152, DTA_KIB=212992, SCENE_W=1600, SCENE_H=900)
         exec(compile(ast.Module([function], []), str(OVERLAY_SCRIPT), 'exec'), space)
         self.assertEqual(space['extra_kib'](3840, 2160), TK2_4K_EXTRA_KIB)
+        self.assertEqual(space['extra_kib'](5120, 2880), TK2_5K_EXTRA_KIB)
         self.assertEqual(space['extra_kib'](2048, 1152), 0)
 
     def test_the_switches_leave_the_game_as_shipped(self):
@@ -323,7 +402,12 @@ class Tk2Patches(unittest.TestCase):
                               ('mismatch-fog-e', 'fog map code differs from verified 1.4.3'),
                               ('fog-tail-in-use', 'fog map veneer space in use'),
                               ('mismatch-sale', 'sale-list code differs from the verified program'),
-                              ('sale-tail-in-use', 'sale-list guard veneer space in use')):
+                              ('sale-tail-in-use', 'sale-list guard veneer space in use'),
+                              ('mismatch-effects', 'effects page patch: the game\'s code does not match'),
+                              ('mismatch-lod', 'effects page patch: the LOD code does not match'),
+                              ('effects-tail-in-use', 'effects page patch: stub space in use'),
+                              ('mismatch-prompt', 'prompt cache: unexpected flush call'),
+                              ('prompt-tail-in-use', 'prompt cache: veneer space occupied')):
             with self.subTest(mode):
                 env = {'TOTK_FIXED_RES': '0'} if mode in ('mismatch-drs', 'mismatch-levels', 'levels-tail-in-use') else {}
                 if mode in ('mismatch-fog', 'mismatch-fog-c', 'mismatch-fog-d', 'mismatch-fog-e', 'fog-tail-in-use'):
