@@ -745,16 +745,17 @@ static void par_open_dir(id<MTLDevice> dev) {
 #if defined(GAME_SSBU) || defined(GAME_TMNT)
 #else
 #if defined(GAME_OOT) || defined(GAME_TOTK2)
-/* Ocarina of Time and Tears of the Kingdom NS2: at most TOTK_PAR_OPEN_MAX (256) archive files stay open, least recently
-   used out first; 0 keeps every one (A/B). NS2 keeps every file its start-up warm-up opens (about 6,800 files that hold
-   0.95 GB of malloc memory), closes them all when the warm-up ends (par_close_all), and only then starts the limit; TOTK_PAR_CLOSE=0
-   keeps every file (A/B).
-   Ocarina of Time: iOS: an open archive keeps its file mapped, one vnode each, and the iPad (A16) has about 11,400 for the whole
+/* Ocarina of Time: at most TOTK_PAR_OPEN_MAX (256) archive files stay open, least recently used out first; 0 keeps every
+   one (A/B). iOS: an open archive keeps its file mapped, one vnode each, and the iPad (A16) has about 11,400 for the whole
    device: with the device archive at one file per pipeline (19,750 files, 2026-11-13) the warm-up kept every one open and
    the system ended the game with jetsam reason vnode-limit (JetsamEvent-2026-11-13-090255, 735 MB resident). The Mac
    (2026-11-16): each open archive keeps about 116 KB of Metal's flatbuffers on the heap, 3,878 of them 452 MB after the
    warm-up opened the App's 3,800 files (heap with MallocStackLogging, scratch/runs/2026-11/oot-mem10g/msl-1). A pipeline
-   already made does not need its archive; a later lookup in a closed file opens it again. Under g_par_mu. */
+   already made does not need its archive; a later lookup in a closed file opens it again. Under g_par_mu.
+   Tears of the Kingdom NS2: the same limit, but only from the end of the start-up warm-up on. The warm-up keeps every file it
+   opens, since its rows come back to the same files; then all of them close (par_close_all) and the limit starts. On iOS the
+   other lists are filled into the archive after that, with the limit on: each open file holds a vnode there.
+   TOTK_PAR_CLOSE=0 keeps every file (A/B). */
 static NSMutableArray<NSString *> *g_par_open_lru; static uint64_t g_par_open_closed;
 #ifdef GAME_TOTK2
 static int g_par_lru_live;   // set by par_close_all; under g_par_mu
@@ -776,10 +777,9 @@ static void par_open_note(NSString *name) {
     }
 }
 #ifdef GAME_TOTK2
-/* Drops every open archive file (the warm-up's end, or the start without a warm-up) and starts the limit: the dictionary is swapped under g_par_mu and the
-   old one is released outside it. A build in flight holds its own reference; a later miss opens its file again
-   (g_par_where is not touched). Once the limit runs, a later call (a start-up fill that ends after the warm-up) keeps
-   the files: the limit already bounds them. */
+/* Closes every open archive file and starts the limit: at the end of the warm-up, or at the start without one. The
+   dictionary is swapped under g_par_mu and the old one released outside it. A lookup in flight holds its own reference, and a
+   later miss opens its file again (g_par_where stays). A second call keeps the files: the limit already bounds them. */
 static void par_close_all(const char *why) {
     if (par_close_off()) return;
     NSMutableDictionary<NSString *, id<MTLBinaryArchive>> *old;
