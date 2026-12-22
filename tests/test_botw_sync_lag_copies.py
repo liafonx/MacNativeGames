@@ -13,8 +13,11 @@ Why it is this way -- read before changing it (user 2026-11-22: "以后不要又
   fence (OOT_GPU_READ_FENCE=1 / =2 / =2 with kinds v and w) 8-23%. So the sync lag stays and the copy stays.
 - Splatoon Raiders on Mac uses the same copy only for its 81,984-byte fragment light list.
   A 720-frame A/B/A test found 0 / 4 / 0 white frames with the copy on / off / on.
-- Tears of the Kingdom and the other games keep the copy off (their wait is not relaxed); measured on Lookout Landing:
-  12.63 against 12.56 ms, GPU 9.94 both.
+- Tears of the Kingdom NS2 has both on as well: with its sync lag on, the text's glyph instances (shader fbac6156b763e218)
+  and small compute inputs are refilled about 7 ms before the GPU has read them (Lookout Landing, M1 Pro, frames
+  2400-3000: 3,421 races without the copy, 170 with it, all in ranges the GPU writes).
+- Tears of the Kingdom on Switch 1 and the other games keep the copy off (their wait is not relaxed); measured on Lookout
+  Landing: 12.63 against 12.56 ms, GPU 9.94 both.
 
 If a test here fails because someone turned something back, do not just update the test: solve the problem first, as
 each failure message says, and record the new measurements here and in issues_lessons.md.
@@ -35,8 +38,8 @@ def function(source, name):   # the definition, not a forward declaration
 
 
 class BotwSyncLagCopies(unittest.TestCase):
-    def test_storage_copies_are_on_in_botw_and_mac_splr(self):
-        self.assertRegex(MTL, r'#if defined\(GAME_BOTW\) \|\| \(defined\(GAME_SPLR\) && !TARGET_OS_IPHONE\)\n'
+    def test_storage_copies_are_on_in_botw_totk2_and_mac_splr(self):
+        self.assertRegex(MTL, r'#if defined\(GAME_BOTW\) \|\| defined\(GAME_TOTK2\) \|\| \(defined\(GAME_SPLR\) && !TARGET_OS_IPHONE\)\n'
                          r'#define SBUF_SNAP_DEFAULT 1\n#else\n#define SBUF_SNAP_DEFAULT 0\n#endif\n',
             'Breath of the Wild must copy small read-only storage buffers at the encode by default while its sync lag is on: '
             'without the copy the Game Over / name-card glyphs show another frame (PR #2201, 12,909 races). Turning it off '
@@ -51,6 +54,13 @@ class BotwSyncLagCopies(unittest.TestCase):
             '135 -> 110.5 fps on the M4). If it goes off by default, measure the frame rate on the fixtures '
             '(botw160-complete-hebra, botw160-play-1028, run2.sh) and let the user decide; only then may the storage copy '
             'be reconsidered, and this test with it.')
+
+    def test_every_game_with_the_sync_lag_has_the_copies(self):
+        """A game whose wait is relaxed by default (SYNC_LAG_DEFAULT 1) must be one whose storage copies are on by default."""
+        lag = re.search(r'#ifdef GAME_BOTW\n#define SYNC_LAG_DEFAULT 1\n(.*?)#else\n#define SYNC_LAG_DEFAULT 0\n', HLE, re.S).group(1)
+        copies = re.search(r'\n(#if [^\n]*)\n#define SBUF_SNAP_DEFAULT 1\n', MTL).group(1)
+        for game in ['GAME_BOTW', *re.findall(r'defined\((GAME_\w+)\)', lag)]:
+            self.assertIn(f'defined({game})', copies, 'the GPU would read storage the game has already refilled')
 
     def test_a_copy_is_not_reused_after_a_gpu_write_to_its_bytes(self):
         msg = ('PR #2338: a shader write whose wait already completed leaves no pending entry, so usnap_drop must drop the '

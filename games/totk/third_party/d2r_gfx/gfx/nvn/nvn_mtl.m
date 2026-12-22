@@ -14778,7 +14778,11 @@ static uint64_t pool_range_write_fence(const p_bind_buf *u);
    first make the game's wait honest another way (TOTK_SYNC_LAG off by default, or a fence that costs no frame rate) and
    show with OOT_RACE_CHECK=1 on the same save that read-only storage races stay 0 ("raced/noted per kind ... s=0/...").
    tests/test_botw_sync_lag_copies.py holds this. Records: issues_lessons.md 2026-11-22, Pullrequest.md "#2201 定稿". */
-#if defined(GAME_BOTW) || (defined(GAME_SPLR) && !TARGET_OS_IPHONE)
+/* Tears of the Kingdom NS2: on as well, because its TOTK_SYNC_LAG is on by default (hle_nvn.c). The game refills the glyph
+   instances of its text shader (fbac6156b763e218, each with its own position and atlas place) and small compute inputs
+   about 7 ms before the GPU has read them. Lookout Landing, M1 Pro, OOT_RACE_CHECK=1, frames 2400-3000: 3,421 races of
+   read-only storage without the copy, 170 with it (ranges the GPU writes, which stay live). */
+#if defined(GAME_BOTW) || defined(GAME_TOTK2) || (defined(GAME_SPLR) && !TARGET_OS_IPHONE)
 #define SBUF_SNAP_DEFAULT 1
 #else
 #define SBUF_SNAP_DEFAULT 0
