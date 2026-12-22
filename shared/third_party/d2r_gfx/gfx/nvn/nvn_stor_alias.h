@@ -72,10 +72,13 @@ static _Atomic uint64_t g_alias_uncompressed;   // region textures created witho
    address and format here, keeping lossless compression. Same save on an M4 (scratch/runs/2026-12/tk2-mem, default
    settings, standing): GPU p50 6.04 ms with it, 6.16 without (1: 10.39); the storage textures at world entry with
    report 77's settings 2,021 MB of heaps against 3,377 MB. Error reports 617-623 (32 GB Mac at 5K) stopped at 24-27 GB
-   on these textures. OOT_STOR_ALIAS=0 gives back one allocation per layout. */
+   on these textures. OOT_STOR_ALIAS=0 gives back one allocation per layout.
+   On the Mac this game's storage budget (nvn_mtl.m stor_budget_pass) holds the same memory by dropping the sizes nobody
+   uses. It counts each size in full, so with shared pages it would drop too much: the heaps stay off there, and
+   OOT_STOR_ALIAS=2 with TOTK_STOR_IDLE_MB=off runs them in its place. */
 #if defined(GAME_OOT)
 #define STOR_ALIAS_DEFAULT 1
-#elif defined(GAME_TOTK2)
+#elif defined(GAME_TOTK2) && TARGET_OS_IPHONE
 #define STOR_ALIAS_DEFAULT 2
 #else
 #define STOR_ALIAS_DEFAULT 0

@@ -46,7 +46,8 @@ class AliasDefaultPerGame(unittest.TestCase):
 
     def test_by_game(self):
         self.assertEqual(self.default('-DGAME_OOT=1'), '1')
-        self.assertEqual(self.default('-DGAME_TOTK2=1', '-DGAME_NS2=1'), '2')
+        self.assertEqual(self.default('-DGAME_TOTK2=1', '-DGAME_NS2=1', '-DTARGET_OS_IPHONE=1'), '2')
+        self.assertEqual(self.default('-DGAME_TOTK2=1', '-DGAME_NS2=1'), '0')   # the Mac: stor_budget_pass counts each size in full
         for other in ((), ('-DGAME_BOTW2=1', '-DGAME_NS2=1'), ('-DGAME_POKOPIA=1', '-DGAME_NS2=1')):
             with self.subTest(other=other):
                 self.assertEqual(self.default(*other), '0')
