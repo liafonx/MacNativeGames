@@ -49,7 +49,8 @@ class PageAndPackaging(unittest.TestCase):
     def test_the_row_shows_on_the_edition(self):
         panel = (RUNTIME / 'settings_game.h').read_text()
         row = panel.index('settings_text("按键提示图标","Button prompts")')
-        self.assertTrue(panel[:row].rstrip().splitlines()[-2].startswith('#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)'))
+        self.assertTrue(panel[:row].rstrip().splitlines()[-3].startswith('#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)'))
+        self.assertIn('if(!live_prompts||strcmp(live_prompts,"0"))', panel[:row].splitlines()[-1])   # not beside the launcher's own icon set
 
     def test_the_hud_masks_are_written_for_the_edition(self):
         build = (ROOT / 'build_app.py').read_text()

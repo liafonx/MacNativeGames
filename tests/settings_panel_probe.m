@@ -2433,6 +2433,9 @@ int main(int argc, const char **argv) { @autoreleasepool {
     pick(@"Button prompts", @"Keyboard / mouse");
     runtime_prompt_snapshot(&prompt); assert(prompt.device == PROMPT_KEYBOARD);
     pick(@"Button prompts", @"Auto");
+    setenv("TOTK_PROMPT_ICONS", "0", 1); settings_rebuild();   /* the launcher's own icon set is loaded: no row that would change nothing */
+    for (TOTKSettingRow *r in settingsPanel.allRows) assert(![r.title isEqualToString:@"Button prompts"]);
+    unsetenv("TOTK_PROMPT_ICONS"); settings_rebuild(); shows(@"Button prompts", @"Auto");
 #endif
 
 

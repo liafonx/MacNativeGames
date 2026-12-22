@@ -1096,7 +1096,8 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
   ^int{return runtime_gamepad_type(NULL);},^(int v){runtime_gamepad_type_set(v);});
  pad.firstTitle=^NSString *{return settings_pad_auto_text();};[rows addObject:pad];
 #if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)   /* the font cache hook: prompt_cache.h */
- [rows addObject:settings_row(settings_text("按键提示图标","Button prompts"),
+ const char *live_prompts=getenv("TOTK_PROMPT_ICONS");   /* "0": app/launcher.m loaded its own icon set, which follows 手柄类型 at the next start, and this row would change nothing */
+ if(!live_prompts||strcmp(live_prompts,"0"))[rows addObject:settings_row(settings_text("按键提示图标","Button prompts"),
   @[settings_text("自动","Auto"),settings_text("键盘和鼠标","Keyboard / mouse"),@"Xbox",@"PlayStation",@"Switch",settings_text("关闭（游戏原图标）","Off (the game's icons)")],
   @[@(PROMPT_AUTO),@(PROMPT_KEYBOARD),@(PROMPT_XBOX),@(PROMPT_PLAYSTATION),@(PROMPT_SWITCH),@(PROMPT_STYLE_OFF)],
   ^int{return runtime_prompt_style();},^(int v){runtime_prompt_style_set(v);})];
