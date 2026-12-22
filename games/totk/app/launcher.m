@@ -714,7 +714,7 @@ int runtime_app_launch(int argc, char **argv, char ***boot) {
         NSString *icons = nil, *style = button_icons(root, controls, &icons);
         if (style) setenv("TOTK_BUTTON_ICONS", style.UTF8String, 1);
 #ifndef GAME_BOTW
-        if (style) setenv("TOTK_PROMPT_ICONS", "0", 0);   /* our art is in the font: upstream's live prompt overlay stays off (settings.txt or the environment still win) */
+        if (icons) setenv("TOTK_PROMPT_ICONS", "0", 0);   /* our art is in the font: upstream's live prompt overlay stays off (settings.txt or the environment still win); with no set made it shows */
 #endif
         if (icons) setenv("TOTK_ROMFS_BUTTON_ICONS", icons.fileSystemRepresentation, 1);
 #if defined(GAME_BOTW190) || defined(GAME_BOTW160)

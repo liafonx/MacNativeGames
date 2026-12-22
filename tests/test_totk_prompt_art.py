@@ -76,7 +76,7 @@ class Plans(unittest.TestCase):
 class Launcher(unittest.TestCase):
     def test_launcher_asks_for_our_art_xbox_and_no_live_prompts(self):
         text = (ROOT / 'games/totk/app/launcher.m').read_text()
-        for needle in ('--our-art', 'TOTK_PROMPT_ICONS', 'GAMEPAD_TYPE_XBOX;'):
+        for needle in ('--our-art', 'if (icons) setenv("TOTK_PROMPT_ICONS", "0", 0);', 'GAMEPAD_TYPE_XBOX;'):   # live prompts stay on when no set was made
             self.assertIn(needle, text)
 
     def test_our_art_is_refused_for_the_keyboard_styles(self):

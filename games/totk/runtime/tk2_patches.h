@@ -293,7 +293,7 @@ _Static_assert(TK2_PROMPT % 16 == 0 && TK2_PROMPT + 16 <= TK2_VENEERS, "tk2 vene
 static const PromptCacheSites TK2_PROMPT_SITES = {
     .name = "Tears of the Kingdom NS2", .calls = {0xce8ee0, 0xcd9e64}, .original = 0xcd9e80, .map = 0x11024a4,
 };
-_Static_assert(DOF_DATA_SLOT + 4 <= 0x4000 && LOD_DATA_SLOT >= ASPECT_ATANF_SLOT + 8, "tk2 data page: the effects page's slots overlap");
+_Static_assert(LOD_DATA_SLOT == TK2_PAGE_EFFECTS && DOF_DATA_SLOT + 4 == TK2_PAGE_EFFECTS + TK2_LEN_PAGE_EFFECTS, "tk2 data page: the effects page's row in tk2_layout.h");
 
 /* The third-person camera distance and the VR head look (zeldaVR), 1.4.3's hook (totk_vr_headlook.h) at this program's
    sites (2026-12-13, scratchpad match/: dis.py, callers.py, live.py, adrp_refs.py, the vtables compared entry by entry):

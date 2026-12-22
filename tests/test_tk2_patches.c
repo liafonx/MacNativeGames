@@ -495,6 +495,10 @@ static void check_resolution(int big) {   /* 0: the game's own heaps; 1: the 384
     CHECK(runtime_output_mode_set(OUTPUT_MODE_OFF) && page_u64(32) == 1 && !mfx_output_flag && !mfx_upscale_flag, "back to the game's own");
     expect_frame(2048, 1152, 1, "back to the game's own after other sizes (r1-res)");
     expect_mode(OUTPUT_MODE_OFF, 2048, 1152, "back to the game's own");
+    if (four_k) {   /* straight from 4K to 5K, with no other size between */
+        CHECK(runtime_output_mode_set(OUTPUT_MODE_4K_TO_5K_METALFX) && mfx_target_flag == TARGET_5K, "4K to 5K before the game's own");
+        CHECK(runtime_output_mode_set(OUTPUT_MODE_OFF) && page_u64(32) == 1, "the game's own straight after 4K to 5K");
+    }
     CHECK(!mfx_target_flag, "the game's own after 4K to 5K: target %#x", mfx_target_flag);
     /* the swapchain is made 5120x2880 only with the 5K overlay, as 1.4.3's patch_output_res; else it stays the game's */
     if (five_k) CHECK(word_at(0xc0b22c) == 0xd2828008 && word_at(0xc0b230) == 0xf2c16808 && word_at(0xc0b234) == 0xf8014288,

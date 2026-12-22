@@ -37,6 +37,7 @@ enum {   /* the data page, from D */
     TK2_PAGE_REQUEST = 32,   /* the canvas request (tk2_canvas.h) */
     TK2_PAGE_OWN = 48,       /* the game's own canvas */
     TK2_PAGE_DRS = 128,      /* dynamic resolution: GPU ms / target (tk2_drs.h) */
+    TK2_PAGE_EFFECTS = 0x180, TK2_LEN_PAGE_EFFECTS = 0x20,   /* the effects page's values (effects_patch.h; tk2_patches.h asserts it) */
 };
 /* The verified tk2 rewrite: D - T = 0x44bc000 - 0x44b8ba0 (rewritten/tk2/main.patched.bin is 0x44b8b9c bytes). */
 #define TK2_TAIL_LEN 0x3460
@@ -56,6 +57,7 @@ static const tk2_range tk2_layout[] = {
     {"game's own canvas", TK2_DATA, TK2_PAGE_OWN, 8}, {"aspect ratio", TK2_DATA, ASPECT_DATA_SLOT, 4},
     {"Vert+ factor", TK2_DATA, ASPECT_VERT_SLOT, 4}, {"Vert+ tanf", TK2_DATA, ASPECT_TANF_SLOT, 8},
     {"Vert+ atanf", TK2_DATA, ASPECT_ATANF_SLOT, 8}, {"dynamic resolution input", TK2_DATA, TK2_PAGE_DRS, 4},
+    {"effects page values", TK2_DATA, TK2_PAGE_EFFECTS, TK2_LEN_PAGE_EFFECTS},
 };
 
 /* Areas of main the owner's play-only exefs mods take (TOTK_PCHTXT; their site maps are local, beside the mods): no

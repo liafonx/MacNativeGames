@@ -592,7 +592,7 @@ After a move to another display, the icons of its size also show from the next s
   the Breath of the Wild buttons (Xbox or PlayStation letters from the Switch system font) on the box of each of the game's own
   glyphs and button guide masks (`games/totk/scripts/totk_prompt_art.py`), keeps each glyph's advance, and follows `controls.txt`
   (the A prompt shows Xbox Y while north does A). The stick press glyphs stay the game's own, swapped when `controls.txt`
-  swaps the sticks. With the icon kit present, upstream's live prompt overlay is off by default (`TOTK_PROMPT_ICONS=0`;
+  swaps the sticks. When the launcher has made a set, upstream's live prompt overlay is off by default (`TOTK_PROMPT_ICONS=0`;
   `settings.txt` or the environment still turn it on). With no controller ever seen, the prompts are Xbox. There is no keyboard
   prompt set any more (Tears of the Kingdom only; Breath of the Wild has one, see "Automatic icons"). Check a set with `games/totk/scripts/dev/prompt_sheet.py`.
 - Controller pictures (W1f, Tears of the Kingdom 1.4.3): the same tool also redraws the three controller pictures of the
