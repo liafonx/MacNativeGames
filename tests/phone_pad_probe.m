@@ -9,6 +9,8 @@ void runtime_motion_feed(const double a[3], const double g[3], uint64_t t) {
 void runtime_motion_live(int on) { (void)on; }
 void runtime_motion_deadzone_default(double deg) { (void)deg; }
 int runtime_motion_axes(const char *axes) { (void)axes; return 0; }
+int runtime_motion_controller_live(void) { return 0; }   /* tilt mode's gate (runtime/gamepad.m) */
+int runtime_motion_read(RuntimeMotionState *out, int max) { (void)out; (void)max; return 0; }   /* tilt mode reads the pose shown */
 #include "../games/mj2013/runtime/phone_panel.h"   // a game without the shared settings panel: the window
 #include "phone_probe.h"
 #include <objc/runtime.h>

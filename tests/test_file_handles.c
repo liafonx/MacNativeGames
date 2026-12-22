@@ -43,6 +43,8 @@ STUB int runtime_dlc_owns(const char *path) { (void)path; return 0; }
 STUB void runtime_autoload_save_file_opened(const char *path) { (void)path; }
 STUB void runtime_fs_log(const char *what, const char *path) { (void)what; (void)path; }
 STUB void runtime_cloud_save_changed(void) {}
+STUB void botw_fog_save_opened(const char *path, int write) { (void)path; (void)write; }   /* the fog-of-war map's grid (botw_fog_map.h) */
+STUB void totk_fog_save_opened(const char *path, int write) { (void)path; (void)write; }   /* and its (fog_map_v143.h, tk2_fog.h) */
 STUB void runtime_account_uid(uint64_t out[2]) { out[0] = 1; out[1] = 2; }
 STUB int runtime_core_away(void) { return 1; }
 STUB void runtime_core_back(int *away) { (void)away; }
