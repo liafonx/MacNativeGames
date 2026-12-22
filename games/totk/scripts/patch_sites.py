@@ -77,8 +77,10 @@ BOTW_WORDS = re.compile(r'\b(\w+)[ \t]*=[ \t]*(0x[0-9a-fA-F]+)[ \t]*,[ \t]*\1_WO
 # The tables of a patch that two programs share (effects_patch.h EffectsSites, totk_vr_headlook.h TotkVrSites): designated
 # fields, which the literal scan does not read.
 EFFECTS_TABLE = re.compile(r'static const EffectsSites \w+ = \{(.*?)\n\};', re.S)
+EFFECTS_LOD = re.compile(r'\.lod = \{([^}]*)\}')
 VR_TABLE = re.compile(r'static const TotkVrSites \w+ = \{(.*?)\n\};', re.S)
-VR_CHECKED = re.compile(r'\.(arg|calc|vtable|vtable_type) = (0x[0-9a-fA-F]+)')
+VR_WORD = re.compile(r'\.(?:site|call|callee|arg|calc) = (0x[0-9a-fA-F]+)|\{(0x[0-9a-fA-F]+), 0x[0-9a-fA-F]+\}')   # the second form: a row of .owners
+VR_VTABLE = re.compile(r'\.vtable = (0x[0-9a-fA-F]+)')
 PCHTXT_TABLE = re.compile(r'g_pchtxt_reserved\[\][ \t]*=[ \t]*\{.*?\n\};', re.S)   # TOTK_PCHTXT's copy of this list, not sites
 JQ_TABLE = re.compile(r'g_jq_site\[JQ_SITES\][ \t]*=[ \t]*\{.*?\n\};', re.S)
 CONDITION = re.compile(r'\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)')
@@ -190,19 +192,20 @@ def _sites_in_literals(text, source):
 
 
 def _shared_table_sites(text, source):
-    """The sites this program gives a patch that two programs share: the settings panel's effects page (every address in its
-    table; the other numbers are instruction words, above MAX_IMAGE) and the projection code and pointers that the VR
-    camera checks at the start (the vtable's first entry and the method at +0x58)."""
+    """The sites this program gives a patch that two programs share, as the patch checks or writes them. effects_patch.h: every
+    address in the table (its other numbers are instruction words, above MAX_IMAGE) and the word after each LOD site.
+    totk_vr_headlook.h: the words of the camera, the view setter and the projection, and two pointers of the projection's
+    vtable (its first entry and the method at +0x58)."""
     found = []
     for match in EFFECTS_TABLE.finditer(text):
         body = re.sub(r'/\*.*?\*/', ' ', match.group(1), flags=re.S)
-        found += [(offset, match.start()) for offset in (int(n, 16) for n in re.findall(r'0x[0-9a-fA-F]+', body)) if offset < MAX_IMAGE]
+        after_lod = [int(n, 16) + 4 for n in re.findall(r'0x[0-9a-fA-F]+', EFFECTS_LOD.search(body).group(1))]
+        found += [(n, 4, match.start()) for n in [int(n, 16) for n in re.findall(r'0x[0-9a-fA-F]+', body)] + after_lod if n < MAX_IMAGE]
     for match in VR_TABLE.finditer(text):
-        for field, number in VR_CHECKED.findall(match.group(1)):
-            found.append((int(number, 16), match.start()))
-            if field == 'vtable':
-                found.append((int(number, 16) + 0x58, match.start()))
-    return [Site(f'{source}:{_line_of(text, start)}', offset, 4) for offset, start in found]
+        found += [(int(field or owner, 16), 4, match.start()) for field, owner in VR_WORD.findall(match.group(1))]
+        vtable = int(VR_VTABLE.search(match.group(1)).group(1), 16)
+        found += [(vtable + entry, 8, match.start()) for entry in (0, 0x58)]
+    return [Site(f'{source}:{_line_of(text, start)}', offset, size) for offset, size, start in found]
 
 
 def _line_of(text, index):
