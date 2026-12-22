@@ -65,7 +65,7 @@ static int triggers_wanted(void) {
 #define BOW_STATE_SUPPORTED 0
 #endif
 static int bow_state_supported(void) { return BOW_STATE_SUPPORTED; }
-#if BOW_STATE_SUPPORTED
+#if BOW_STATE_SUPPORTED && !defined(GAME_BOTW160)   /* 1.6.0 counts ZR frames and reads no memory */
 static int bow_read(uint64_t address, void *out, size_t size) {   /* fails instead of faulting on a bad address */
     mach_vm_size_t got = 0;
     return mach_vm_read_overwrite(mach_task_self(), address, size, (mach_vm_address_t)(uintptr_t)out, &got) == KERN_SUCCESS && got == size;
