@@ -247,6 +247,13 @@ class MemoryGovernor(unittest.TestCase):
         self.assertIn('if (it->fence > g_pend_reuse_done) continue;', arena)
         self.assertIn('#define STOR_IDLE_SUBMITS 600\n', self.src)
 
+    def test_the_tk2_mac_build_keeps_its_main_allocators(self):
+        # a release can abort the game inside Metal (alloc_trim_on); TOTK_ALLOC_TRIM still picks either
+        self.assertIn('#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE\n#define ALLOC_TRIM_DEFAULT 0\n#else\n#define ALLOC_TRIM_DEFAULT 1\n#endif\n', self.src)
+        self.assertIn('v = e ? atoi(e) != 0 : ALLOC_TRIM_DEFAULT;', self.src)
+        self.assertIn('while (g_alloc_n > 3 && alloc_trim_on() && ', body(self.src, 'void mtl_sub_begin(void) {'))
+        self.assertEqual(self.src.count('g_alloc4[--g_alloc_n] = nil'), 1)   # the only release
+
 
 if __name__ == '__main__':
     unittest.main()
