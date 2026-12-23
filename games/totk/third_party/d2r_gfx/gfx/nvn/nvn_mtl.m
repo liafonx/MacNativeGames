@@ -1849,10 +1849,20 @@ static uint64_t g_alloc_fence[ALLOC_MAX]; static uint64_t g_alloc_waits, g_alloc
    (2026-11-24, Ocarina of Time in VR at 2048x2208: 19 allocators, 285 MB, none of it in the residency set). The search
    below takes the lowest finished one, so the highest are the ones a calmer game no longer reaches: the last allocator
    is released once the GPU has finished with it and it has not been taken for ALLOC_IDLE_SUBS submissions. Three stay.
-   TOTK_ALLOC_TRIM=0 keeps every allocator as before. */
+   TOTK_ALLOC_TRIM=0 keeps every allocator, 1 releases the idle ones.
+   Tears of the Kingdom NS2 on the Mac keeps them by default, because a release can abort the game (macOS 27.2.1:
+   "Assertion failed: (_allocatedSize == 0), function -[IOGPUMetalDeviceShmemPool dealloc]"). The command buffers of one
+   submission share an allocator. Metal adds the blocks of the one being encoded to the allocator's total without the lock
+   under which its completion thread subtracts those of a finished one, so an update can be lost; the total is checked
+   only when the allocator is freed. Six kept allocators hold about 424 MB, three 359 MB (M1 Pro). */
 #define ALLOC_IDLE_SUBS 4000
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+#define ALLOC_TRIM_DEFAULT 0
+#else
+#define ALLOC_TRIM_DEFAULT 1
+#endif
 static uint64_t g_alloc_used[ALLOC_MAX], g_alloc_subs, g_alloc_trimmed;
-static int alloc_trim_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("TOTK_ALLOC_TRIM"); v = !(e && !atoi(e)); } return v; }
+static int alloc_trim_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("TOTK_ALLOC_TRIM"); v = e ? atoi(e) != 0 : ALLOC_TRIM_DEFAULT; } return v; }
 int mtl_wait(uint64_t fence, uint64_t timeout_ns);
 static void up_flush(void);
 // 上传批只属于提交线程（发起 mtl_sub_begin 的线程）：批的编码器不能跨线程用。每个入口断言当前线程 == 提交线程，
@@ -1907,9 +1917,10 @@ static uint64_t g_sub_serial;   // 第几次提交（并行预编「每次提交
 /* Memory governor (Tears of the Kingdom NS2, Mac). totk_mem_gov.h picks the level: the macOS memory-pressure level, or the
    level of the in-game flag "memgov <0|1|2>", whichever is higher. Each cache trim keeps its own predicates and takes the
    level for its idle threshold: texture copies (pkg_evict_sweep), the re-upload recycle pool (reup_trim), upload staging
-   and upload allocators (up_trim), main command allocators (mtl_sub_begin) and argument arenas (arena_trim). The trims run
-   on the submit thread at submission end (memgov_submit_end), so they run only while the game submits. TOTK_MEMGOV=0 turns
-   the governor off. Render-target storage has its own byte budget (stor_budget_pass); the c1 banks are not trimmed. */
+   and upload allocators (up_trim), argument arenas (arena_trim) and, with TOTK_ALLOC_TRIM=1 only, main command allocators
+   (mtl_sub_begin). The trims run on the submit thread at submission end (memgov_submit_end), so they run only while the
+   game submits. TOTK_MEMGOV=0 turns the governor off. Render-target storage has its own byte budget (stor_budget_pass);
+   the c1 banks are not trimmed. */
 #include "totk_mem_gov.h"
 static memgov_t g_mg;   // replay thread only
 static _Atomic int g_mg_src, g_mg_force; static _Atomic uint64_t g_mg_src_ns;   // the pressure source's level and its time; the flag's level
@@ -1931,7 +1942,8 @@ static void memgov_tick(void) {
     dispatch_once(&once, ^{
         memgov_init(&g_mg, getenv("TOTK_MEMGOV"));
         if (g_mg.enabled) memgov_source_start();
-        MLOG("[memgov] %s (warn: copies idle 10 s, allocators 240 and arenas 60 submissions; critical: 2 s, 60 and 60; TOTK_MEMGOV=0 off)", g_mg.enabled ? "on" : "off");
+        MLOG("[memgov] %s (warn: copies idle 10 s, arenas 60 submissions; critical: 2 s, 60; main allocators %s; TOTK_MEMGOV=0 off)", g_mg.enabled ? "on" : "off",
+             alloc_trim_on() ? "240 submissions at warn, 60 at critical" : "kept");
     });
     if (!g_mg.enabled) return;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
