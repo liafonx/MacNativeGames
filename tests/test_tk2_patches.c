@@ -11,10 +11,11 @@
    image laid out here) or writes, one per line, for scripts/tk2_runtime_sites.txt (what a code mod may not change) and
    runtime/tk2_pchtxt_sites.h (the same for TOTK_PCHTXT).
    fog, fog-no-shrines, fog-caves, fog-depths and fog-depths-only: the caller names a fog table in TOTK_FOG_TABLE (sets
-   TOTK_FOG_SHRINES=0 for the second; gives a table with a cave for the third, a table with a cave, a Depths icon and a
-   Lightroot for the fourth, and sets TOTK_FOG_CAVES=0 with that table for the fifth); mismatch-fog, mismatch-fog-c,
-   mismatch-fog-d, mismatch-fog-e and fog-tail-in-use: refusals, with a table. mismatch-sale and sale-tail-in-use:
-   refusals of the sale-list guard (as-shipped also sets TOTK_SALE_GUARD=0). */
+   TOTK_FOG_SHRINES=0 for the second; gives a table with a cave or a well for the third, a table with a cave, a Depths icon
+   and a Lightroot for the fourth, and sets TOTK_FOG_CAVES=0 with that table for the fifth); mismatch-fog, mismatch-fog-c,
+   mismatch-fog-d, mismatch-fog-e, mismatch-fog-f and fog-tail-in-use: refusals, with a table; fog-icons: the cave icon
+   hooks at work (test_tk2_fog.h names the table it needs). mismatch-sale and
+   sale-tail-in-use: refusals of the sale-list guard (as-shipped also sets TOTK_SALE_GUARD=0). */
 #include "runtime.h"
 #include "game_patches.h"
 #include <math.h>
@@ -78,14 +79,14 @@ static const struct { uint64_t off; uint32_t original; } SITES[] = {
     {0x221a160, 0x97fc8c24}, {0x213d1f0, 0xd503237f}, {0x213d1f4, 0xa9be7bfd}, {0x2144f28, 0xd503237f}, {0xda30e0, 0xd503237f},
     {0x54f688, 0x34000563}, {0x3087d0, 0x34000823}, {0x727528, 0xd503237f}, {0x864b40, 0xd503237f}, {0x5923d0, 0xd503237f},
     {0xa876d4, 0xf900001f}, {0xaeead0, 0x39403008}, {0x880f4, 0x39403008},
-    /* fog-of-war map (tk2_fog.h): the six calls, then the words the hook relies on and the first words of what it calls */
+    /* fog-of-war map (tk2_fog.h): the seven calls, then the words the hook relies on and the first words of what it calls */
     {0xc8ca04, 0x97ce0c77}, {0x2194c68, 0x97888973}, {0x21f90e8, 0x97fe6b34}, {0x8f3270, 0x97eb0ff1}, {0x8f32c4, 0x97f01e45},
-    {0x219c9cc, 0x977d5671},
+    {0x219c9cc, 0x977d5671}, {0x2197a00, 0x97887e0d},
     {0xc8c9fc, 0xd10083a0}, {0xc8ca00, 0x52800021}, {0x2194c64, 0xb9401e83}, {0x8f3264, 0xb9401e83}, {0x8f32c0, 0xb9402283},
     {0x21f8ffc, 0xf9400bf3}, {0x21f9010, 0xb9430a68}, {0x21f90b8, 0xaa1603e1},
     {0xfbe0, 0xd503237f}, {0x3b7234, 0xd503237f}, {0x2193db8, 0xf9400828}, {0x688bf0, 0x34000262}, {0x7e1894, 0xd503237f},
     {0x4fabd8, 0xd503237f}, {0x219c9a0, 0xb9410262}, {0x219c9a8, 0xf000c829}, {0x219c9b0, 0xd10013a1}, {0x219c9b4, 0xf940d529},
-    {0xf2390, 0x340007c2},
+    {0xf2390, 0x340007c2}, {0x21979f0, 0xd10013a1}, {0x21979fc, 0xb9401d03},
     /* sale-list guard (tk2_sale_guard.h): the count call, then the words the veneer relies on */
     {0x21d8374, 0x9428361b}, {0x21d834c, 0xaa0003f6}, {0x21d8364, 0xaa1503e1}, {0x21d8378, 0x7100041f}, {0x21d837c, 0x54000c4b},
     {0x2be5be0, 0xaa0003e8},
@@ -98,7 +99,7 @@ enum { STEP_SITES = 12, BOUNCE_SITES = 3, FADE_SITES = 8, CANVAS_SITES = 11, CAN
        ASPECT_RATIO = 56 /* the ratio's float on the data page */ };
 enum { CANVAS_FROM = STEP_SITES + BOUNCE_SITES + FADE_SITES, ASPECT_FROM = CANVAS_FROM + CANVAS_SITES,
        TELESCOPE_FROM = ASPECT_FROM + ASPECT_SITES, SKIP_FROM = TELESCOPE_FROM + 5, DRS_FROM = SKIP_FROM + 6,
-       LEVELS_FROM = DRS_FROM + 10, SUIT_FROM = LEVELS_FROM + 10, FOG_FROM = SUIT_FROM + 13, FOG_CALLS = 6, SALE_FROM = FOG_FROM + 25, SITES_END = SALE_FROM + 6,
+       LEVELS_FROM = DRS_FROM + 10, SUIT_FROM = LEVELS_FROM + 10, FOG_FROM = SUIT_FROM + 13, FOG_CALLS = 7, SALE_FROM = FOG_FROM + 28, SITES_END = SALE_FROM + 6,
        SWAP_FROM = SITES_END, SWAP_SITES = 3,
        TELESCOPE_VENEER = BLOCK + 992, DRS_VENEER = BLOCK + 1008, LEVELS_VENEER = BLOCK + 1040, SUIT_VENEER = BLOCK + 1120, FOG_VENEER = BLOCK + 1136, SALE_VENEER = BLOCK + 1152, SALE_END = BLOCK + 1184, VENEERS_END = BLOCK + 1616,
        DRS_SLOT = 128 /* GPU ms / target on the data page */ };
@@ -710,10 +711,10 @@ static void check_suit(int on) {
 /* Fog-of-war map (tk2_fog.h): the caller gives a table through TOTK_FOG_TABLE. on = 0: no mod (TOTK_FOG=0, or no table in
    "fog-no-table"), the sites and the veneer as shipped and the Metal side not started. on = 1: the Hero's Path, shrine
    icon and tower name calls go to the veneer, which jumps to the host's hook through its literal, and the Metal side
-   started once with the table's bytes; the two cave icon calls (caves and chasms) and the Depths icon call stay as
-   shipped. on = 2: TOTK_FOG_SHRINES=0, only the Hero's Path call. on = 3: the first five calls. on = 4: all six. on = 5:
-   TOTK_FOG_CAVES=0 with Depths icons, the Hero's Path, shrine icon, tower name and Depths icon calls. The words the hook
-   relies on stay in every case. */
+   started once with the table's bytes; the two cave icon calls and the check mark call (caves, wells and chasms) and the
+   Depths icon call stay as shipped. on = 2: TOTK_FOG_SHRINES=0, only the Hero's Path call. on = 3: all but the Depths
+   icon call. on = 4: all seven. on = 5: TOTK_FOG_CAVES=0 with Depths icons, the Hero's Path, shrine icon, tower name and
+   Depths icon calls. The words the hook relies on stay in every case. */
 static void check_fog(int on) {
     check_unchanged(FOG_FROM + FOG_CALLS, SALE_FROM, "fog map");
     if (!on) {
@@ -722,8 +723,8 @@ static void check_fog(int on) {
         CHECK(fog_gfx_starts == 0, "no fog map: the Metal side started");
         return;
     }
-    static const uint64_t calls[FOG_CALLS] = {0xc8ca04, 0x2194c68, 0x21f90e8, 0x8f3270, 0x8f32c4, 0x219c9cc};
-    static const unsigned patched[6] = {0, 0x07, 0x01, 0x1f, 0x3f, 0x27};   /* bit i: calls[i] goes to the veneer */
+    static const uint64_t calls[FOG_CALLS] = {0xc8ca04, 0x2194c68, 0x21f90e8, 0x8f3270, 0x8f32c4, 0x219c9cc, 0x2197a00};
+    static const unsigned patched[6] = {0, 0x07, 0x01, 0x5f, 0x7f, 0x27};   /* bit i: calls[i] goes to the veneer */
     for (unsigned i = 0; i < FOG_CALLS; i++) {
         const uint32_t bl = word_at(calls[i]);
         int64_t imm = bl & 0x3ffffff; if (imm & (1 << 25)) imm -= 1 << 26;
@@ -786,6 +787,7 @@ static void check_layout(void) {
 }
 #include "test_tk2_effects.h"   /* the effects page's patches (effects_patch.h) */
 #include "test_tk2_prompts.h"   /* the button prompts' hook (prompt_cache.h) */
+#include "test_tk2_fog.h"   /* the fog map's cave icon hooks (tk2_fog.h) */
 
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "patch";
@@ -823,6 +825,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "mismatch-fog-c")) memcpy(m.base + 0x8f3264, &odd, 4);
     if (!strcmp(mode, "mismatch-fog-d")) memcpy(m.base + 0x8f32c0, &odd, 4);
     if (!strcmp(mode, "mismatch-fog-e")) memcpy(m.base + 0x219c9a0, &odd, 4);
+    if (!strcmp(mode, "mismatch-fog-f")) memcpy(m.base + 0x21979fc, &odd, 4);
     if (!strcmp(mode, "fog-tail-in-use")) m.base[FOG_VENEER + 12] = 1;
     if (!strcmp(mode, "mismatch-sale")) memcpy(m.base + 0x21d837c, &odd, 4);
     if (!strcmp(mode, "sale-tail-in-use")) m.base[SALE_VENEER + 20] = 1;
@@ -867,6 +870,9 @@ int main(int argc, char **argv) {
     } else if (!strcmp(mode, "fog") || !strcmp(mode, "fog-no-shrines") || !strcmp(mode, "fog-caves") || !strcmp(mode, "fog-depths")
                || !strcmp(mode, "fog-depths-only")) {
         check_fog(!strcmp(mode, "fog") ? 1 : !strcmp(mode, "fog-no-shrines") ? 2 : !strcmp(mode, "fog-caves") ? 3 : !strcmp(mode, "fog-depths") ? 4 : 5);
+    } else if (!strcmp(mode, "fog-icons")) {
+        check_fog(3);
+        check_fog_icons();
     } else if (!strcmp(mode, "realtime-only")) {
         check_frame_step();
         check_unchanged(STEP_SITES, CANVAS_FROM, "TOTK_HIGHFPS_FIX=0");

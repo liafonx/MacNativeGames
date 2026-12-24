@@ -18,7 +18,7 @@
    - Fog thread (1 Hz): drains the Hero's Path points into the grids (totk_fog_core.h tfog_state), pushes the changed
      boxes to the Metal side, every 2 s counts the region shares and the shrine reveal bytes.
    - Slots (fs_host.c open_file): reading save:/slot_NN/progress.sav loads <profile>/fog-map/<user>/slot_NN.grid and
-     paints that slot's footprint.sav into it; writing it saves the grids as slot NN. Known limit: a new game started
+     paints that slot's footprint.sav when it has none yet; writing it saves the grids as slot NN. Known limit: a new game started
      after a load in the same run keeps the loaded slot's grid (restart the app before a new game).
    - TOTK_FOG=0 off; TOTK_FOG_RADIUS (60 m, plus a 32 m soft edge); TOTK_FOG_DARK (0.3: what is left of unvisited colour);
      TOTK_FOG_LOG=1 logs every point; TOTK_FOG_SHRINES=0 leaves the shrines and tower names alone; TOTK_FOG_SHRINE_PCT

@@ -8,8 +8,9 @@
      queue keys the image (tfog_key, totk_fog_core.h) and looks it up in totk_fog.bin; an unknown or ambiguous key gets
      no fog. A known tile is deswizzled into a non-sRGB ASTC copy (sampled values = the encoded values).
    - Build (own command queue): kernel totk_fog_bc1 (totk_fog_kernel.h) darkens the copy by the layer's grid snapshot
-     into BC1 blocks; a blit puts them into a private BC1 sRGB texture with the guest texture's swizzle; the completion
-     handler publishes it as `next` and bumps the serial, so the texture-pool slots that view the tile whole pick it
+     and draws the lines between the tower regions (tk2's table has them; TOTK_FOG_BORDERS=0 draws none) into BC1
+     blocks; a blit puts them into a private BC1 sRGB texture with the guest texture's swizzle; the completion handler
+     publishes it as `next` and bumps the serial, so the texture-pool slots that view the tile whole pick it
      (FOG_TP_BASE / FOG_TP_VIEW -> totk_fog_pick). A tile rebuilds at most every 2 s, only when its grid changed.
    - Lifetime: the tile dies with its NvPkg (ARC) and releases its picked texture through defer_obj_release (which also
      takes it out of the residency set). A re-upload retires the old tile at once. Threads that walk the weak tile table
@@ -31,6 +32,7 @@ static id<MTLComputePipelineState> g_tf_ps;
 static os_unfair_lock g_tf_lk = OS_UNFAIR_LOCK_INIT;   /* tile table and tile state, grid buffers, counters */
 static NSHashTable *g_tf_tiles;   /* live tiles (weak) */
 static id<MTLBuffer> g_tf_grid[TFOG_LAYERS];   /* the latest grid of each layer (never written after it is set) */
+static id<MTLBuffer> g_tf_lines;   /* the table's line section; nil: no lines */
 static int g_tf_ready;   /* Metal objects: 0 not yet made, 1 ready, -1 failed */
 static int tf_metal_ready(void);
 static void tf_tick(void);
@@ -40,6 +42,7 @@ static uint64_t g_tf_n_up, g_tf_n_known, g_tf_n_unknown, g_tf_n_amb, g_tf_n_buil
     uint64_t ser;
     uint32_t w, h;
     int zoom, layer, col, row, known, dead, busy, dirty;
+    uint32_t open;              /* the tower regions its picture shows as unlocked */
     double t_built;
     MTLTextureSwizzleChannels swz;
     id<MTLTexture> src;         /* non-sRGB ASTC copy of the guest image (g_tf_q) */
@@ -68,7 +71,7 @@ static void tf_build(TotkFogTile *tl) {
     id<MTLTexture> dst = [g_dev newTextureWithDescriptor:d];
     id<MTLCommandBuffer> cb = grid && out && dst ? [g_tf_cq commandBuffer] : nil;
     if (!cb) { os_unfair_lock_lock(&g_tf_lk); tl->busy = 0; g_tf_n_fail++; os_unfair_lock_unlock(&g_tf_lk); return; }
-    totk_fog_encode(cb, g_tf_ps, tl->src, grid, out, tl->w, tl->h, -6000.0f + 1000 * tl->col, -5000.0f + 1000 * tl->row, g_tf_dark);
+    totk_fog_encode(cb, g_tf_ps, tl->src, grid, g_tf_lines, out, tl->w, tl->h, tl->zoom, tl->open, -6000.0f + 1000 * tl->col, -5000.0f + 1000 * tl->row, g_tf_dark);
     totk_fog_blit(cb, out, dst, tl->w, tl->h);
     double t0 = tf_now();
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
@@ -148,7 +151,7 @@ void totk_fog_uploaded(void *pk_, const tex_t *t) {
         free(lin);
         os_unfair_lock_lock(&g_tf_lk);
         if (!src) g_tf_n_fail++;
-        else { tl->src = src; tl->layer = e.layer; tl->col = e.col; tl->row = e.row; tl->known = 1; g_tf_n_known++; tf_kick_locked(tl, 1); }
+        else { tl->src = src; tl->layer = e.layer; tl->col = e.col; tl->row = e.row; tl->open = e.open; tl->known = 1; g_tf_n_known++; tf_kick_locked(tl, 1); }
         os_unfair_lock_unlock(&g_tf_lk);
         if (!src) MLOG("【红】[fog] map tile %ux%u: deswizzle failed", desc.width, desc.height);
     }});
@@ -224,6 +227,9 @@ static int tf_metal_ready(void) {
     g_tf_cq = [g_dev newCommandQueue];
     if (!g_tf_ps || !g_tf_cq) { g_tf_ready = -1; MLOG("【红】[fog] kernel: %s: no fog on the map", err.description.UTF8String); return 0; }
     g_tf_cq.label = @"totk.fog";
+    const char *borders = getenv("TOTK_FOG_BORDERS");
+    if (g_tf_tab.lines && !(borders && !strcmp(borders, "0")))
+        g_tf_lines = [g_dev newBufferWithBytes:g_tf_tab.lines length:g_tf_tab.line_bytes options:MTLResourceStorageModeShared];
     static uint8_t zero[TFOG_NCELLS];
     os_unfair_lock_lock(&g_tf_lk);
     for (int l = 0; l < TFOG_LAYERS; l++) if (!g_tf_grid[l]) g_tf_grid[l] = [g_dev newBufferWithBytes:zero length:sizeof zero options:MTLResourceStorageModeShared];
@@ -245,6 +251,7 @@ int totk_fog_gfx_start(const void *table, size_t n, float dark, int log) {
     g_tf_tiles = [NSHashTable weakObjectsHashTable];
     g_tf_q = dispatch_queue_create("totk.fog", dispatch_queue_attr_make_with_autorelease_frequency(DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM));
     __atomic_store_n(&g_totk_fog, 1, __ATOMIC_RELEASE);
-    MLOG("[fog] map tiles: %u keys (%u places: shrines, caves and chasms; %u towers in the table); unvisited places keep %.0f%% of their colour", g_tf_tab.ntiles, g_tf_tab.nshrines, g_tf_tab.ntowers, dark * 100);
+    MLOG("[fog] map tiles: %u keys (%u places and %u towers in the table); unvisited places keep %.0f%% of their colour; %s", g_tf_tab.ntiles, g_tf_tab.nshrines, g_tf_tab.ntowers, dark * 100,
+         g_tf_tab.lines ? "with the lines between the regions" : "no region lines in the table");
     return 1;
 }
