@@ -1,6 +1,7 @@
-/* games/totk/third_party/d2r_gfx/gfx/nvn/include/totk_fog_core.h: grid paint and sample, footprint.sav parse, fog table, shares and shrine
-   reveal, place kinds, the place index, the icon sites and alpha chain, the Lightroot section and areas (disc share,
-   cover, reveal bits), the tower text suffix, the grid file and the slot order (load, save, epochs). Synthetic data only. */
+/* games/totk/third_party/d2r_gfx/gfx/nvn/include/totk_fog_core.h: grid paint and sample, footprint.sav parse, fog table (both versions, the line
+   section), the region of a place, shares and shrine reveal, place kinds, the place index, the icon sites and alpha chain,
+   the Lightroot section and areas (disc share, cover, reveal bits), the tower text suffix, the grid file and the slot order
+   (load, save, epochs; the Hero's Path only for a slot without a grid file). Synthetic data only. */
 #include "../games/totk/third_party/d2r_gfx/gfx/nvn/include/totk_fog_core.h"
 #include <stdio.h>
 #include <sys/stat.h>
@@ -26,11 +27,18 @@ static size_t make_fp(uint8_t *d, int32_t idx, int wrapped, uint32_t ring, const
     for (uint32_t i = 0; i < ring; i++) put32(d + 0x40 + 16 + 4 * i, words[i]);
     return n;
 }
-/* a table with 3 tiles, 2 shrines, 1 tower; region: tower 0 on the cells of x 0..160, z 0..160 */
-static uint8_t *make_table(size_t *n_out) {
-    size_t to = 80, so = to + 3 * 16, wo = so + 2 * 16, ro = (wo + 12 + 7) & ~(size_t)7, n = ro + TFOG_NCELLS;
+/* a table with 3 tiles, 2 shrines, 1 tower; region: tower 0 on the cells of x 0..160, z -8..152. Version 2: tile 1's
+   picture shows tower 0 unlocked, and a line section of 2 blocks follows the region map */
+static uint8_t *make_table(size_t *n_out, int version) {
+    size_t to = version == 2 ? 96 : 80, so = to + 3 * 16, wo = so + 2 * 16, ro = (wo + 12 + 7) & ~(size_t)7, lo = (ro + TFOG_NCELLS + 7) & ~(size_t)7,
+           ln = TFOG_LINE_NODES + 2 * TFOG_LINE_BLOCK, n = version == 2 ? lo + ln : ro + TFOG_NCELLS;
     uint8_t *d = calloc(1, n);
-    memcpy(d, "TOTKFOGT", 8); put32(d + 8, 1); put32(d + 12, 3); put32(d + 16, 2); put32(d + 20, 1);
+    if (version == 2) {
+        put32(d + 80, (uint32_t)lo); put32(d + 84, (uint32_t)ln);
+        put32(d + lo, 2); d[lo + 8] = 1; d[lo + 8 + 2 * (TFOG_LINE_BW * TFOG_LINE_BH - 1)] = 2;   /* the first and the last block of the map */
+        d[to + 16 + 13] = 1; d[to + 16 + 14] = 0x40;                                              /* regions 0 and 14 */
+    }
+    memcpy(d, "TOTKFOGT", 8); put32(d + 8, (uint32_t)version); put32(d + 12, 3); put32(d + 16, 2); put32(d + 20, 1);
     put32(d + 24, (uint32_t)to); put32(d + 28, (uint32_t)so); put32(d + 32, (uint32_t)wo); put32(d + 36, (uint32_t)ro);
     put32(d + 40, TFOG_GW); put32(d + 44, TFOG_GH);
     for (int z = 0; z < 5; z++) put32(d + 48 + 4 * z, 1000u + (uint32_t)z);
@@ -99,10 +107,10 @@ int main(void) {
 
     /* table */
     size_t tn;
-    uint8_t *tb = make_table(&tn);
+    uint8_t *tb = make_table(&tn, 1);
     tfog_table t;
     CHECK(!tfog_table_parse(&t, tb, tn));
-    CHECK(t.ntiles == 3 && t.nshrines == 2 && t.ntowers == 1 && t.img_size[4] == 1004);
+    CHECK(t.ntiles == 3 && t.nshrines == 2 && t.ntowers == 1 && t.img_size[4] == 1004 && !t.lines && !t.line_bytes);
     tfog_tile tile;
     CHECK(tfog_table_find(&t, 77, &tile) && tile.ambiguous && tile.col == 7 && tile.zoom == 1);
     CHECK(tfog_table_find(&t, 0xfeedfacecafebeefull, &tile) && !tile.ambiguous && tile.col == 8 && tile.row == 5 && tile.layer == 1);
@@ -115,8 +123,34 @@ int main(void) {
     tb[0] = 'X'; CHECK(tfog_table_parse(&t, tb, tn)); tb[0] = 'T';
     tb[80 + 3 * 16 + 15] = TFOG_KIND_CHASM; CHECK(!tfog_table_parse(&t, tb, tn) && tfog_shrine_at(&t, 0).kind == TFOG_KIND_CHASM);   /* place kind */
     tb[80 + 3 * 16 + 15] = TFOG_KIND_DEPTHS; CHECK(!tfog_table_parse(&t, tb, tn) && tfog_shrine_at(&t, 0).kind == TFOG_KIND_DEPTHS);
-    tb[80 + 3 * 16 + 15] = 4; CHECK(tfog_table_parse(&t, tb, tn)); tb[80 + 3 * 16 + 15] = 0;
+    tb[80 + 3 * 16 + 15] = TFOG_KIND_WELL; CHECK(!tfog_table_parse(&t, tb, tn) && tfog_shrine_at(&t, 0).kind == TFOG_KIND_WELL);
+    tb[80 + 3 * 16 + 15] = TFOG_KINDS; CHECK(tfog_table_parse(&t, tb, tn)); tb[80 + 3 * 16 + 15] = 0;
     CHECK(!tfog_table_parse(&t, tb, tn) && tfog_shrine_at(&t, 0).kind == TFOG_KIND_SHRINE && t.nroots == 0 && !t.roots);
+
+    /* the tower region of a place: x 0..160 and z -8..152 (whole cells) are tower 0's; no region, off the map and no number give none */
+    CHECK(tfog_region_at(&t, 1, -7) == 0 && tfog_region_at(&t, 159, 151) == 0 && tfog_region_at(&t, 161, 1) == TFOG_NO_TOWER);
+    CHECK(tfog_region_at(&t, 1, 153) == TFOG_NO_TOWER && tfog_region_at(&t, 1, -9) == TFOG_NO_TOWER && tfog_region_at(&t, -6000, -5000) == TFOG_NO_TOWER && tfog_region_at(&t, 5999, 4999) == TFOG_NO_TOWER);
+    CHECK(tfog_region_at(&t, 6000, 0) == TFOG_NO_TOWER && tfog_region_at(&t, 0, 5000) == TFOG_NO_TOWER && tfog_region_at(&t, -6001, 0) == TFOG_NO_TOWER);
+    CHECK(tfog_region_at(&t, NAN, 0) == TFOG_NO_TOWER && tfog_region_at(&t, 0, NAN) == TFOG_NO_TOWER);
+
+    /* version 2: the regions a tile's picture shows as unlocked, and the line section */
+    size_t vn;
+    uint8_t *vb = make_table(&vn, 2);
+    const size_t lo = vn - TFOG_LINE_NODES - 2 * TFOG_LINE_BLOCK;
+    CHECK(!tfog_table_parse(&t, vb, vn) && t.lines == vb + lo && t.line_bytes == vn - lo);
+    CHECK(tfog_table_find(&t, 77, &tile) && tile.open == 0x4001 && tile.ambiguous && tfog_table_find(&t, 5, &tile) && tile.open == 0);
+    CHECK(tfog_shrine_at(&t, 0).hash == 0x1111 && tfog_region_at(&t, 1, 1) == 0);
+    CHECK(tfog_region_at(&t, -6000, nextafterf(5000, 0)) == TFOG_NO_TOWER);   /* not the bytes after the region map */
+    CHECK(tfog_table_parse(&t, vb, vn - 1));
+    put32(vb + 8, 3); CHECK(tfog_table_parse(&t, vb, vn)); put32(vb + 8, 2);                                   /* an unknown version */
+    put32(vb + 80, (uint32_t)lo + 8); CHECK(tfog_table_parse(&t, vb, vn)); put32(vb + 80, (uint32_t)lo);       /* past the file */
+    put32(vb + 80, 80); CHECK(tfog_table_parse(&t, vb, vn)); put32(vb + 80, (uint32_t)lo);                     /* in the header */
+    put32(vb + 80, (uint32_t)lo - 4); CHECK(tfog_table_parse(&t, vb, vn)); put32(vb + 80, (uint32_t)lo);       /* not aligned */
+    put32(vb + 84, TFOG_LINE_NODES - 8); CHECK(tfog_table_parse(&t, vb, vn)); put32(vb + 84, (uint32_t)(vn - lo));   /* no room for the blocks */
+    put32(vb + lo, 1); CHECK(tfog_table_parse(&t, vb, vn)); put32(vb + lo, 0xffffffffu); CHECK(tfog_table_parse(&t, vb, vn)); put32(vb + lo, 2);   /* another count */
+    vb[lo + 8 + 2 * 500] = 3; CHECK(tfog_table_parse(&t, vb, vn)); vb[lo + 8 + 2 * 500] = 2; CHECK(!tfog_table_parse(&t, vb, vn));   /* a block past the last */
+    free(vb);
+    CHECK(!tfog_table_parse(&t, tb, tn) && !t.lines);
 
     /* Lightroot section (+72 count, +76 offset) and areas */
     size_t rn = tn + 3 * 12;
@@ -212,9 +246,10 @@ int main(void) {
     nix = tfog_index_build(&pt, ix, 256);                            /* past the bound: not found */
     CHECK(nix == 256 && tfog_index_find(ix, nix, 0x80000000u - 3 * 300) == -1 && tfog_index_find(ix, nix, 0x80000000u - 3 * 255) == 255);
 
-    /* icon sites: the shrine icons' query takes shrines, the cave icons' queries caves and chasms */
+    /* icon sites: the shrine icons' query takes shrines, the cave icons' queries caves, chasms and wells */
     CHECK(tfog_site_takes(0, TFOG_KIND_SHRINE) && !tfog_site_takes(0, TFOG_KIND_CAVE) && !tfog_site_takes(0, TFOG_KIND_CHASM));
     CHECK(!tfog_site_takes(1, TFOG_KIND_SHRINE) && tfog_site_takes(1, TFOG_KIND_CAVE) && tfog_site_takes(1, TFOG_KIND_CHASM));
+    CHECK(!tfog_site_takes(0, TFOG_KIND_WELL) && tfog_site_takes(1, TFOG_KIND_WELL) && !tfog_site_takes(2, TFOG_KIND_WELL));
     CHECK(!tfog_site_takes(0, TFOG_KIND_DEPTHS) && !tfog_site_takes(1, TFOG_KIND_DEPTHS) && tfog_site_takes(2, TFOG_KIND_DEPTHS) && !tfog_site_takes(2, TFOG_KIND_CHASM));
 
     /* icon alpha: [[[entry + 8] + 0x20] + 0x18] + 0x59; any missing link or another vtable gives NULL */
@@ -272,6 +307,8 @@ int main(void) {
     CHECK(*cell(st.grid[1], -2000, 0) == 255);
     CHECK(tfog_on_load(&st, 1, p1, NULL, 0, NULL) == 1 && *cell(st.grid[1], 1000, 1000) == 255 && *cell(st.grid[0], 1500, 1000) == 255 && *cell(st.grid[1], -2000, 0) == 0);
     CHECK(st.dirty[0].x0 == 0 && st.dirty[0].x1 == TFOG_GW - 1);
+    CHECK(tfog_on_load(&st, 2, p2, fp, n, &k) == 0 && k == 2 && *cell(st.grid[2], 320, 300) == 255);   /* slot 2 has no grid file: from its Hero's Path */
+    CHECK(tfog_on_load(&st, 1, p1, fp, n, &k) == 1 && k == 0 && *cell(st.grid[2], 320, 300) == 0 && *cell(st.grid[1], 1000, 1000) == 255);   /* slot 1 has one: a cleared place stays cleared */
     for (int i = 0; i < TFOG_RING + 5; i++) tfog_push(&st, 1, (float)i, 0);
     CHECK(st.ring_n == TFOG_RING && st.ring_lost == 5);
     /* lines: none across a trip to the depths; surface - sky - surface keeps its line */

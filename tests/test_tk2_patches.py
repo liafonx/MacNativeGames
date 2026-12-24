@@ -136,51 +136,60 @@ class Tk2Patches(unittest.TestCase):
         self.assertIn('Tears of the Kingdom NS2 effects page: LOD distance x1 at 12 sites, render distance x1, field of view '
                       'scaled, shadow resolution x1 (cascades and the sun\'s map), depth of field on', result.stderr)
 
-    def fog_table(self, content=None, cave=False, depths=False):
+    def fog_table(self, content=None, cave=False, depths=False, well=False, icons=False):
         """A fog table with no tiles, shrines or towers: the 80-byte header and a region map of 255 (no tower) a cell.
         cave: one tower and one cave of its region (a place record of kind 1). depths: one Depths icon (kind 3) and one
-        Lightroot (the section after the region map, named at header +72 and +76)."""
-        cells = 750 * 625
+        Lightroot (the section after the region map, named at header +72 and +76). well: one well (kind 4). icons: the
+        places, the tower and its region of 3 x 3 cells that test_tk2_fog.h describes."""
+        regions = bytearray(b'\xff' * 750 * 625)
         places = struct.pack('<IffBBBB', 0x1234, 100, 200, 1, 0, 0, 1) if cave else b''
         places += struct.pack('<IffBBBB', 0x9abc, 300, 400, 2, 0, 255, 3) if depths else b''
-        towers = struct.pack('<Iff', 0x5678, 0, 0) + bytes(4) if cave else b''
+        places += struct.pack('<IffBBBB', 0x2468, 100, 300, 1, 0, 255, 4) if well else b''
+        if icons:
+            for name, tower, kind in ((0x1111, 255, 1), (0x3333, 255, 2), (0x2222, 255, 4), (0x4444, 0, 4)):
+                places += struct.pack('<IffBBBB', name, 1000, 1000, 1, 0, tower, kind)
+            for row in range(374, 377):
+                regions[row * 750 + 436:row * 750 + 439] = bytes(3)
+        towers = struct.pack('<Iff', 0x5678, 0, 0) + bytes(4) if cave or icons else b''
         roots = struct.pack('<Iff', 0xdef0, 310, 410) if depths else b''
         tower_off = 80 + len(places)
         region = tower_off + len(towers)
         header = b'TOTKFOGT' + struct.pack('<I', 1) + struct.pack('<3I', 0, len(places) // 16, len(towers) // 16) + \
             struct.pack('<4I', 80, 80, tower_off, region) + struct.pack('<2I', 750, 625) + struct.pack('<5I', 0, 0, 0, 0, 0) + \
-            struct.pack('<I', region + cells + len(roots)) + struct.pack('<2I', len(roots) // 12, region + cells if roots else 0)
+            struct.pack('<I', region + len(regions) + len(roots)) + struct.pack('<2I', len(roots) // 12, region + len(regions) if roots else 0)
         path = Path(tempfile.mkdtemp(dir=self.directory.name)) / 'totk_fog.bin'
-        path.write_bytes(header + places + towers + b'\xff' * cells + roots if content is None else content)
+        path.write_bytes(header + places + towers + regions + roots if content is None else content)
         return str(path)
 
     def test_fog_map(self):
-        """With a fog table three calls go to one veneer and the Metal side starts, the two cave icon calls too when the
-        table holds a cave, the Depths icon call when it holds Depths icons and Lightroots; TOTK_FOG_CAVES=0,
+        """With a fog table three calls go to one veneer and the Metal side starts, the three cave icon calls too when the
+        table holds a cave or a well, the Depths icon call when it holds Depths icons and Lightroots; TOTK_FOG_CAVES=0,
         TOTK_FOG_DEPTHS=0 or TOTK_FOG_SHRINE_PCT=0 leaves those calls alone, TOTK_FOG_SHRINES=0 keeps the Hero's Path call
         only; no table, a bad one or TOTK_FOG=0 leaves the game as shipped."""
         table = self.fog_table()
         result = self.assert_passes('fog', TOTK_FOG_TABLE=table)
         self.assertIn(f'fog map on (NS2 1.4.3, table {table}): reveal radius 60 m, unvisited keeps 30%; shrines on at 65% of a region, '
-                      'tower shares on the big map; 0 caves and 0 chasms off; 0 Depths icons and 0 Lightroots off (TOTK_FOG=0 off); veneer main+0x', result.stderr)
+                      'tower shares on the big map; 0 caves, 0 wells and 0 chasms off; 0 Depths icons and 0 Lightroots off (TOTK_FOG=0 off); veneer main+0x', result.stderr)
         result = self.assert_passes('fog-no-shrines', TOTK_FOG_TABLE=table, TOTK_FOG_SHRINES='0')
-        self.assertIn('shrines off at 65% of a region; 0 caves and 0 chasms off; 0 Depths icons and 0 Lightroots off (TOTK_FOG=0 off)', result.stderr)
+        self.assertIn('shrines off at 65% of a region; 0 caves, 0 wells and 0 chasms off; 0 Depths icons and 0 Lightroots off (TOTK_FOG=0 off)', result.stderr)
         caves = self.fog_table(cave=True)
         result = self.assert_passes('fog-caves', TOTK_FOG_TABLE=caves)
-        self.assertIn('shrines on at 65% of a region, tower shares on the big map; 1 caves and 0 chasms with their region; '
+        self.assertIn('shrines on at 65% of a region, tower shares on the big map; 1 caves, 0 wells and 0 chasms with their region; '
                       '0 Depths icons and 0 Lightroots off (TOTK_FOG=0 off)', result.stderr)
-        for mode, env, line in (('fog', {'TOTK_FOG_CAVES': '0'}, 'shrines on at 65% of a region, tower shares on the big map; 1 caves and 0 chasms off'),
-                                ('fog', {'TOTK_FOG_SHRINE_PCT': '0'}, 'shrines on at 0% of a region, tower shares on the big map; 1 caves and 0 chasms off'),
-                                ('fog-no-shrines', {'TOTK_FOG_SHRINES': '0'}, 'shrines off at 65% of a region; 1 caves and 0 chasms off')):
+        result = self.assert_passes('fog-caves', TOTK_FOG_TABLE=self.fog_table(well=True))
+        self.assertIn('0 caves, 1 wells and 0 chasms with their region', result.stderr)
+        for mode, env, line in (('fog', {'TOTK_FOG_CAVES': '0'}, 'shrines on at 65% of a region, tower shares on the big map; 1 caves, 0 wells and 0 chasms off'),
+                                ('fog', {'TOTK_FOG_SHRINE_PCT': '0'}, 'shrines on at 0% of a region, tower shares on the big map; 1 caves, 0 wells and 0 chasms off'),
+                                ('fog-no-shrines', {'TOTK_FOG_SHRINES': '0'}, 'shrines off at 65% of a region; 1 caves, 0 wells and 0 chasms off')):
             with self.subTest(**env):
                 result = self.assert_passes(mode, TOTK_FOG_TABLE=caves, **env)
                 self.assertIn(line, result.stderr)
         depths = self.fog_table(cave=True, depths=True)
         result = self.assert_passes('fog-depths', TOTK_FOG_TABLE=depths)
-        self.assertIn('1 caves and 0 chasms with their region; 1 Depths icons and 1 Lightroots with their 300 m Lightroot area (TOTK_FOG=0 off)', result.stderr)
-        for mode, env, line in (('fog-depths-only', {'TOTK_FOG_CAVES': '0'}, '1 caves and 0 chasms off; 1 Depths icons and 1 Lightroots with their 300 m Lightroot area'),
-                                ('fog-caves', {'TOTK_FOG_DEPTHS': '0'}, '1 caves and 0 chasms with their region; 1 Depths icons and 1 Lightroots off'),
-                                ('fog', {'TOTK_FOG_SHRINE_PCT': '0'}, 'shrines on at 0% of a region, tower shares on the big map; 1 caves and 0 chasms off; 1 Depths icons and 1 Lightroots off'),
+        self.assertIn('1 caves, 0 wells and 0 chasms with their region; 1 Depths icons and 1 Lightroots with their 300 m Lightroot area (TOTK_FOG=0 off)', result.stderr)
+        for mode, env, line in (('fog-depths-only', {'TOTK_FOG_CAVES': '0'}, '1 caves, 0 wells and 0 chasms off; 1 Depths icons and 1 Lightroots with their 300 m Lightroot area'),
+                                ('fog-caves', {'TOTK_FOG_DEPTHS': '0'}, '1 caves, 0 wells and 0 chasms with their region; 1 Depths icons and 1 Lightroots off'),
+                                ('fog', {'TOTK_FOG_SHRINE_PCT': '0'}, 'shrines on at 0% of a region, tower shares on the big map; 1 caves, 0 wells and 0 chasms off; 1 Depths icons and 1 Lightroots off'),
                                 ('fog-depths', {'TOTK_FOG_ROOT_RADIUS': '500'}, '1 Depths icons and 1 Lightroots with their 500 m Lightroot area')):
             with self.subTest(**env):
                 result = self.assert_passes(mode, TOTK_FOG_TABLE=depths, **env)
@@ -192,6 +201,11 @@ class Tk2Patches(unittest.TestCase):
                                     TOTK_OUTPUT_RES='0', TOTK_TELESCOPE_REALTIME='0', TOTK_SUIT_EQUIP='0',
                                     TOTK_SALE_GUARD='0')
         self.assertIn('fog map off (TOTK_FOG=0)', result.stderr)
+
+    def test_fog_icons(self):
+        """The cave icon hooks on one icon: hidden until the region under it is visited, then clear, and dim with the check
+        mark once a cave's Bubbulfrog is found or a well or chasm is visited."""
+        self.assert_passes('fog-icons', TOTK_FOG_TABLE=self.fog_table(icons=True))
 
     def test_dynamic_resolution(self):
         """TOTK_FIXED_RES=0 steers the game's own controller on the host's GPU time, with the 95-70 % levels or, with
@@ -400,6 +414,7 @@ class Tk2Patches(unittest.TestCase):
                               ('mismatch-fog-c', 'fog map code differs from verified 1.4.3'),
                               ('mismatch-fog-d', 'fog map code differs from verified 1.4.3'),
                               ('mismatch-fog-e', 'fog map code differs from verified 1.4.3'),
+                              ('mismatch-fog-f', 'fog map code differs from verified 1.4.3'),
                               ('fog-tail-in-use', 'fog map veneer space in use'),
                               ('mismatch-sale', 'sale-list code differs from the verified program'),
                               ('sale-tail-in-use', 'sale-list guard veneer space in use'),
@@ -410,7 +425,7 @@ class Tk2Patches(unittest.TestCase):
                               ('prompt-tail-in-use', 'prompt cache: veneer space occupied')):
             with self.subTest(mode):
                 env = {'TOTK_FIXED_RES': '0'} if mode in ('mismatch-drs', 'mismatch-levels', 'levels-tail-in-use') else {}
-                if mode in ('mismatch-fog', 'mismatch-fog-c', 'mismatch-fog-d', 'mismatch-fog-e', 'fog-tail-in-use'):
+                if mode in ('mismatch-fog', 'mismatch-fog-c', 'mismatch-fog-d', 'mismatch-fog-e', 'mismatch-fog-f', 'fog-tail-in-use'):
                     env = {'TOTK_FOG_TABLE': self.fog_table()}   # the mod patches (and checks) only with a table
                 result = self.run_mode(mode, **env)
                 self.assertEqual(result.returncode, 3, result.stdout + result.stderr)

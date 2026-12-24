@@ -10,17 +10,24 @@
    - totk_fog.bin (dev-data/totk/keep/local-patches/tools/make_totk_fog_table.py): tile keys (first 8 bytes of the
      SHA-256 of a tile's image, as a little-endian u64) -> layer, cell, zoom; the places and towers; one tower region
      byte per surface cell (255: none or sea). A place record's last byte is its kind: shrines first, then caves, then
-     chasms, then the Depths icons (Bargainer Statues and forge constructs; their hash is the icon's gate flag).
-     Shrines show when Link passed near them or their region is visited enough; caves and chasms only by the region;
-     chasms and the Depths icons also by a Lightroot area (tk2_fog.h). Header +72/+76: count and offset of the
-     Lightroot records (name hash, x, z); 0 in older tables.
+     chasms, then the Depths icons (Bargainer Statues and forge constructs; their hash is the icon's gate flag), then
+     wells. Shrines show when Link passed near them or their region is visited enough; caves, chasms and wells only by
+     the region; chasms and the Depths icons also by a Lightroot area (tk2_fog.h). Header +72/+76: count and offset of
+     the Lightroot records (name hash, x, z); 0 in older tables.
+   - Version 2 (tk2's table) adds the lines between the tower regions. A tile record's bytes 13-14 are a u16 mask of the
+     regions the tile's picture shows as unlocked (bit = tower index; the game has a picture for each combination).
+     Header +80/+84: offset and size of the line section: u32 count of blocks, u32 0, a u16 per 64 m block of the map
+     (TFOG_LINE_BW x TFOG_LINE_BH: 0 = no line near, else block + 1), then 16 x 16 nodes of 4 bytes per block, one node
+     every 4 m: i16 distance to the line in 1/64 m, signed along the u8 direction (256 = a full turn), u8 the two
+     regions (tower indices, high and low 4 bits; 0xff: no line within 64 m). totk_fog_kernel.h reads it.
    - Hero's Path, save:/slot_NN/footprint.sav: (u32 hash, u32 value) header pairs on 8-byte steps (0x08e8c243 = write
      index, -1 empty; 0x37dc6f6b = wrapped), u32 data offset at +8; at the data: ring size u32 at +0xc, u32 words from
      +0x10. Word: bits 3-4 layer, bit 5 x sign, bits 6-18 |x|, bit 19 z sign, bits 20-31 |z| (metres).
    - Slot state (tfog_state): points from the Hero's Path writer hook go through a small ring with the slot epoch they
      were recorded in; the fog thread drains them into the live grids. A load bumps the epoch (older points are
-     dropped), loads the slot's grid file and paints the slot's footprint.sav into it; a save drains the ring first and
-     then writes the grid file. */
+     dropped) and loads the slot's grid file; a slot without one starts from its footprint.sav. The grid file holds
+     every point of the path, and a region cleared in it stays cleared. A save drains the ring first and then writes the
+     grid file. */
 #pragma once
 #include <math.h>
 #include <pthread.h>
@@ -39,7 +46,7 @@ enum {
     TFOG_FIELD_X = 5000, TFOG_FIELD_Z = 4000,   /* m: the reachable field is |x| < 5000 and |z| < 4000 (see above) */
     TFOG_SHRINE_NEAR = 24,     /* m: a shrine shows once a cell this close to it is > 0 (about 1.25 x the fog circle) */
     TFOG_RING = 256, TFOG_TEXT_CAP = 41,
-    TFOG_KIND_SHRINE = 0, TFOG_KIND_CAVE = 1, TFOG_KIND_CHASM = 2, TFOG_KIND_DEPTHS = 3,
+    TFOG_KIND_SHRINE = 0, TFOG_KIND_CAVE = 1, TFOG_KIND_CHASM = 2, TFOG_KIND_DEPTHS = 3, TFOG_KIND_WELL = 4, TFOG_KINDS = 5,
     TFOG_ROOT_COVER = 7,       /* Lightroots per place: its nearest, then the others within the area radius (reveal byte bits 1-7) */
 };
 static const uint32_t tfog_zoom_px[TFOG_ZOOMS] = {3000, 840, 300, 135, 27};
@@ -140,24 +147,41 @@ static inline int tfog_fp_parse(const uint8_t *d, size_t n, tfog_point *out, int
 }
 
 /* ---------- table ---------- */
-enum { TFOG_HEAD = 80, TFOG_TILE_REC = 16, TFOG_SHRINE_REC = 16, TFOG_TOWER_REC = 12, TFOG_ROOT_REC = 12, TFOG_NO_TOWER = 255 };
+enum { TFOG_HEAD = 80, TFOG_HEAD2 = 96, TFOG_TILE_REC = 16, TFOG_SHRINE_REC = 16, TFOG_TOWER_REC = 12, TFOG_ROOT_REC = 12, TFOG_NO_TOWER = 255 };
+enum { TFOG_LINE_BW = 188, TFOG_LINE_BH = 157, TFOG_LINE_NODES = 8 + 2 * TFOG_LINE_BW * TFOG_LINE_BH, TFOG_LINE_BLOCK = 16 * 16 * 4 };   /* line section: blocks, offset of the nodes, bytes a block */
 typedef struct {
     const uint8_t *d; size_t n;
     uint32_t ntiles, nshrines, ntowers, nroots, img_size[TFOG_ZOOMS];
-    const uint8_t *tiles, *shrines, *towers, *region, *roots;
+    const uint8_t *tiles, *shrines, *towers, *region, *roots, *lines;   /* lines: NULL in a version 1 table */
+    size_t line_bytes;
 } tfog_table;
-typedef struct { uint64_t key; int layer, col, row, zoom, ambiguous; } tfog_tile;
-typedef struct { uint32_t hash; float x, z; int layer, gated, tower, kind; } tfog_shrine;   /* a place: shrine, cave or chasm */
+typedef struct { uint64_t key; int layer, col, row, zoom, ambiguous; uint32_t open; } tfog_tile;   /* open: mask of the regions its picture shows as unlocked */
+typedef struct { uint32_t hash; float x, z; int layer, gated, tower, kind; } tfog_shrine;   /* a place: shrine, cave, chasm, Depths icon or well */
 typedef struct { uint32_t hash; float x, z; } tfog_tower;
 typedef struct { uint32_t hash; float x, z; } tfog_root;   /* a Lightroot: mm3 of its CheckPointNNN name */
 
 static inline int tfog_sect_ok(size_t n, uint32_t off, uint64_t len) { return off >= TFOG_HEAD && off <= n && len <= n - off; }
+/* the line section of a version 2 table: its size fits its count, and every block it names is there */
+static inline const char *tfog_lines_parse(tfog_table *t, const uint8_t *d, size_t n) {
+    uint32_t off = tfog_u32(d + 80), size = tfog_u32(d + 84);
+    if (off < TFOG_HEAD2 || off % 8 || !tfog_sect_ok(n, off, size) || size < TFOG_LINE_NODES) return "the line section runs past the file";
+    uint32_t blocks = tfog_u32(d + off);
+    if (blocks > TFOG_LINE_BW * TFOG_LINE_BH || size != TFOG_LINE_NODES + (uint64_t)blocks * TFOG_LINE_BLOCK) return "the line section's size does not match its blocks";
+    for (int i = 0; i < TFOG_LINE_BW * TFOG_LINE_BH; i++) {
+        const uint8_t *b = d + off + 8 + 2 * (size_t)i;
+        if ((b[0] | b[1] << 8) > (int)blocks) return "the line section names a missing block";
+    }
+    t->lines = d + off; t->line_bytes = size;
+    return NULL;
+}
 /* 0 ok, else the reason. Records stay in d (caller keeps it alive). */
 static inline const char *tfog_table_parse(tfog_table *t, const void *data, size_t n) {
     const uint8_t *d = data;
     memset(t, 0, sizeof *t);
     if (!d || n < TFOG_HEAD || memcmp(d, "TOTKFOGT", 8)) return "not a fog table";
-    if (tfog_u32(d + 8) != 1) return "table version is not 1";
+    uint32_t version = tfog_u32(d + 8);
+    if (version != 1 && version != 2) return "table version is not 1 or 2";
+    if (version == 2 && n < TFOG_HEAD2) return "not a fog table";
     if (tfog_u32(d + 68) != n) return "table size does not match its header";
     t->d = d; t->n = n; t->ntiles = tfog_u32(d + 12); t->nshrines = tfog_u32(d + 16); t->ntowers = tfog_u32(d + 20);
     uint32_t to = tfog_u32(d + 24), so = tfog_u32(d + 28), wo = tfog_u32(d + 32), ro = tfog_u32(d + 36);
@@ -180,15 +204,15 @@ static inline const char *tfog_table_parse(tfog_table *t, const void *data, size
     }
     for (uint32_t i = 0; i < t->nshrines; i++) {
         const uint8_t *r = t->shrines + (size_t)i * TFOG_SHRINE_REC;
-        if (r[12] > 2 || (r[14] != TFOG_NO_TOWER && r[14] >= t->ntowers) || r[15] > TFOG_KIND_DEPTHS) return "a shrine record is out of range";
+        if (r[12] > 2 || (r[14] != TFOG_NO_TOWER && r[14] >= t->ntowers) || r[15] >= TFOG_KINDS) return "a shrine record is out of range";
     }
     for (size_t i = 0; i < TFOG_NCELLS; i++)
         if (t->region[i] != TFOG_NO_TOWER && t->region[i] >= t->ntowers) return "a region cell names no tower";
-    return NULL;
+    return version == 2 ? tfog_lines_parse(t, d, n) : NULL;
 }
 static inline tfog_tile tfog_tile_at(const tfog_table *t, uint32_t i) {
     const uint8_t *r = t->tiles + (size_t)i * TFOG_TILE_REC;
-    return (tfog_tile){tfog_u64(r), r[8], r[9], r[10], r[11], r[12]};
+    return (tfog_tile){tfog_u64(r), r[8], r[9], r[10], r[11], r[12], (uint32_t)(r[13] | r[14] << 8)};
 }
 /* 1 and *out when the key is in the table */
 static inline int tfog_table_find(const tfog_table *t, uint64_t key, tfog_tile *out) {
@@ -227,6 +251,12 @@ static inline int tfog_in_field(int i, int j) {
 }
 
 /* ---------- shrines and towers ---------- */
+/* the tower region (tower index) of a surface place; TFOG_NO_TOWER for the sea, a place of no region or off the map */
+static inline int tfog_region_at(const tfog_table *t, float x, float z) {
+    float i = (x - TFOG_X0) / TFOG_CELL, j = (z - TFOG_Z0) / TFOG_CELL;   /* the cell is what is tested: just inside the far edge the sum rounds up to it */
+    if (!(i >= 0 && i < TFOG_GW && j >= 0 && j < TFOG_GH)) return TFOG_NO_TOWER;
+    return t->region[(size_t)j * TFOG_GW + (size_t)i];
+}
 /* Visited share of each tower region: surface cells >= 128 / land cells in the field (the region map holds land only). */
 static inline void tfog_shares(const tfog_table *t, const uint8_t *surface, double *share) {
     uint32_t vis[256] = {0}, land[256] = {0};
@@ -277,9 +307,9 @@ static inline int tfog_index_find(const tfog_index_ent *ix, uint32_t n, uint32_t
     return -1;
 }
 /* The places a map icon query may show: the shrine icons' query (site 0) shrines only, the cave icons' two queries
-   (site 1) caves and chasms only, the Depths icons' flag query (site 2) the Depths icons only. */
+   (site 1) caves, chasms and wells only, the Depths icons' flag query (site 2) the Depths icons only. */
 static inline int tfog_site_takes(int site, int kind) {
-    return site == 2 ? kind == TFOG_KIND_DEPTHS : site ? kind == TFOG_KIND_CAVE || kind == TFOG_KIND_CHASM : kind == TFOG_KIND_SHRINE;
+    return site == 2 ? kind == TFOG_KIND_DEPTHS : site ? kind == TFOG_KIND_CAVE || kind == TFOG_KIND_CHASM || kind == TFOG_KIND_WELL : kind == TFOG_KIND_SHRINE;
 }
 
 /* ---------- Lightroot areas ---------- */
@@ -457,8 +487,9 @@ static inline int tfog_drain_locked(tfog_state *s) {
     return painted;
 }
 /* The game reads slot's progress.sav (a load). grid: the slot's grid file (may be missing), fp: its footprint.sav
-   bytes (may be NULL). Returns 1 when the grid file was used, 0 when the slot starts from Hero's Path, -1 when this is
-   the live slot read again (the live grid is newer; only the line to the next point is cut). */
+   bytes (may be NULL), painted only when there is no grid file. Returns 1 when the grid file was used, 0 when the slot
+   starts from Hero's Path, -1 when this is the live slot read again (the live grid is newer; only the line to the next
+   point is cut). */
 static inline int tfog_on_load(tfog_state *s, int slot, const char *grid_path, const uint8_t *fp, size_t fp_n, int *fp_points) {
     pthread_mutex_lock(&s->mu);
     if (slot == s->slot) {
@@ -476,7 +507,7 @@ static inline int tfog_on_load(tfog_state *s, int slot, const char *grid_path, c
     for (int l = 0; l < TFOG_LAYERS; l++) s->have_prev[l] = 0;
     s->last_layer = -1;
     int k = 0;
-    if (fp) {
+    if (fp && !had) {
         tfog_point *pts = malloc(sizeof *pts * 160000);
         k = pts ? tfog_fp_parse(fp, fp_n, pts, 160000) : -1;
         for (int i = 0; i < k; i++) tfog_paint_point_locked(s, pts[i].layer, pts[i].x, pts[i].z);
