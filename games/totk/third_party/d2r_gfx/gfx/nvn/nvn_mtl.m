@@ -3949,6 +3949,8 @@ static uint64_t g_pass_draw0;   // g_stat_draw when the current render pass open
 static int g_chunk_first = -1, g_chunk_size, g_sub_chunks;
 static _Atomic int g_chunk_first_request = -1, g_chunk_size_request = -1;
 static uint64_t g_chunk_mark, g_chunk_commits;
+static uint64_t g_setrt_n, g_pass_splits;   // render-target changes so far; long render passes split while GPU is idle (DM_NVN_PASS_SPLIT)
+static int g_split_resume;                  // pass reopened after pass_split_try: mesh_batch_prefetch already ran for this pass
 static void chunk_cfg(void) {
     // Apply control-thread requests only at submission boundaries. Encoder,
     // allocator, barriers and final fence lifetime remain on the replay thread.
@@ -8553,7 +8555,8 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex(int clear_only) {
        it (2026-11-08: only draw_inner's opening did this; passes opened after a target change or a landed clear got their
        first mesh batch mid-pass, which split the pass: 2 splits of the 1536x864 pass a frame, each a store + load of its
        attachments). The compute dispatch it may encode goes before the render encoder. */
-    if (!clear_only) mesh_batch_prefetch();
+    if (!clear_only && !g_split_resume) mesh_batch_prefetch();
+    g_split_resume = 0;
     int lay_first = 0, lay_n = lay_decide(clear_only, &lay_first);   // TOTK: layered pass over lay_n layers from lay_first (see g_lay)
     if (!lay_n && !clear_only && g_cg_force_layers) { lay_n = g_cg_force_layers; lay_first = 0; }   // TOTK: the merged cube-face-set pass (nvn_cube_group.h): six temps, one layer per member
     // 附件范围候选的版本在捕获任何附件之前取；建立途中有变化则不续用。
@@ -9436,6 +9439,21 @@ static MTLCompileOptions *totk_relaxed_opts(void) {
 #if defined(GAME_SPLR) && !TARGET_OS_IPHONE
 #include "splr_compute_depth.h"
 #endif
+#include "oot_mesh_size.h"
+static MTLCompileOptions *totk_source_opts(NSString *source) {
+    MTLCompileOptions *options = totk_precise_opts();
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+    NSData *raw = [source dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char md[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(raw.bytes, (CC_LONG)raw.length, md);
+    char hex[65]; for (size_t i = 0; i < sizeof md; i++) snprintf(hex + 2*i, 3, "%02x", md[i]);
+    if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion == OOT_MESH_SIZE_MACOS_MAJOR &&
+        oot_mesh_size_source(hex)) {
+        options = [options copy];   // never mutate the options shared by compile workers
+        options.optimizationLevel = MTLLibraryOptimizationLevelSize;
+    }
+#endif
+    return options;
+}
 static id<MTLLibrary> msl_library_with(NSString *source, MTLCompileOptions *opts, NSError **err) {
     NSError *e = nil;
     NSString *src = oot_umul_diagnostic_source(msl_fix_depth_gather(source));
@@ -9453,10 +9471,10 @@ static id<MTLLibrary> msl_library_with(NSString *source, MTLCompileOptions *opts
         usleep((useconds_t)attempt * 100000);
     }
 }
-static id<MTLLibrary> totk_msl_library(NSString *source, NSError **err) { return msl_library_with(source, totk_precise_opts(), err); }
+static id<MTLLibrary> totk_msl_library(NSString *source, NSError **err) { return msl_library_with(source, totk_source_opts(source), err); }
 /* A translated game shader (startup shaders, patched variants, HDR twins): relaxed math where the rule allows it. */
 static id<MTLLibrary> totk_game_msl_library(NSString *source, NSError **err) {
-    MTLCompileOptions *opts = totk_precise_opts();
+    MTLCompileOptions *opts = totk_source_opts(source);
 #if TOTK_FRAG_MATH
     static int fast; static dispatch_once_t once;   // measurement: TOTK_FAST_MATH keeps fast math for all
     dispatch_once(&once, ^{ fast = getenv("TOTK_FAST_MATH") && atoi(getenv("TOTK_FAST_MATH")); });
@@ -11775,6 +11793,11 @@ static int unwritten_varying_w_one(void) {
 static NSDictionary<NSNumber *, NSString *> *msl_varyings(NvShader *sh) {
     if (sh->io || !sh_has_src(sh)) return sh->io;
     NSString *src0 = sh_src(sh);
+    if (!src0) {   // named, not an NSException without a cause: a player's packaging ended there (report 1684, 2026-12-24)
+        NSError *why = nil; NSData *again = sh->src_path ? [NSData dataWithContentsOfFile:sh->src_path options:0 error:&why] : nil;
+        MDIE("shader %s: its text could not be read (%s; read again: %lu bytes, %s)", sh->key, sh->src_path.UTF8String ?: "no file",
+             (unsigned long)again.length, why ? why.localizedDescription.UTF8String : "no error");
+    }
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     // Mesh outputs belong to their vertex/primitive structs, not main0_in.
     NSArray *structs = sh->mesh_kind == 2 ? @[@"dm_vertex_t", @"dm_prim_t"] : @[sh->stage == 0 ? @"main0_out" : @"main0_in"];
@@ -21877,6 +21900,47 @@ static int vread_before_draw(NvProg *pr) {
     if (g_enc) { rp_end(); g_vread_splits++; }
     return 1;
 }
+/* A long render pass is one segment: when the GPU has nothing left in flight (g_q4_inflight == 0) and
+   DM_NVN_PASS_SPLIT draws (default 256, 0 = off) have been encoded since the last cut inside an open
+   plain render pass, end the pass (storing its attachments), commit the segment immediately so the GPU
+   starts working instead of idling until the pass finishes, and let the next draw reopen the pass
+   loading its attachments (ported from seedds/nxnative PR #1468 / #2560). Only Ocarina of Time does it by default. */
+static int pass_split_draws(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_NVN_PASS_SPLIT");
+#ifdef GAME_OOT
+        v = e ? atoi(e) : 256;
+#else
+        v = e ? atoi(e) : 0;   // measured in Ocarina of Time only
+#endif
+    }
+    return v;
+}
+static int pass_split_max(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_PASS_SPLIT_MAX"); v = e ? atoi(e) : 2; } return v; }
+static void pass_split_try(void) {
+    int n = pass_split_draws();
+    if (n <= 0 || !g_enc || !g_cb || !g_chunk_size || g_draw_depth != 1) return;
+    if (g_mtk.on || g_geo_ras.pr || g_dsnap_ser || g_rt_range_active || g_fz.active || g_lay.active) return;
+    if (g_pass.noatt || g_pass.mfx || g_nblk_wb || g_enc_mode || g_defer_replaying || g_cg.replaying) return;
+    if (g_frz_on || g_frz_state || tbdr_on() || pt_active()) return;
+#if !defined(GAME_BOTW) && (!defined(GAME_NS2) || defined(GAME_TOTK2))
+    if (g_csnap_tid) return;
+#endif
+    if (g_stat_draw - g_chunk_mark < (uint64_t)n || atomic_load(&g_q4_inflight) > 0) return;
+    static uint64_t split_pass; static int split_n;
+    if (split_pass != g_setrt_n) { split_pass = g_setrt_n; split_n = 0; }
+    int mx = pass_split_max();
+    if (mx > 0 && split_n >= mx) return;
+    split_n++;
+    rp_end();
+    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    mtl_sub_split();
+    g_split_resume = 1;
+    if (!g_pass_splits++)
+        MLOG("pass split: a long render pass was ended and its segment committed while the GPU had nothing to do (DM_NVN_PASS_SPLIT=%d, frame %llu pass %llu)",
+             n, (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass);
+}
+uint64_t mtl_pass_splits(void) { return g_pass_splits; }
 static void draw_inner(const p_draw *dw, const p_draw_idx *di) {
     if (!g_mtk.on) mtk_pass_plain_draw();   // OOT_MESH_PASS_SPLIT=2: an ordinary draw after mesh draws starts a pass
     NSUInteger native_output_width=0,native_output_height=0;
@@ -22104,6 +22168,7 @@ static void draw_inner(const p_draw *dw, const p_draw_idx *di) {
     if (g_rt_merged && draw_samples_rt(pr)) { static int once; if (!once++) MLOG("同目标续用：续用通道内绘制要采样附件，在此切开（首例 通道 %llu）", g_stat_pass);
         PD("M %llu 续用通道内绘制要采样附件，在此切开", g_stat_pass); rp_end(); }
 #endif
+    if (g_enc) pass_split_try();
     // TOTK: the draw samples an attachment whose pixels are still only in tile memory: store them first (att_unstored_read).
     // Not in the second half of a fused pass: it reads the first half's pixels from tile memory by construction (fz_p2_draw).
     uint64_t att_rs[ATT_READS_MAX]; int att_n = att_store_on() ? draw_att_reads(pr, att_rs) : 0;
@@ -23090,7 +23155,7 @@ static void dispatch(const p_dispatch *dp) {
         /* A host operation went into the shared encoder after disp_enc (resolving the arguments above): blit_kind ordered it
            after what came before, this orders the dispatch after it, in both modes, and binds the compute table again. */
         [g_blit barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch beforeEncoderStages:MTLStageBlit | MTLStageDispatch visibilityOptions:bar_vis()];
-        [g_blit setArgumentTable:g_ct]; g_dsp_unknown = rangeless; g_dbar_late++;
+        [g_blit setArgumentTable:g_ct]; g_dsp_unknown = rangeless && !dbar_rangeless(); g_dbar_late++;
         static int once; if (!once++) MLOG("compute dispatch %.16s: a host operation went into its encoder while its arguments were resolved; a barrier orders the dispatch after it", cs->key);
     }
     int dispatch_sample = dp_time_begin((id<MTL4ComputeCommandEncoder>)ce, cs->key, dp, tg, (__bridge id<MTLBuffer>)indirect_buffer, indirect_offset);
@@ -24229,7 +24294,7 @@ static void mtl_exec_list(const uint8_t *p) {
                         PD("M %llu 同目标重设，清除继续挂起", g_stat_pass + 1); R.rt = *r; break; }
                     PD("M %llu 同目标重设但清除先落地：前瞻停在 op %d", g_stat_pass + 1, stop);
                 }
-                rp_flush(); R.rt = *r; R.has_rt = 1; break;
+                rp_flush(); R.rt = *r; R.has_rt = 1; g_setrt_n++; g_split_resume = 0; break;
             }
             case OP_CLEAR_COLOR: {
                 const p_clear_color *c = a;

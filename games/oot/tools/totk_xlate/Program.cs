@@ -112,6 +112,9 @@ static class SwshXlate
         public int QueryComputeLocalSizeY() => Local(1);
         public int QueryComputeLocalSizeZ() => Local(2);
         public int QueryComputeSharedMemorySize() => _job["shared"] is JsonNode n ? (int)n : 0;   // 配对 PC 的 groupshared 声明之和 | sum of the paired PC shader's groupshared declarations
+        // Bytes of local memory a thread has: the control section's for compute, the SPH's for task and mesh (Service.cs MakeJob,
+        // MeshStage.cs). Ryujinx's 0x1000 cut the arrays of the shaders that use more. After nxnative 14decbda (MIT).
+        public int QueryComputeLocalMemorySize() => _job["lmem"] is JsonNode n && (int)n > 0 ? (int)n : 0x1000;
         static AttributeType Attr(string s) => s switch { "sint" => AttributeType.Sint, "uint" => AttributeType.Uint, _ => AttributeType.Float };
         public GpuGraphicsState QueryGraphicsState()
         {

@@ -39,6 +39,8 @@ comparisons and returned 144 byte-identical replies on matching inputs. `tests/t
 both depth exports against independent block contents for 128/64, 32/32, 128/64 without primitive outputs, and 64/128.
 These are translator checks; they do not replace a Forest Temple gameplay check.
 
+Chain `oot-native-v30-voteu-lmem` adds mesh dispatches in blocks of 1,024 groups and an inline 64-bit multiply (v29), writes `VOTEU` to a uniform predicate (patch `0034`), and gives compute, task and mesh shaders the local memory the game names. The program embeds .NET 10.0.3.
+
 ## Licences of what is compiled in
 
 `totk_xlate` contains, besides this repository's own MIT code and Ryujinx's shader recompiler (MIT; see `THIRD_PARTY_NOTICES.md` at the repository root):
