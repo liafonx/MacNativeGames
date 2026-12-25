@@ -25,7 +25,7 @@ class LibraryTests(unittest.TestCase):
             (out/'compiler.txt').write_text(identity)
             expected={p.name:libraries.digest(p)for p in (base,recorded)}
             (out/'libraries-manifest.json').write_text(json.dumps(dict(
-                compiler=identity,files={**expected,damaged.name:'0'*64})))
+                compiler=identity,math_rule=libraries.MATH_RULE,files={**expected,damaged.name:'0'*64})))
             with mock.patch.object(sys,'argv',['build_shader_libs.py','--cache',str(cache),'--out',str(out)]), \
                  mock.patch.object(libraries,'metal_compiler',return_value=('unused','fixture',{})), \
                  mock.patch.object(libraries,'GameSlot',return_value=contextlib.nullcontext()), \
@@ -49,7 +49,7 @@ class LibraryTests(unittest.TestCase):
             identity=' '.join(['fixture',*libraries.METAL_FLAGS])
             (out/'compiler.txt').write_text(identity)
             expected={p.name:libraries.digest(p)for p in (base,recorded)}
-            (out/'libraries-manifest.json').write_text(json.dumps(dict(compiler=identity,files=expected)))
+            (out/'libraries-manifest.json').write_text(json.dumps(dict(compiler=identity,math_rule=libraries.MATH_RULE,files=expected)))
             def run():
                 with mock.patch.object(sys,'argv',['build_shader_libs.py','--cache',str(cache),'--out',str(out)]), \
                      mock.patch.object(libraries,'metal_compiler',return_value=('unused','fixture',{})), \
@@ -64,6 +64,29 @@ class LibraryTests(unittest.TestCase):
             run()   # the first run checks them and records them (libraries-verified.json)
             self.assertEqual(run(),[])   # the second reads none of them
             self.assertEqual(json.loads((out/'libraries-manifest.json').read_text())['files'],expected)
+
+    def test_a_recorded_library_of_another_math_rule_is_dropped(self):
+        """A binding variant's source is not here to judge, so its library stays only when the last run followed today's rule."""
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder);cache=root/'cache';cache.mkdir();out=root/'libs';out.mkdir()
+            source=cache/'fixture_b.metal';source.write_text('kernel void main0() {}')
+            base=out/(libraries.digest(source)+'.metallib');base.write_bytes(b'default fixture')
+            recorded=out/('a'*64+'.metallib');recorded.write_bytes(b'recorded binding fixture')
+            identity=' '.join(['fixture',*libraries.METAL_FLAGS,'math-rule=an-older-rule'])
+            (out/'compiler.txt').write_text(identity)
+            (out/'libraries-manifest.json').write_text(json.dumps(dict(
+                compiler=identity,math_rule='an-older-rule',files={p.name:libraries.digest(p)for p in (base,recorded)})))
+            with mock.patch.object(sys,'argv',['build_shader_libs.py','--cache',str(cache),'--out',str(out)]), \
+                 mock.patch.object(libraries,'metal_compiler',return_value=('unused','fixture',{})), \
+                 mock.patch.object(libraries,'GameSlot',return_value=contextlib.nullcontext()), \
+                 mock.patch.object(libraries.subprocess,'run') as compile_call:
+                with self.assertRaises(SystemExit) as result:
+                    libraries.main()
+                self.assertEqual(result.exception.code,0)
+                compile_call.assert_not_called()   # the kernel's own library stays: no rule relaxes a kernel
+            manifest=json.loads((out/'libraries-manifest.json').read_text())
+            self.assertEqual(list(manifest['files']),[base.name]);self.assertEqual(manifest['math_rule'],libraries.MATH_RULE)
+            self.assertIn('math-rule='+libraries.MATH_RULE,(out/'compiler.txt').read_text())
 
 
 if __name__=='__main__':
