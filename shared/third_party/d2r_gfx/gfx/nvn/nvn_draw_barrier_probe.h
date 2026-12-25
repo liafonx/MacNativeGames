@@ -1,6 +1,6 @@
 /* Exercise the production game-pass encoder policy, recorded NVN barriers and
    shader write classification with independently checked GPU pixels and memory. */
-#ifdef GAME_FEFW   /* this game's nvn_mtl.m has no vertex-read order and no cases 8 and 9: its probe stays at cases 0-7 */
+#if defined(GAME_FEFW) || defined(GAME_CP77) || defined(GAME_ARK)   /* these games' own nvn_mtl.m has no vertex-read order and no cases 8 and 9: the probe stays at cases 0-7 */
 static int vread_on(void) { return 0; }
 static int vread_before_draw(NvProg *pr) { (void)pr; return 0; }
 static uint64_t g_vread_hits, g_vread_splits;

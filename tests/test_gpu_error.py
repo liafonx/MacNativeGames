@@ -114,7 +114,8 @@ class GpuError(unittest.TestCase):
         found = subprocess.run(['git', 'grep', '-l', '_GPU_BUDGET_MB'], cwd=ROOT, capture_output=True, text=True).stdout.split()
         self.assertIn('games/totk/third_party/d2r_gfx/gfx/nvn/nvn_mtl.m', found)
         self.assertEqual([p for p in found if not p.endswith(('.md', '/nvn_mtl.m')) and not p.startswith('tests/')],
-                         ['games/dave/scripts/smoke_boot.py', 'games/lm3/scripts/dev/boot.sh'])
+                         ['games/dave/scripts/smoke_boot.py', 'games/lm3/scripts/dev/boot.sh',
+                          'games/totk/runtime/game_patches_botw.c'])   # botw_hd_heaps_mode: raises a limit that is set, sets none
 
     def test_failure_is_saved_before_waiters_or_guard_can_abort(self):
         source = (NVN / 'nvn_mtl.m').read_text()
