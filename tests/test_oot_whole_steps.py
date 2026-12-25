@@ -63,6 +63,9 @@ int main(void) {
         CHECK(fabsf(step(logic, 8.3333, 60) - 0.5f) < 1e-3f, "120 fps: half a step");
         CHECK(step(logic, 2300, 60) == 2, "a hitch of 2.3 s is two steps at most");
         for (int i = 0; i < 40; i++) CHECK(step(logic, i % 2 ? 0.4 : 18.5, 60) > 0, "a very short frame after a long one still moves");
+        sum = real = 0;   /* a very short frame gives less than is due: the rest is not lost */
+        for (int i = 0; i < 3000; i++) { const double ms = (const double[]){16, 1, 33}[i % 3]; sum += step(logic, ms, 60); real += ms * 60 / 1000; }
+        CHECK(fabs(sum - real) < 0.3, "16, 1 and 33 ms in turn: %.3f steps in %.3f sixtieths", sum, real);
         const float pin = 0.75f / 60; memcpy(step_state, &pin, 4);
         CHECK(fabsf(step(logic, 16.6, 60) - 0.75f) < 1e-5f, "a pinned step stays what it was pinned to");
         memset(step_state, 0, 4);
@@ -82,6 +85,7 @@ class WholeSteps(unittest.TestCase):
     def program(self, folder, change=None):
         step, whole = (RUNTIME / 'oot_timestep.h').read_text(), (RUNTIME / 'oot_whole_steps.h').read_text()
         at, back = (int(re.search(rf'{n} = (\d+)', whole)[1]) for n in ('OOT_WHOLE_AT', 'OOT_WHOLE_BACK'))
+        cells = [int(n) for n in re.search(r'oot_whole_cell_words\[4\] = \{(.*?)\}', whole)[1].split(',')]
         code = words('oot_whole_words', whole)
         self.assertEqual(len(code), int(re.search(r'OOT_WHOLE_WORDS = (\d+)', whole)[1]))
         if change:
@@ -92,8 +96,8 @@ class WholeSteps(unittest.TestCase):
             self.assertEqual(veneer[at], code[0], 'the word that the routine replaces')
             own = list(code)
             if logic:
-                own[2] += 1 << 10
-                own[19] += 1 << 10
+                for i in cells:
+                    own[i] += 1 << 10
             asm += (f'.globl _call_{name}\n_call_{name}:\n stp x29, x30, [sp, #-64]!\n stp x19, x21, [sp, #16]\n stp d8, d9, [sp, #32]\n mov x19, x0\n mov x21, x0\n'
                     ' mov x16, #0x1234\n mov x17, #0x5678\n movi v18.16b, #0x5a\n movi v19.16b, #0xa5\n cmp xzr, xzr\n'
                     f' bl L_{name}\n mrs x10, NZCV\n adrp x9, _step_flags@PAGE\n add x9, x9, _step_flags@PAGEOFF\n str x10, [x9]\n str d18, [x9, #8]\n str d19, [x9, #16]\n stp x16, x17, [x9, #24]\n'
@@ -115,10 +119,12 @@ class WholeSteps(unittest.TestCase):
 
     def test_the_checks_see_a_missing_rule_and_a_lost_remainder(self):
         def no_rule(code):
-            code[24] = 0xbf800000   # a tolerance below 0: every length as measured
+            code[26] = 0xbf800000   # a tolerance below 0: every length as measured
         def no_remainder(code):
             code[2] = 0x1e2703f1   # fmov s17, wzr in place of the load
-        for change, seen in ((no_rule, '60 fps: steps of'), (no_remainder, 'sixtieths')):
+        def no_debt(code):
+            code[20] = 0x1e313a12   # fsub s18, s16, s17: what is left of the time given, not of the time due
+        for change, seen in ((no_rule, '60 fps: steps of'), (no_remainder, 'sixtieths'), (no_debt, '16, 1 and 33 ms in turn')):
             with tempfile.TemporaryDirectory() as folder:
                 r = self.program(folder, change)
             self.assertEqual(r.returncode, 1)

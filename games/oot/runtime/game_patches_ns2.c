@@ -400,14 +400,16 @@ static void oot_scale_store(float s) {
 }
 static void oot_scale_write(float s) { oot_scale_store(s); fprintf(stderr, "[oot] render scale %g\n", s); }
 static _Atomic int oot_drs_on, oot_drs_again, oot_drs_percent; static _Atomic unsigned oot_drs_canvas_h;   /* the screen-size entry's 3D size (below) */
+static pthread_mutex_t oot_drs_mu = PTHREAD_MUTEX_INITIALIZER;   /* held where a size that follows the GPU time is written, and to turn that off: none is written after a picked one */
+static void oot_drs_stop(void) { pthread_mutex_lock(&oot_drs_mu); atomic_store(&oot_drs_on, 0); pthread_mutex_unlock(&oot_drs_mu); }
 void runtime_oot_scale_set(float s) {   /* before the patch: the scale it starts with */
     if (!(s > 0 && s <= 1)) return;
-    atomic_store(&oot_drs_on, 0);
+    oot_drs_stop();
     oot_scale_listed = s;
     if (oot_scale_cell) oot_scale_write(s);
 }
 void runtime_oot_internal_res_set(int h) {
-    oot_internal_h = h; oot_scale_listed = 0; atomic_store(&oot_drs_on, 0);
+    oot_internal_h = h; oot_scale_listed = 0; oot_drs_stop();
     if (!oot_scale_cell) return;
     fprintf(stderr, "[oot] internal resolution setting %d\n", h);
     oot_scale_write(oot_internal_scale(h));
@@ -489,8 +491,10 @@ void dm_drs_gpu_note(double gpu_ms) {   /* hle_nvn.c, every present, on the pres
     if (!atomic_load(&oot_drs_on) || !oot_scale_cell || atomic_load(&oot_flip_busy)) return;
     if (atomic_exchange(&oot_drs_again, 0)) oot_drs_begin(&d, atomic_load(&oot_drs_canvas_h));
     int size = oot_drs_frame(&d, gpu_ms, oot_drs_target_ms());
-    if (!size || !atomic_load(&oot_drs_on)) return;
-    atomic_store(&oot_drs_percent, 100 * size / OOT_DRS_FULL); oot_scale_store((float)size / OOT_DRS_FULL);
+    if (!size) return;
+    pthread_mutex_lock(&oot_drs_mu);
+    if (atomic_load(&oot_drs_on)) { atomic_store(&oot_drs_percent, 100 * size / OOT_DRS_FULL); oot_scale_store((float)size / OOT_DRS_FULL); }
+    pthread_mutex_unlock(&oot_drs_mu);
 }
 static void oot_drs_start(unsigned canvas_h) {   /* after runtime_oot_scale_set, which turns it off */
     OotDrs d; oot_drs_begin(&d, canvas_h);

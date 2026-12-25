@@ -14,7 +14,8 @@
    gives the measured lengths. tests/test_oot_whole_steps.py runs the words. */
 #pragma once
 enum { OOT_WHOLE_STUB = 0x3000, OOT_WHOLE_INPUT_CELL = 40, OOT_WHOLE_LOGIC_CELL = 44,   /* data page: what each veneer carries over */
-       OOT_WHOLE_WORDS = 26, OOT_WHOLE_BACK = 22, OOT_WHOLE_AT = 11 };                  /* the word replaced in both veneers */
+       OOT_WHOLE_WORDS = 28, OOT_WHOLE_BACK = 24, OOT_WHOLE_AT = 11 };                  /* the word replaced in both veneers */
+static const uint8_t oot_whole_cell_words[4] = { 2, 6, 19, 21 };                        /* the words that name the cell */
 static const uint32_t oot_whole_words[OOT_WHOLE_WORDS] = {
     0x1e310a10,   /* fmul s16, s16, s17        the length in seconds */
     0xadbf4ff2,   /* stp q18, q19, [sp, #-0x20]! */
@@ -22,19 +23,21 @@ static const uint32_t oot_whole_words[OOT_WHOLE_WORDS] = {
     0x1e2c1012,   /* fmov s18, #0.5 */
     0x1e320a12,   /* fmul s18, s16, s18 */
     0x1e312a10,   /* fadd s16, s16, s17 */
+    0xbd002a30,   /* str s16, [x17, #40]       what is due */
     0x1e324a10,   /* fmax s16, s16, s18        never less than half the frame's length */
-    0x1c000211,   /* ldr s17, =60 */
+    0x1c000231,   /* ldr s17, =60 */
     0x1e310a11,   /* fmul s17, s16, s17 */
     0x1e264232,   /* frinta s18, s17 */
     0x1e2e1013,   /* fmov s19, #1 */
     0x1e334a52,   /* fmax s18, s18, s19        the nearest whole number, 1 or more */
     0x7eb2d631,   /* fabd s17, s17, s18 */
-    0x1c000173,   /* ldr s19, =1/8 */
+    0x1c000193,   /* ldr s19, =1/8 */
     0x7e31e671,   /* fcmge s17, s19, s17       near it: all ones */
-    0x1c000153,   /* ldr s19, =1/60 */
+    0x1c000173,   /* ldr s19, =1/60 */
     0x1e330a52,   /* fmul s18, s18, s19 */
     0x2e701e51,   /* bsl v17.8b, v18.8b, v16.8b */
-    0x1e313a12,   /* fsub s18, s16, s17 */
+    0xbd402a32,   /* ldr s18, [x17, #40] */
+    0x1e313a52,   /* fsub s18, s18, s17        due and not given */
     0xbd002a32,   /* str s18, [x17, #40] */
     0x1e204230,   /* fmov s16, s17 */
     0xacc14ff2,   /* ldp q18, q19, [sp], #0x20 */
@@ -56,7 +59,7 @@ static void patch_oot_whole_steps(Module *m) {
         memcpy(&was, m->base + at, 4);
         if (jump >> 26 != 5 || was != oot_whole_words[0]) runtime_fail("OOT whole time steps: the step veneers are not the known ones");
         memcpy(code, oot_whole_words, sizeof code);
-        if (i) { code[2] += 1u << 10; code[19] += 1u << 10; }   /* the logic veneer's own cell: +44 */
+        if (i) for (unsigned k = 0; k < sizeof oot_whole_cell_words; k++) code[oot_whole_cell_words[k]] += 1u << 10;   /* the logic veneer's own cell: +44 */
         code[OOT_WHOLE_BACK] = oot_step_branch(stub + 4 * OOT_WHOLE_BACK, at + 4);
         const uint32_t to = oot_step_branch(at, stub);
         memcpy(m->base + stub, code, sizeof code);
