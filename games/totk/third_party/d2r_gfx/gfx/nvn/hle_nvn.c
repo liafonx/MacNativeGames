@@ -3448,6 +3448,9 @@ extern int mtl_gpu_span(uint64_t f, uint64_t *t0, uint64_t *t1);
 #include "fps_overlay.h"   // hitch_info: every long frame on the corner panel (the graphics unit tests link without it: weak)
 extern void hitch_overlay_note(const hitch_info *h, uint64_t now_ns) __attribute__((weak));
 __attribute__((weak)) int dm_drs_level(void) { return -1; }   // runtime/tk2_drs.h: the dynamic resolution controller's current level id (frame table @drs_level)
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+extern double dm_step_ratio(void) __attribute__((weak));   // games/oot/runtime/oot_whole_steps.h
+#endif
 __attribute__((weak)) void dm_drs_gpu_note(double gpu_ms) { (void)gpu_ms; }   // game_patches_v143.c: the GPU time the game's dynamic resolution steers on (TOTK_FIXED_RES=0); elsewhere nothing
 __attribute__((weak)) void dm_longframe_note(const char *what) { LOG("[长帧] %s", what); }   // 缺省（图形单测）；宿主 diag.c 的强定义补上场景上下文并写 perf.txt | Default (graphics unit tests); the strong definition in the host's diag.c adds scene context and writes perf.txt
 extern void mtl_create_ns(uint64_t *lib_ns, uint64_t *pso_ns); extern uint64_t mtl_upload_bytes(void); extern void mtl_pkg_stats(uint64_t *uploads, uint64_t *reuploads);
@@ -3944,8 +3947,11 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     uint64_t f = g_frame, ps, dr; mtl_stats(&ps, &dr);
     trow(f, "@present_guest_ticks", o->interval);
     trow(f, "@present_effective_ticks", present_ticks(o));
-#ifdef GAME_TOTK2
-    if (frame_rec()) trow(f, "@drs_level", dm_drs_level());   // 0 = the first level below full size; -1 = not known (no level hook: TOTK_DRS_STEPS=0)
+#if GPU_COST_RECORDS
+    if (frame_rec()) trow(f, "@drs_level", dm_drs_level());   // 0 = the first level below full size; -1 = not known (no level hook: TOTK_DRS_STEPS=0). Ocarina of Time: the 3D's size in percent of the canvas
+#endif
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+    if (frame_rec() && dm_step_ratio) trow(f, "@step_ratio", dm_step_ratio());   // the game logic's step in 1/60 s
 #endif
 #if defined(GAME_SPLR) && !TARGET_OS_IPHONE
     if (g_tsv) {
