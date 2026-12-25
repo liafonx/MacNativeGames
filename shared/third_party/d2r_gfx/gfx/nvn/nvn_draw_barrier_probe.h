@@ -5,8 +5,10 @@ static int vread_on(void) { return 0; }
 static int vread_before_draw(NvProg *pr) { (void)pr; return 0; }
 static uint64_t g_vread_hits, g_vread_splits;
 #define OOT_BAR_PROBE_CASES 8
+static uint64_t g_oot_prim_skip;
+static int oot_prim_skip_on(void) { return 0; }
 #else
-#define OOT_BAR_PROBE_CASES (vread_on() ? 10 : 9)   /* case 9: the pre-raster read check exists in TOTK 1.4.3 and NS2 builds only */
+#define OOT_BAR_PROBE_CASES (oot_prim_skip_on() ? 12 : vread_on() ? 10 : 9)   /* case 9: builds with the pre-raster read check; cases 10 and 11: with the primitive-order skip (Ocarina of Time) */
 #endif
 static MTL4RenderPassDescriptor *oot_bar_probe_pass(id<MTLTexture> tx, int load) {
     MTL4RenderPassDescriptor *rp=[MTL4RenderPassDescriptor new];
@@ -106,8 +108,8 @@ int mtl_probe_draw_barriers(void) {
             oot_bar_probe_draw(pr[2],ps[2],state,tx,0,0,0);
             if(g_oot_bar_full!=full+1) MDIE("draw-barrier probe: native dependency did not keep full consumer barrier");
         } else if(c==2) {
-            /* the reading pass takes a full start barrier, so the barrier inside it does not end it (case 8 covers
-               that) and the order of the later write is left to oot_bar_before_draw */
+            /* the reading pass takes a full start barrier (or the primitive-order skip), so the barrier inside it does not
+               end it (case 8 covers that) and the order of the later write is left to oot_bar_before_draw */
             oot_bar_probe_record(NVN_BARRIER_ORDER_PRIMITIVES_BIT);
             oot_bar_probe_draw(pr[0],ps[0],state,tx,0,1,0);
             oot_bar_probe_record(NVN_BARRIER_ORDER_PRIMITIVES_BIT|NVN_BARRIER_ORDER_FRAGMENTS_BIT);
@@ -173,6 +175,27 @@ int mtl_probe_draw_barriers(void) {
             oot_bar_probe_draw_ex(pr[4],ps[4],xid,state,ty,1,2,0);
             if(g_vread_hits!=hits+1) MDIE("draw-barrier probe: a pass that began with the full barrier was checked again");
             S.tex[0][1]=S.tex[0][2]=0;
+        } else if(c==10) {
+            /* no storage write -> native ORDER_PRIMITIVES|INVALIDATE_TEXTURE -> a new pass whose vertex shader reads what no
+               pass wrote: no consumer barrier */
+            uint64_t prim=g_oot_prim_skip;oot_bar_probe_record(NVN_BARRIER_ORDER_PRIMITIVES_BIT|NVN_BARRIER_INVALIDATE_TEXTURE_BIT);
+            full=g_oot_bar_full;
+            oot_bar_probe_draw(pr[2],ps[2],state,tx,0,0,0);
+            if(g_oot_prim_skip!=prim+1||g_oot_bar_full!=full) MDIE("draw-barrier probe: a primitive-order barrier without writes kept the consumer barrier");
+        } else if(c==11) {
+            /* a game pass renders X -> native ORDER_PRIMITIVES -> a pass whose vertex shader samples X: the full barrier; then
+               a pass that begins without one and samples X again: the earlier barrier holds it too */
+            *(uint32_t *)xval.contents=100+8*round;
+            R.has_rt=1;R.rt.n=1;R.rt.color[0]=&xt;R.rt.depth=NULL;
+            oot_bar_probe_draw_ex(pr[0],ps[0],state,xval,tx_x,0,0,0);
+            R.has_rt=0;R.rt.n=0;R.rt.color[0]=NULL;
+            oot_bar_probe_record(NVN_BARRIER_ORDER_PRIMITIVES_BIT|NVN_BARRIER_INVALIDATE_TEXTURE_BIT);rp_end();
+            S.tex[0][1]=81;full=g_oot_bar_full;uint64_t hits=g_vread_hits;
+            oot_bar_probe_draw_ex(pr[4],ps[4],xid,state,ty,0,1,0);rp_end();
+            if(g_vread_hits!=hits+1||g_oot_bar_full!=full+1) MDIE("draw-barrier probe: a vertex read behind a primitive-order barrier did not take the full barrier");
+            oot_bar_probe_draw_ex(pr[4],ps[4],xid,state,ty,1,2,0);
+            if(g_vread_hits!=hits+1||g_oot_bar_full!=full+1) MDIE("draw-barrier probe: a vertex read that an earlier full barrier holds took another one");
+            S.tex[0][1]=0;
         } else {
             /* no writes -> native ORDER_FRAGMENTS|INVALIDATE_TEXTURE -> a new pass: no consumer barrier either */
             oot_bar_probe_draw(pr[0],ps[0],state,tx,0,0,0);
@@ -186,14 +209,14 @@ int mtl_probe_draw_barriers(void) {
             if(g_oot_bar_frag_skip!=fs+1||g_oot_bar_full!=full) MDIE("draw-barrier probe: fragment-order barrier without writes kept the consumer barrier");
 #endif
         }
-        rp_end();enc_b_copy_texture_buffer(blit(),c==9?ty:tx,0,0,MTLOriginMake(0,0,0),MTLSizeMake(16,16,1),out,0,64,1024);
+        rp_end();enc_b_copy_texture_buffer(blit(),c==9||c==11?ty:tx,0,0,MTLOriginMake(0,0,0),MTLSizeMake(16,16,1),out,0,64,1024);
         mtl_sub_commit();mtl_finish();
         uint32_t want=c==1?128:c==2?192:c==3?64:c==4?96:c==6||c==8?128:32;
         if(*(uint32_t *)state.contents!=want) MDIE("draw-barrier probe: case %d state=%u expected=%u",c,*(uint32_t *)state.contents,want);
         checked++;
         for(unsigned i=0;i<256;i++) {
             const uint8_t *p=(const uint8_t *)out.contents+4*i;
-            uint32_t red=c==2 ? (i%16<8?32:255) : c==9 ? (i%16<8?32:100+8*round) : want;
+            uint32_t red=c==2 ? (i%16<8?32:255) : c==9 ? (i%16<8?32:100+8*round) : c==11 ? (uint32_t)(100+8*round) : want;
             if(abs((int)p[0]-(int)red)>1||p[1]||p[2]||p[3]!=255)
                 MDIE("draw-barrier probe: round %d case %d pixel %u=%u,%u,%u,%u expected red=%u",round,c,i,p[0],p[1],p[2],p[3],red);
             checked++;

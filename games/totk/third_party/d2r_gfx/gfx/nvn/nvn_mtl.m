@@ -2100,8 +2100,27 @@ static unsigned g_vread_nopen, g_vread_nset;
 static int g_vread_set_full;   /* more targets than VREAD_MAX: every pre-raster texture read is ordered until the set empties */
 static int g_vread_ordered;    /* the open game pass began with the full consumer barrier: the set is ordered before its draws */
 static uint64_t g_vread_checks, g_vread_hits, g_vread_splits, g_vread_clears;
+/* Ocarina of Time on the Mac: a primitive-order or indirect-data barrier does not hold the vertex work of the next game pass
+   by itself. The game puts them between passes whose next vertex, task and mesh stages read nothing the passes before
+   rendered (the main pass waited 1.2 ms for the mist of the frame's lower half). What those stages can read from earlier
+   work is known here: a texture that a pass rendered (the pre-raster check above, which also takes images and descriptor
+   pools here), a buffer that a draw wrote (g_oot_prim_writes) and what copies and compute wrote (their encoders have full
+   barriers at both ends). A draw that writes storage itself still gets the full start barrier the game asked for
+   (g_oot_prim_owed). OOT_BAR_PRIM_SKIP=0 or `flag prim_skip 0`: the full start barrier at each such barrier. */
+static int g_oot_prim_writes, g_oot_prim_owed;   /* since the last full ordering point: a draw wrote storage / such a barrier was not turned into a full one */
+static uint64_t g_oot_prim_skip;
+static _Atomic int g_oot_prim_skip_flag = -1;
+static int oot_prim_skip_on(void) {
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("OOT_BAR_PRIM_SKIP"); v = !(e && !strcmp(e, "0")); }
+    int f = atomic_load_explicit(&g_oot_prim_skip_flag, memory_order_relaxed); return f >= 0 ? f : v;
+#else
+    return 0;
+#endif
+}
 static int vread_on(void) {
-#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
+#if defined(TOTK_GAME_V143) || defined(GAME_TOTK2) || (defined(GAME_OOT) && !TARGET_OS_IPHONE)
     static int v = -1;
     if (v < 0) { const char *e = getenv("TOTK_VERTEX_READ_ORDER"); v = !(e && !strcmp(e, "0"));
         if (!v) MLOG("TOTK_VERTEX_READ_ORDER=0：顶点阶段采样前面通道画的贴图时不加开始屏障（测量用，有数据竞争）"); }
@@ -2110,7 +2129,7 @@ static int vread_on(void) {
     return 0;
 #endif
 }
-static void vread_clear(void) { if (g_vread_nset || g_vread_set_full) g_vread_clears++; g_vread_nset = 0; g_vread_set_full = 0; }
+static void vread_clear(void) { if (g_vread_nset || g_vread_set_full) g_vread_clears++; g_vread_nset = 0; g_vread_set_full = 0; g_oot_prim_writes = g_oot_prim_owed = 0; }
 /* Tears of the Kingdom NS2 runs the same policy as 1.4.3 (TOTK_DRAW_BARRIERS, the vertex-read order) on top of its guest
    queue ordering (nvn_queue_order.inc, on by default with its replay on the queue-order thread), as Ocarina of Time does:
    the queue order decides when a submission replays, this policy which barriers its passes get as they are encoded. A
@@ -2144,6 +2163,7 @@ static void oot_bar_sync(void) {
         MLOG("[oot-barriers] mode=%d fence=%llu full=%llu skip=%llu fragment-only-skip=%llu shader-order-splits=%llu primitive-order-splits=%llu overflow=%llu",
              g_oot_bar_mode, (unsigned long long)g_oot_bar_serial, (unsigned long long)g_oot_bar_full,
              (unsigned long long)g_oot_bar_skip, (unsigned long long)g_oot_bar_frag_skip, (unsigned long long)g_oot_bar_splits, (unsigned long long)g_oot_bar_prim_splits, (unsigned long long)g_oot_bar_hist_overflow);
+        if (oot_prim_skip_on()) MLOG("[oot-barriers] primitive-order-skip=%llu", (unsigned long long)g_oot_prim_skip);
         for (unsigned i=0;i<g_oot_bar_hist_n;i++) MLOG("[oot-barriers] native bits=%#x count=%llu",g_oot_bar_hist[i].bits,(unsigned long long)g_oot_bar_hist[i].count);
         if (vread_on()) MLOG("[oot-barriers] vertex-reads checked=%llu ordered=%llu split=%llu set-cleared=%llu set=%u%s", (unsigned long long)g_vread_checks,
                               (unsigned long long)g_vread_hits, (unsigned long long)g_vread_splits, (unsigned long long)g_vread_clears, g_vread_nset, g_vread_set_full ? " (full)" : "");
@@ -2181,6 +2201,7 @@ static int bar_start_mode(void) {
         int frag = last && g_oot_bar_pending && !(g_oot_bar_pending_bits & ~OOT_BAR_FRAG_ONLY_BITS) && oot_bar_frag_skip_on();
         int skip = last && (!g_oot_bar_pending || frag);
         if (frag) g_oot_bar_frag_skip++;
+        else if (last && g_oot_bar_pending && !(g_oot_bar_pending_bits & OOT_BAR_VREAD_BIT) && !g_oot_prim_writes && oot_prim_skip_on()) { skip = 1; g_oot_prim_owed = 1; g_oot_prim_skip++; }
         if (skip) g_oot_bar_skip++; else g_oot_bar_full++;
         g_oot_bar_pending = 0; g_oot_bar_pending_bits = 0; g_oot_bar_begin_mode=skip?0:1;return g_oot_bar_begin_mode;
     }
@@ -2433,7 +2454,7 @@ static inline void blit_close(void) { if (g_blit) { m4_end(g_blit); g_blit = nil
 /* A render encoder begins with start-barrier mode m (pre-raster reads, above): a game pass notes whether its draws
    are ordered after the set; any other render pass, with full barriers at both ends, orders all before it and empties it. */
 static inline void vread_begin(int m) {
-    if (g_oot_bar_beginning && g_oot_bar_pass) { g_vread_nopen = 0; g_vread_ordered = m == 1; }
+    if (g_oot_bar_beginning && g_oot_bar_pass) { g_vread_nopen = 0; g_vread_ordered = m == 1; if (m == 1 && oot_prim_skip_on()) vread_clear(); }   // Metal: a consumer barrier holds the later encoders' stages as well
     else if (m == 1 && bar_end_mode() == 1) vread_clear();
 }
 static void vread_close(void) {   /* the open game pass ends: its targets join the set */
@@ -2465,6 +2486,7 @@ static inline void enc_r_end(id e) {
             beforeQueueStages:MTLStageFragment | MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
         [e endEncoding]; }
         atomic_store_explicit(&g_oot_bar_last, 1, memory_order_relaxed);
+        if (g_oot_bar_writes) g_oot_prim_writes = 1;
         vread_close();
     } else {
         atomic_store_explicit(&g_oot_bar_last, 0, memory_order_relaxed);
@@ -4851,6 +4873,9 @@ void dm_gfx_set_flag(const char *name, int v) {
     if (!strcmp(name, "mfx_temporal")) { tup_set(v < 0 ? !tup_enabled() : v); return; }   // TOTK_MFX_TEMPORAL at run time (totk_taa.m)
     if (!strcmp(name, "tup_log")) { tup_log_frames(v); return; }
     if (!strcmp(name, "mfx_interp")) { mfx_set(v); return; }
+#ifdef GAME_OOT
+    if (!strcmp(name, "prim_skip")) { atomic_store(&g_oot_prim_skip_flag, v); MLOG("[flag] prim_skip = %d", v); return; }
+#endif
     if (!strcmp(name, "state_reporting")) { totk_sr_set(v); return; }   // TOTK_STATE_REPORTING while playing (A/B in one session)
     if (!strcmp(name, "mfx_mv_dyn")) { mfx_set_mv_dyn(v); return; }
     if (!strcmp(name, "link_pause")) { void mtl_link_pause(int on); mtl_link_pause(v); MLOG("[flag] link_pause = %d (the display link stops calling back, as when the system stalls it)", v != 0); return; }   // tests the display-link rescue
@@ -21863,7 +21888,7 @@ static void oot_bar_native(uint32_t bits) {
            passes' fragment work. A primitive-order barrier asks for that order: end the pass here, and the pending
            bits give the next pass its full start barrier. */
         else if (g_oot_bar_pass && !g_oot_bar_begin_mode && (bits & (NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_INDIRECT_DATA_BIT)) &&
-                 g_oot_bar_probe_negative != 4) { rp_end(); g_oot_bar_prim_splits++; }
+                 (g_oot_prim_writes || !oot_prim_skip_on()) && g_oot_bar_probe_negative != 4) { rp_end(); g_oot_bar_prim_splits++; }
         else g_oot_bar_order = 1;
     }
 }
@@ -21880,6 +21905,11 @@ static int oot_bar_shader_writes(NvProg *pr) {
 }
 static void oot_bar_before_draw(NvProg *pr) {
     if (g_oot_bar_probe_negative == 3) return;
+    if (g_oot_bar_mode && oot_prim_skip_on() && (g_oot_prim_owed || (g_oot_bar_pending_bits & (NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_INDIRECT_DATA_BIT))) && oot_bar_shader_writes(pr)) {
+        g_oot_bar_pending = 1; g_oot_bar_pending_bits |= OOT_BAR_VREAD_BIT;   // it may write what earlier work still reads: its pass begins with the full barrier
+        if (g_enc) { rp_end(); g_oot_bar_splits++; }
+        return;
+    }
     if (g_oot_bar_mode && g_enc && g_oot_bar_order && oot_bar_shader_writes(pr)) {
         rp_end(); g_oot_bar_splits++;
     }
@@ -21893,8 +21923,14 @@ static const vread_range *vread_stage_hit(NvShader *sh, int st, int *reg_out, ui
     if (!sh) return NULL;
     for (int i = 0; i < sh->rf.nb && i < NVN_REFL_MAXB; i++) {
         const nvn_rbind *b = &sh->rf.b[i];
-        if (b->kind != NVN_RB_TEX || b->reg >= 128) continue;
-        int tid = (int)(S.tex[st][b->reg] & 0xfffff); uint64_t lo = 0, n = 0, ser = 0;
+#ifdef GAME_OOT
+        if (b->kind == NVN_RB_TEXP) { static const vread_range pool = {0, ~0ull, 0, 0}; *reg_out = b->reg; *ser_out = 0; return &pool; }   // any texture
+        int img = b->kind == NVN_RB_IMG && b->reg < 32;
+#else
+        enum { img = 0 };
+#endif
+        if (!img && (b->kind != NVN_RB_TEX || b->reg >= 128)) continue;
+        int tid = (int)((img ? S.img[st][b->reg] : S.tex[st][b->reg]) & 0xfffff); uint64_t lo = 0, n = 0, ser = 0;
         registry_lock(); if (tid > 0 && tid < g_ntreg && g_treg[tid].ok) { lo = (uint64_t)(uintptr_t)g_treg[tid].t.mem; n = g_treg[tid].t.L.size; ser = g_treg[tid].t.serial; } registry_unlock();
         if (!lo) continue;
         static const vread_range full = {0, ~0ull, 0, 0};
