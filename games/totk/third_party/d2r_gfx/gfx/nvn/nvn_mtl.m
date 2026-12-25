@@ -25543,7 +25543,18 @@ static id<MTLTexture> g_pring[PRING_N]; static uint64_t g_pring_tk[PRING_N]; sta
 static int g_pring_pic[PRING_N];   // the slot is the present's crop alone (nvn_present_ring_region.h): written while the slot is being filled, read by the present of its ticket
 static __thread int t_pn_ring = -1;   // the slot present_now shows instead of the game's image (set by its callers)
 static uint64_t g_pring_n, g_pring_full;
-static int pring_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("TOTK_PRESENT_RING"); v = !(e && !strcmp(e, "0")); } return v; }
+/* OOT's default: no copy while a frame lock holds every picture for two refreshes or more. No image is then still on screen
+   when the game wants it back, and the copy costs 0.3 ms of GPU time at 3456x1944 (M1 Pro). TOTK_PRESENT_RING=1: always. */
+#ifdef GAME_OOT
+int nvn_fps_lock(void);   /* hle_nvn.c */
+#endif
+static int pring_on(void) {
+    static int v = -1; if (v < 0) { const char *e = getenv("TOTK_PRESENT_RING"); v = e ? strcmp(e, "0") != 0 : 2; }   // 2: no setting
+#ifdef GAME_OOT
+    if (v == 2) { static int hz; static unsigned n; if (n++ % 240 == 0) hz = mtl_display_hz(); int lock = nvn_fps_lock(); return !(lock > 0 && hz >= 2 * lock); }
+#endif
+    return v != 0;
+}
 static int pring_whole(void) { static int v = -1; if (v < 0) { const char *e = getenv("TOTK_PRESENT_RING_WHOLE"); v = e && !strcmp(e, "1"); } return v; }   // =1: every slot the whole window image, as before 2026-11-18 (a comparison)
 /* The minimum display time of a picture (presentAfterMinimumDuration): the present period cut down to whole refreshes,
    less a millisecond. The period itself was too long wherever it is not a whole number of refreshes: a 90 or 72 fps
