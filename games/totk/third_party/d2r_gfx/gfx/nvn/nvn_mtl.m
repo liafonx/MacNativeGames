@@ -9438,14 +9438,22 @@ static NSString *msl_fix_depth_gather(NSString *src) {
     return src;
 }
 #include "nvn_umul_diagnostic.h"
-/* Tears of the Kingdom 1.4.3 on the Mac: the translated fragment shaders that nvn_frag_math.h allows compile with relaxed
-   math (keeps infs and NaNs, so the NaN guards still work); build_app.py compiles the app's libraries by the same rule.
+/* Tears of the Kingdom 1.4.3 and Ocarina of Time on the Mac: the translated fragment shaders that nvn_frag_math.h allows
+   compile with relaxed math (keeps infs and NaNs, so the NaN guards still work); build_app.py and Ocarina of Time's
+   build_shader_libs.py compile the app's libraries by the same rule.
    Host-made shaders (clears, probes) and every other game stay on totk_precise_opts. */
 #include "nvn_frag_math.h"
-#if (defined(TOTK_GAME_V143) || defined(GAME_TOTK2)) && !TARGET_OS_IPHONE
+#if (defined(TOTK_GAME_V143) || defined(GAME_TOTK2) || defined(GAME_OOT)) && !TARGET_OS_IPHONE
 #define TOTK_FRAG_MATH 1
 #else
 #define TOTK_FRAG_MATH 0
+#endif
+#if defined(GAME_OOT)
+#define GAME_FRAG_MATH_RULE OOT_FRAG_MATH_RULE
+#define game_frag_math_verdict oot_frag_math_verdict
+#else
+#define GAME_FRAG_MATH_RULE TOTK_FRAG_MATH_RULE
+#define game_frag_math_verdict frag_math_verdict
 #endif
 #if TOTK_FRAG_MATH
 static _Atomic uint64_t g_frag_math_n[4];   // game shaders compiled here, by frag_math_verdict (the library origin line)
@@ -9503,7 +9511,7 @@ static id<MTLLibrary> totk_game_msl_library(NSString *source, NSError **err) {
     static int fast; static dispatch_once_t once;   // measurement: TOTK_FAST_MATH keeps fast math for all
     dispatch_once(&once, ^{ fast = getenv("TOTK_FAST_MATH") && atoi(getenv("TOTK_FAST_MATH")); });
     const char *s = source.UTF8String;
-    int v = s ? frag_math_verdict(s, strlen(s)) : FRAG_MATH_NOT_FRAGMENT;
+    int v = s ? game_frag_math_verdict(s, strlen(s)) : FRAG_MATH_NOT_FRAGMENT;
     atomic_fetch_add_explicit(&g_frag_math_n[v], 1, memory_order_relaxed);
     if (v == FRAG_MATH_RELAXED && !fast) opts = totk_relaxed_opts();
 #endif
@@ -9803,7 +9811,7 @@ static const char *lib_stamp_rule(void) {
 static void frag_math_log(const char *when) {
     uint64_t pre = atomic_load(&g_rt_prebuilt) + atomic_load(&g_stat_variant_pre); const char *have = lib_stamp_rule();
     MLOG("[frag-math] %s: rule %s; prebuilt libraries %llu, stamp rule %s%s; compiled here: relaxed %llu, safe %llu (depth %llu, ulp step %llu, not fragment %llu)",
-         when, TOTK_FRAG_MATH_RULE, (unsigned long long)pre, have, pre && strcmp(have, TOTK_FRAG_MATH_RULE) ? " (MIXED)" : "",
+         when, GAME_FRAG_MATH_RULE, (unsigned long long)pre, have, pre && strcmp(have, GAME_FRAG_MATH_RULE) ? " (MIXED)" : "",
          (unsigned long long)atomic_load(&g_frag_math_n[FRAG_MATH_RELAXED]),
          (unsigned long long)(atomic_load(&g_frag_math_n[FRAG_MATH_DEPTH]) + atomic_load(&g_frag_math_n[FRAG_MATH_ULP_STEP]) + atomic_load(&g_frag_math_n[FRAG_MATH_NOT_FRAGMENT])),
          (unsigned long long)atomic_load(&g_frag_math_n[FRAG_MATH_DEPTH]), (unsigned long long)atomic_load(&g_frag_math_n[FRAG_MATH_ULP_STEP]),

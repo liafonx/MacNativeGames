@@ -1,11 +1,17 @@
 """Tears of the Kingdom 1.4.3 compiles the fragment shaders that the rule of nvn_frag_math.h allows with relaxed math, at
 run time and in the libraries the build puts into the app. build_app.py keeps a copy of the rule: both copies take the
 cases of tests/frag_math_cases.txt (tests/test_frag_math.c the C one). The rule id is in the library stamp, so a rule
-change compiles every library again and the app's shader data bundle carries the stamp."""
+change compiles every library again and the app's shader data bundle carries the stamp.
+Ocarina of Time follows its own rule of that header; its games/oot/scripts/build_shader_libs.py compiles only the
+libraries whose verdict changes."""
+import contextlib
 import hashlib
+import importlib.util
+import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -24,20 +30,22 @@ def cases():
     text = (ROOT / 'tests/frag_math_cases.txt').read_bytes()
     for part in (b'\n' + text).split(b'\n@@ ')[1:]:
         head, _, body = part.partition(b'\n')
-        yield head.decode(), VERDICTS[head.split()[0].decode()], body + b'\n'
+        want = VERDICTS[head.split()[0].decode()]
+        yield head.decode(), want, build_app.FRAG_MATH_RELAXED if b' oot=relaxed ' in head else want, body + b'\n'
 
 
 class Rule(unittest.TestCase):
     def test_cases(self):
         found = list(cases())
         self.assertGreaterEqual(len(found), 10)
-        for name, want, body in found:
+        for name, want, oot, body in found:
             with self.subTest(name):
                 self.assertEqual(build_app.frag_math_verdict(body), want)
+                self.assertEqual(build_app.frag_math_verdict(body, loaded=True), oot)
 
     def test_the_rule_id_is_the_headers(self):
-        self.assertEqual(re.search(r'#define TOTK_FRAG_MATH_RULE "([^"]+)"', HEADER.read_text()).group(1),
-                         build_app.FRAG_MATH_RULE)
+        for name, rule in (('TOTK', build_app.FRAG_MATH_RULE), ('OOT', build_app.OOT_FRAG_MATH_RULE)):
+            self.assertEqual(re.search(rf'#define {name}_FRAG_MATH_RULE "([^"]+)"', HEADER.read_text()).group(1), rule)
 
     def test_only_totk_143_follows_it(self):
         self.assertEqual(build_app.frag_math_rule('v143'), build_app.FRAG_MATH_RULE)
@@ -123,6 +131,65 @@ class Libraries(unittest.TestCase):
         (libs / build_app.REFUSED_LIBS).write_text('["' + 'r' * 64 + '"]')
         self.assertEqual(build_app.refused_shader_libs(self.root / 'v143', 'fake 1', 'v143'), {'r' * 64})
         self.assertEqual(build_app.refused_shader_libs(self.root / 'v143', 'fake 1', 'v121'), frozenset())
+
+
+class OotLibraries(unittest.TestCase):
+    STEP = 'fragment void main0() { int _1 = as_type<int>((*spvDescriptorSet0.fp_c3)._m0[1].x) + (-1); }\n'
+    ULP = 'fragment void main0() { int _1 = as_type<int>(1.0 / _2) + (-2); }\n'
+    KERNEL = 'kernel void main0() {}\n'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cache, self.out = Path(tmp.name) / 'seed', Path(tmp.name) / 'libs'
+        self.cache.mkdir()
+        self.sources = dict(plain=RELAXED, step=self.STEP, ulp=self.ULP, depth=DEPTH, kernel=self.KERNEL)
+        for name, text in self.sources.items():
+            (self.cache / f'{name}_b.metal').write_text(text)
+
+    def build(self, rule=build_app.OOT_FRAG_MATH_RULE, verdict=None):
+        """What one run of the tool compiled: source name -> math mode."""
+        spec = importlib.util.spec_from_file_location('oot_math_libraries', ROOT / 'games/oot/scripts/build_shader_libs.py')
+        tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tool)
+        calls = {}
+
+        def compiler(args, **kwargs):
+            modes = [a.split('=')[1] for a in args if str(a).startswith('-fmetal-math-mode=')]
+            calls[Path(args[-1]).name.removesuffix('_b.metal')] = modes[-1]   # the last one counts
+            Path(args[args.index('-o') + 1]).write_bytes(b'compiled')
+            return subprocess.CompletedProcess(args, 0, '', '')
+        with mock.patch.object(tool, 'metal_compiler', return_value=('metal', 'fake 1', {})), \
+                mock.patch.object(tool, 'GameSlot', return_value=contextlib.nullcontext()), \
+                mock.patch.object(tool, 'MATH_RULE', rule), mock.patch('builtins.print'), \
+                mock.patch.object(tool, 'frag_math_verdict', verdict or tool.frag_math_verdict), \
+                mock.patch.object(tool.subprocess, 'run', side_effect=compiler), \
+                mock.patch.object(sys, 'argv', ['build_shader_libs.py', '--cache', str(self.cache), '--out', str(self.out)]), \
+                self.assertRaises(SystemExit) as done:
+            tool.main()
+        self.assertEqual(done.exception.code, 0)
+        return calls
+
+    def test_steps_on_loaded_bits_stay_relaxed(self):
+        self.assertEqual(self.build(), dict(plain='relaxed', step='relaxed', ulp='safe', depth='safe', kernel='safe'))
+        self.assertIn(f'math-rule={build_app.OOT_FRAG_MATH_RULE}', (self.out / 'compiler.txt').read_text().split())
+        self.assertEqual(self.build(), {})
+
+    def test_libraries_of_no_rule_compile_only_the_relaxed_ones(self):
+        self.build()
+        manifest = self.out / 'libraries-manifest.json'
+        record = json.loads(manifest.read_text())
+        self.assertEqual(record.pop('math_rule'), build_app.OOT_FRAG_MATH_RULE)
+        self.assertEqual(set(record.pop('relaxed_math')),
+                         {hashlib.sha256(self.sources[n].encode()).hexdigest() for n in ('plain', 'step')})
+        manifest.write_text(json.dumps(record))   # as an app built before the rule left it: every library safe
+        (self.out / 'compiler.txt').write_text('fake 1 ' + ' '.join(build_app.shader_lib_options(record['compiler'])))
+        self.assertEqual(self.build(), dict(plain='relaxed', step='relaxed'))
+
+    def test_another_rule_compiles_what_its_verdict_changes(self):
+        self.build()
+        self.assertEqual(self.build('other', lambda text, loaded: build_app.frag_math_verdict(text)), dict(step='safe'))
+        self.assertEqual(self.build('other', lambda text, loaded: self.fail('judged again')), {})
 
 
 class Bundle(unittest.TestCase):

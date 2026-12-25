@@ -24,7 +24,8 @@ import sys
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO))
-from build_app import METAL_FLAGS as BASE_METAL_FLAGS, metal_compiler, shader_lib_options, shader_libs_restart   # noqa: E402
+from build_app import (FRAG_MATH_RELAXED, METAL_FLAGS as BASE_METAL_FLAGS, METAL_FLAGS_RELAXED,   # noqa: E402
+                       OOT_FRAG_MATH_RULE as MATH_RULE, frag_math_verdict, metal_compiler, shader_lib_options, shader_libs_restart)
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'dev'))
 from game_slot import GameSlot
 
@@ -68,8 +69,33 @@ def mac_sdk_root():
     return root
 
 
+def source_verdict(src):
+    return frag_math_verdict(src.read_bytes(), loaded=True)
+
+
+def relaxed_sources(sources, prior):
+    """The digests of the sources (digest -> file) that compile with relaxed math: the pixel shaders that
+    oot_frag_math_verdict (nvn_frag_math.h) allows. The runtime compiles the variants it makes of them by the same rule.
+    A source that the last run judged by this rule is not read again."""
+    judged = set(prior.get('sources', {}).values()) if prior.get('math_rule') == MATH_RULE else set()
+    rest = {sha: src for sha, src in sources.items() if sha not in judged}
+    if len(rest) > 1000:   # worth the start of worker processes
+        with concurrent.futures.ProcessPoolExecutor() as pool:
+            verdicts = list(pool.map(source_verdict, rest.values(), chunksize=64))
+    else:
+        verdicts = map(source_verdict, rest.values())
+    return judged & set(prior.get('relaxed_math', ())) & set(sources) | {
+        sha for sha, verdict in zip(rest, verdicts) if verdict == FRAG_MATH_RELAXED}
+
+
 def source_sdk_root(source_sha):
     return mac_sdk_root() if '-Os' in optimization_flags(source_sha) else ''
+
+
+def stamp_math_rule(stamp):
+    """The math rule that compiler.txt names, or None."""
+    words = stamp.read_text().split() if stamp.is_file() else []
+    return next((word.split('=', 1)[1] for word in words if word.startswith('math-rule=')), None)
 
 
 def digest(path):
@@ -142,9 +168,10 @@ def main():
     sources = list(source_files.values())
     if not sources:
         sys.exit(f'[RED] {a.cache}: no translated shaders (*_b.metal)')
-    identity = ' '.join([compiler, *METAL_FLAGS])
+    identity = ' '.join([compiler, *METAL_FLAGS, f'math-rule={MATH_RULE}'])
     stamp = a.out/'compiler.txt'
-    restart = shader_libs_restart(stamp, METAL_FLAGS)
+    # Another math rule is no restart: only the libraries whose verdict it changes compile again (relaxed_sources).
+    restart = shader_libs_restart(stamp, METAL_FLAGS, stamp_math_rule(stamp))
     if restart:
         print(f'compiling every shader again: {restart}', flush=True)
         a.out.rename(a.out.with_name(a.out.name + '.previous-' + str(os.getpid())))
@@ -160,6 +187,7 @@ def main():
     parser_depths = dict(prior.get('parser_depths', {})) if known else {}
     prior_options = prior.get('optimization_flags', {}) if known else {}
     prior_sdks = prior.get('sdk_roots', {}) if known else {}
+    prior_relaxed = set(prior.get('relaxed_math', ())) if known else set()
     todo, source_hashes = {}, {}
     # A source the seed recorded as checked (prepare_ns2_seed.py record_verified) keeps that digest; the rest, and every
     # library not recorded as unchanged, are hashed on all cores (one thread took minutes per build).
@@ -175,11 +203,12 @@ def main():
             read[0] += 1
             return digest(src)
         source_digests = list(pool.map(source_digest, sources))
+        relaxed = relaxed_sources(dict(zip(source_digests, sources)), prior)
         def lib_ok(sha):
             lib = a.out/f'{sha}.metallib'
             if not (lib.is_file() and lib.name in known):
                 return False
-            if prior_options.get(lib.name, []) != optimization_flags(sha):
+            if prior_options.get(lib.name, []) != optimization_flags(sha) or (sha in prior_relaxed) != (sha in relaxed):
                 return False   # source unchanged, but this library needs different compiler options
             if prior_sdks.get(lib.name, '') != source_sdk_root(sha):
                 return False
@@ -205,7 +234,7 @@ def main():
     def compile_one(item):
         digest, src = item
         partial = a.out/f'{digest}.partial'
-        flags = [*METAL_FLAGS, *optimization_flags(digest)]
+        flags = [*METAL_FLAGS, *(METAL_FLAGS_RELAXED if digest in relaxed else []), *optimization_flags(digest)]
         sdk = source_sdk_root(digest)
         compile_env = dict(env, SDKROOT=sdk) if sdk else env
         r = subprocess.run([metal, *flags, '-o', partial, src], capture_output=True, text=True, env=compile_env)
@@ -254,7 +283,8 @@ def main():
             return known[lib.name]
         return digest(lib)
     present = sorted(set(source_hashes.values()))
-    # Keep previously verified binding variants too. Runtime lookup requires the
+    # Keep previously verified binding variants too, when the last run followed the same math rule (their sources are not
+    # here to judge). Runtime lookup requires the
     # exact MSL hash, so unrelated libraries cannot be selected by a shader. One still the file libraries-verified.json
     # recorded keeps its digest without being read (as lib_ok does).
     def variant_digest(item):
@@ -275,10 +305,11 @@ def main():
         return expected if digest(library) == expected else None
     with concurrent.futures.ThreadPoolExecutor(min(16, (os.cpu_count() or 4) * 2)) as pool:
         files = {sha + '.metallib': d for sha, d in zip(present, pool.map(library_digest, present, chunksize=256)) if d}
-        others = [(name, expected) for name, expected in known.items()
-                  if name not in files and Path(name).name == name and name.endswith('.metallib')]
+        others = [(name, expected) for name, expected in known.items() if prior.get('math_rule') == MATH_RULE
+                  and name not in files and Path(name).name == name and name.endswith('.metallib')]
         files.update({name: d for (name, _), d in zip(others, pool.map(variant_digest, others, chunksize=256)) if d})
     report = dict(schema=1, compiler=identity, complete=not failed, subset=bool(a.only), sources=source_hashes, files=files,
+                  math_rule=MATH_RULE, relaxed_math=sorted(relaxed | {n.removesuffix('.metallib') for n, _ in others} & prior_relaxed),
                   optimization_flags={name: optimization_flags(name.removesuffix('.metallib')) for name in files
                                       if optimization_flags(name.removesuffix('.metallib'))},
                   sdk_roots={name: source_sdk_root(name.removesuffix('.metallib')) for name in files

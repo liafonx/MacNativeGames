@@ -58,3 +58,41 @@ fragment float4 cq_fs() { return float4(1.0); }
 @@ not-fragment the word fragment inside a line
 // a fragment shader would follow here
 vertex float4 main0() { return float4(0.0); }
+@@ ulp-step oot=relaxed a step on constant-buffer bits
+fragment main0_out main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
+{
+    int _81 = as_type<int>((*spvDescriptorSet0.fp_c3)._m0[1].x) + (-1);
+    int _82 = as_type<int>((*spvDescriptorSet0.fp_c4)._m0[int(_80 + 2u)][_79 & 3u]) + 1;
+    int _83 = as_type<int>(as_type<float>((*spvDescriptorSet0.fp_s0)._m0[0])) + 4;
+}
+@@ ulp-step oot=relaxed a step on a local that holds loaded bits
+fragment void main0()
+{
+    float _12 = as_type<float>((*spvDescriptorSet0.fp_s0)._m0[2]);
+    if (_12 == 0.0) { _9 = _12 + _112; }
+    int _13 = as_type<int>(_12) + 16;
+}
+@@ ulp-step a local that is assigned again
+fragment void main0()
+{
+    float _12 = as_type<float>((*spvDescriptorSet0.fp_s0)._m0[2]);
+    if (_11) { _12 = 1.0 / _10; }
+    int _13 = as_type<int>(_12) + (-2);
+}
+@@ ulp-step a local that is changed in place
+fragment void main0()
+{
+    float _12 = (*spvDescriptorSet0.fp_c3)._m0[1].x;
+    _12 *= _10;
+    int _13 = as_type<int>(_12) + (-2);
+}
+@@ ulp-step a loaded value in a sum
+fragment void main0() { int _1 = as_type<int>((*spvDescriptorSet0.fp_c3)._m0[1].x + _2) + (-2); }
+@@ ulp-step two casts of loaded values in a sum
+fragment void main0() { int _1 = as_type<int>(as_type<float>((*a.b)._m0[1]) + as_type<float>((*a.b)._m0[2])) + (-2); }
+@@ ulp-step loaded bits beside a computed reciprocal
+fragment void main0()
+{
+    int _1 = as_type<int>((*spvDescriptorSet0.fp_c3)._m0[1].x) + (-1);
+    int _3 = as_type<int>(1.0 / _2) + (-2);
+}

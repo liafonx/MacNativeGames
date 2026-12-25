@@ -52,7 +52,7 @@ import os, sys
 # No bytecode from this command or from any Python it starts: a work folder's environment can run the Python inside the
 # signed MNG Launcher.app, and a .pyc file written there breaks the app's seal (tests/test_python_no_bytecode.py).
 sys.dont_write_bytecode, os.environ['PYTHONDONTWRITEBYTECODE'] = True, '1'
-import argparse, concurrent.futures, contextlib, ctypes, errno, glob, hashlib, itertools, json, platform, plistlib, shutil, struct, subprocess, threading, time
+import argparse, concurrent.futures, contextlib, ctypes, errno, glob, hashlib, itertools, json, platform, plistlib, re, shutil, struct, subprocess, threading, time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
@@ -1604,6 +1604,7 @@ METAL_FLAGS = ['-fmetal-math-mode=safe']
 # runtime would compile; tests/frag_math_cases.txt checks both copies. Its id goes into the library stamp.
 METAL_FLAGS_RELAXED = ['-fmetal-math-mode=relaxed']
 FRAG_MATH_RULE = 'frag-relaxed-1'   # TOTK_FRAG_MATH_RULE
+OOT_FRAG_MATH_RULE = 'oot-frag-relaxed-1'   # Ocarina of Time's (games/oot/scripts/build_shader_libs.py): oot_frag_math_verdict
 FRAG_MATH_RELAXED, FRAG_MATH_NOT_FRAGMENT, FRAG_MATH_DEPTH, FRAG_MATH_ULP_STEP = range(4)
 
 
@@ -1623,7 +1624,46 @@ def _fm_int_type(t):
                for k in (b'int', b'short', b'long', b'char'))
 
 
-def _fm_ulp_step(s):
+def _fm_loaded(v):
+    """v is a value as it lies in a buffer, "(*block)._m0[3].x", or as_type<float>() of one."""
+    cast = b'as_type<float>('
+    if v.startswith(cast) and v.endswith(b')'):
+        v = v[len(cast):-1]
+    head = re.match(rb'\(\*[\w.]+\)', v)
+    if not head:
+        return False
+    i = head.end()
+    while i < len(v):
+        if v[i] == 0x2e:
+            i = re.compile(rb'\w*').match(v, i + 1).end()
+        elif v[i] == 0x5b:
+            depth = 0
+            while i < len(v):
+                depth += (v[i] == 0x5b) - (v[i] == 0x5d)
+                if not depth:
+                    break
+                i += 1
+            else:
+                return False
+            i += 1
+        else:
+            return False
+    return True
+
+
+def _fm_loaded_local(s, name):
+    """name is a local that is declared with a loaded value and never assigned again."""
+    if not re.fullmatch(rb'\w+', name):
+        return False
+    declared = False
+    for m in re.finditer(rb'(float )?(?<!\w)' + name + rb'(?!\w) *(=(?!=)|[-+*/%&|^]=) *([^;]*)', s):
+        if declared or not m[1] or m[2] != b'=' or not _fm_loaded(m[3]):
+            return False
+        declared = True
+    return declared
+
+
+def _fm_ulp_step(s, loaded=False):
     n, i = len(s), 0
     while (i := s.find(b'as_type<', i)) >= 0:
         e = s.find(b'>', i + 8)
@@ -1642,6 +1682,7 @@ def _fm_ulp_step(s):
             j += 1
         if j >= n:
             return False
+        value = s[e + 2:j]
         j += 1
         while j < n and s[j] == 0x20:
             j += 1
@@ -1657,18 +1698,19 @@ def _fm_ulp_step(s):
             v, j = v * 10 + s[j] - 0x30, j + 1
         if j == d0 or (j < n and (s[j] == 0x2e or 0x30 <= s[j] <= 0x39)):
             continue
-        if v <= 16:
+        if v <= 16 and not (loaded and (_fm_loaded(value) or _fm_loaded_local(s, value))):
             return True
     return False
 
 
-def frag_math_verdict(msl):
-    """FRAG_MATH_RELAXED when the MSL (bytes) of one library may compile with relaxed math, else why it stays safe."""
+def frag_math_verdict(msl, loaded=False):
+    """FRAG_MATH_RELAXED when the MSL (bytes) of one library may compile with relaxed math, else why it stays safe.
+    loaded: Ocarina of Time's rule (oot_frag_math_verdict in nvn_frag_math.h)."""
     if not _fm_entry(msl, b'fragment ') or _fm_entry(msl, b'vertex ') or _fm_entry(msl, b'kernel '):
         return FRAG_MATH_NOT_FRAGMENT
     if b'[[depth(' in msl:
         return FRAG_MATH_DEPTH
-    return FRAG_MATH_ULP_STEP if _fm_ulp_step(msl) else FRAG_MATH_RELAXED
+    return FRAG_MATH_ULP_STEP if _fm_ulp_step(msl, loaded) else FRAG_MATH_RELAXED
 
 
 def shader_lib_identity(compiler, version):
