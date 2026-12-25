@@ -349,6 +349,7 @@ static uint32_t fail_count(int *count, ...) { if (count) *count = 0; return RES_
 static uint32_t ok_count(int *count, ...) { if (count) *count = 0; return 0; }
 static uint32_t false_out(uint8_t *out, ...) { if (out) *out = 0; return 0; }
 static const void *null_ptr(void) { return NULL; }
+static void ldn_attach_state_event(void *event) { if (!event) runtime_fail("ldn state change event"); hle_bind_system_event(event, 0); }
 #endif
 #endif
 static uint8_t network_available(void) { return 0; }
@@ -473,6 +474,7 @@ void *runtime_by3_override(const char *name) {
 static void push_open_users(void) {}
 static uint32_t pop_open_users(int32_t *count, void *handles, int32_t max) {
     (void)handles; (void)max; if (!count) runtime_fail("PopOpenUsers count pointer"); *count = 0; return 0;
+}
 #elif defined(GAME_SSBU) || defined(GAME_TMNT)
 static void ldn_attach_state_event(void *event) { if (!event) runtime_fail("ldn state change event"); hle_bind_system_event(event, 0); }
 /* Super Smash Bros. Ultimate 13.0.2 reads the friend list and the blocked users at the title, registers play history and
@@ -500,20 +502,12 @@ static void tv_power_matching(int mode) { (void)mode; }
 static uint8_t free_communication_permitted(uint8_t show_error) { (void)show_error; return 1; }
 static uint8_t stereo_vision_permitted(uint8_t show_error) { (void)show_error; return 0; }
 /* The Mii database (mii:e) Super Smash Bros. Ultimate opens at the title for the Mii fighters: a console whose Mii Maker
-   holds no Miis. Building default or random Miis still goes to the service and stops with its name until needed. */
+   holds no Miis. */
 static uint32_t mii_initialize(void *db) { (void)db; fprintf(stderr, "[ssbu] mii: database with no Miis\n"); return 0; }
 static int32_t mii_count(const void *db, int32_t source) { (void)db; (void)source; return 0; }
 static uint32_t mii_get(void *db, int32_t *count, void *out, int32_t max, int32_t source) { (void)db; (void)out; (void)max; (void)source; if (count) *count = 0; return 0; }
 static uint8_t mii_updated(void *db, int32_t source) { (void)db; (void)source; return 0; }
-/* Building Miis (the six defaults for the Mii fighters, random ones, Mii data in the 3DS format): the SDK carries the Mii
-   library the mii:e service runs (nn::mii::detail, with the default table and the random generator), so the host runs that
-   code on the game's thread as the service would in its own process: a StoreData from the table, at random or from the
-   Ver3 data, then the CharInfo from it. Nothing is made up here. */
-/* The console's Mii author id (set:sys), stamped into every Mii built here: one fixed version-4 UUID for this host. */
-static void mii_author_id(uint8_t *uuid) {
-    static const uint8_t id[16] = {0x4d, 0x61, 0x63, 0x4e, 0x61, 0x74, 0x69, 0x76, 0x65, 0x47, 0x61, 0x6d, 0x65, 0x73, 0x53, 0x42};
-    if (!uuid) runtime_fail("GetMiiAuthorId output pointer");
-    memcpy(uuid, id, 16); uuid[6] = (uint8_t)((uuid[6] & 0x0f) | 0x40); uuid[8] = (uint8_t)((uuid[8] & 0x3f) | 0x80);
+#include "mii_library.h"   /* the SDK's own Mii library: random Miis and the console's Mii author id; the defaults and the 3DS format below */
 #else
 /* Open users kept across a program jump (PushOpenUsers before ExecuteProgram, PopOpenUsers in the next program). A
    fresh start has none; the game then opens its user the usual way (runtime/account.c). */
@@ -538,8 +532,8 @@ static void screenshot_image_orientation(int orientation) {
 #endif
 static uint32_t pop_open_users(int32_t *count, void *handles, int32_t max) {
     (void)handles; (void)max; if (!count) runtime_fail("PopOpenUsers count pointer"); *count = 0; return 0;
-#endif
 }
+#endif
 #if defined(GAME_OT0)
 #define LDN_UNAVAILABLE RESULT(203, 32)
 #define NSD_UNAVAILABLE RESULT(141, 300)
@@ -625,25 +619,12 @@ void *runtime_game_override(const char *name) {
 #elif defined(GAME_PLA)
 void *runtime_pla_override(const char *name) {
 #elif defined(GAME_SSBU) || defined(GAME_TMNT)
-static void *mii_fn(const char *name) { void *p = runtime_symbol(name); if (!p) { fprintf(stderr, "[ssbu] mii: %s missing\n", name); runtime_fail("Mii library function missing from the SDK"); } return p; }
-typedef struct { _Alignas(16) uint8_t b[0x200]; } MiiScratch;   /* UtilityImpl, StoreDataRaw (0x44 bytes) */
-static void mii_util(MiiScratch *u) { memset(u, 0, sizeof *u); ((void (*)(void *))mii_fn("_ZN2nn3mii6detail11UtilityImplC1Ev"))(u->b); }
-static void mii_util_done(MiiScratch *u) { ((void (*)(void *))mii_fn("_ZN2nn3mii6detail11UtilityImplD1Ev"))(u->b); }
-static void mii_char_from_store(void *out, const MiiScratch *store) {
-    ((void (*)(void *, const void *))mii_fn("_ZN2nn3mii6detail11CharInfoRaw19SetFromStoreDataRawERKNS1_12StoreDataRawE"))(out, store->b);
-}
 static void mii_build_default(const void *db, void *out, int32_t index) {
     (void)db; if (!out || index < 0 || index > 5) runtime_fail("nn::mii::Database::BuildDefault: index outside the six default Miis");
     MiiScratch u, s; mii_util(&u); memset(&s, 0, sizeof s);
     ((void (*)(void *, void *, int32_t))mii_fn("_ZN2nn3mii6detail12StoreDataRaw12BuildDefaultEPNS1_11UtilityImplEi"))(s.b, u.b, index);
     mii_char_from_store(out, &s); mii_util_done(&u);
     static int said; if (!said++) fprintf(stderr, "[ssbu] mii: default Miis built by the SDK's own Mii library\n");
-}
-static uint32_t mii_build_random(void *db, void *out, const void *desc) {
-    (void)db; if (!out || !desc) runtime_fail("nn::mii::Database::BuildRandom arguments");
-    MiiScratch u, s; mii_util(&u); memset(&s, 0, sizeof s);
-    ((void (*)(void *, void *, const void *))mii_fn("_ZN2nn3mii6detail12StoreDataRaw11BuildRandomEPNS1_11UtilityImplERKNS0_10RandomDescE"))(s.b, u.b, desc);
-    mii_char_from_store(out, &s); mii_util_done(&u); return 0;
 }
 static uint32_t mii_convert(void *db, void *out, const void *ver3) {
     (void)db; if (!out || !ver3) runtime_fail("nn::mii::Database::Convert arguments");
@@ -652,8 +633,7 @@ static uint32_t mii_convert(void *db, void *out, const void *ver3) {
     mii_char_from_store(out, &s); mii_util_done(&u); return 0;
 }
 /* Applet functions without a Mac counterpart (the SDK's own versions read an applet object the host never creates): the
-   screenshot orientation (the Capture button, after the opening scene), the HOME button blocking around scenes, and the
-   extended inactivity time (never extended). */
+   screenshot orientation (the Capture button, after the opening scene) and the HOME button blocking around scenes. */
 static void screenshot_orientation(int orientation) { (void)orientation; }
 static void home_button_blocking(void) {}
 /* BCAT (news and event data the console downloads in the background): a console that never connected has an empty
@@ -730,7 +710,6 @@ void *runtime_by3_override(const char *name) {
         {"_ZN2nn2oe13MuteRecordingEv", nop}, {"_ZN2nn2oe15UnmuteRecordingEv", nop}, {"_ZN2nn2oe16DisableRecordingEv", nop},
         {"_ZN2nn2oe29SetScreenShotImageOrientationENS_5album16ImageOrientationE", screenshot_orientation},
         {"_ZN2nn2oe23BeginBlockingHomeButtonEv", home_button_blocking}, {"_ZN2nn2oe21EndBlockingHomeButtonEv", home_button_blocking},
-        {"_ZN2nn2oe37IsUserInactivityDetectionTimeExtendedEv", no},
         {"_ZN2nn4nifm10InitializeEv", ok}, {"_ZN2nn4nifm18IsNetworkAvailableEv", no},
         {"_ZN2nn3ldn10InitializeEv", ldn_initialize}, {"_ZN2nn3ldn8FinalizeEv", ok}, {"_ZN2nn3ldn8GetStateEv", ok},
         {"_ZN2nn3ldn22AttachStateChangeEventEPNS_2os15SystemEventTypeE", ldn_attach_state_event},
@@ -922,7 +901,25 @@ void *runtime_by3_override(const char *name) {
         {"_ZN2nn3ldn12CloseStationEv", ok},
         {"_ZN2nn3ldn15OpenAccessPointEv", fail_res},
         {"_ZN2nn3ldn16CloseAccessPointEv", ok},
-        {"_ZN2nn3ldn22AttachStateChangeEventEPNS_2os15SystemEventTypeE", ok},
+        {"_ZN2nn3ldn22AttachStateChangeEventEPNS_2os15SystemEventTypeE", ldn_attach_state_event},
+        /* The rest of the game's local wireless imports: the library's own would go through the client that Initialize
+           above does not open, a null pointer (tests/test_acnh_local_wireless.py). MakeBroadcastAddress needs none. */
+        {"_ZN2nn3ldn4ScanEPNS0_11NetworkInfoEPiiRKNS0_10ScanFilterEi", fail_res},
+        {"_ZN2nn3ldn11ScanPrivateEPNS0_11NetworkInfoEPiiRKNS0_10ScanFilterEi", fail_res},
+        {"_ZN2nn3ldn13CreateNetworkERKNS0_13NetworkConfigERKNS0_14SecurityConfigERKNS0_10UserConfigE", fail_res},
+        {"_ZN2nn3ldn20CreateNetworkPrivateERKNS0_13NetworkConfigERKNS0_14SecurityConfigERKNS0_17SecurityParameterERKNS0_10UserConfigEiPKNS0_12AddressEntryE", fail_res},
+        {"_ZN2nn3ldn14DestroyNetworkEv", fail_res},
+        {"_ZN2nn3ldn16SetAdvertiseDataEPKvm", fail_res},
+        {"_ZN2nn3ldn22SetStationAcceptPolicyENS0_12AcceptPolicyE", fail_res},
+        {"_ZN2nn3ldn6RejectENS0_11Ipv4AddressE", fail_res},
+        {"_ZN2nn3ldn7ConnectERKNS0_11NetworkInfoERKNS0_14SecurityConfigERKNS0_10UserConfigEiNS0_13ConnectOptionE", fail_res},
+        {"_ZN2nn3ldn14ConnectPrivateERKNS0_13NetworkConfigERKNS0_14SecurityConfigERKNS0_17SecurityParameterERKNS0_10UserConfigEiNS0_13ConnectOptionE", fail_res},
+        {"_ZN2nn3ldn10DisconnectEv", fail_res},
+        {"_ZN2nn3ldn19GetDisconnectReasonEv", ok},   /* none */
+        {"_ZN2nn3ldn14GetNetworkInfoEPNS0_11NetworkInfoE", fail_res},
+        {"_ZN2nn3ldn16GetNetworkConfigEPNS0_13NetworkConfigE", fail_res},
+        {"_ZN2nn3ldn20GetSecurityParameterEPNS0_17SecurityParameterE", fail_res},
+        {"_ZN2nn3ldn14GetIpv4AddressEPNS0_11Ipv4AddressEPNS0_10SubnetMaskE", fail_res},
         {"_ZN2nn3nfp10InitializeEv", ok},
         {"_ZN2nn3nfp8FinalizeEv", ok},
         {"_ZN2nn3nfp8GetStateEv", ok},
@@ -938,7 +935,6 @@ void *runtime_by3_override(const char *name) {
         {"_ZN2nn4time26StandardNetworkSystemClock3nowEv", network_clock_now},
         {"_ZN2nn3err21ReportMultimediaErrorENS_6ResultERKN5movie25MultimediaTelemetryReportE", nop},
         {"_ZN2nn3nsd24GetEnvironmentIdentifierEPNS0_21EnvironmentIdentifierE", environment_identifier},
-        {"_ZN2nn5prepo10InitializeEv", nop},
 #if defined(GAME_UNICORN)
         {"_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE", nop},
         {"_ZN2nn7account13PushOpenUsersEv", push_open_users},
@@ -1027,14 +1023,6 @@ void *runtime_by3_override(const char *name) {
         {"_ZN2nn4bcat27UnmountDeliveryCacheStorageEv", nop},
         {"_ZN2nn4bcat31EnumerateDeliveryCacheDirectoryEPiPNS0_13DirectoryNameEi", bcat_enumerate},
 #else
-#if defined(GAME_ALC) || defined(GAME_BY3) || defined(GAME_DREAD) || defined(GAME_EOW) || defined(GAME_XCX)
-#else
-#if defined(GAME_ACNH)
-        {"_ZN2nn5prepo28RequestImmediateTransmissionEv", ok},
-        {"_ZN2nn5prepo10PlayReport4SaveERKNS_7account3UidE", ok},
-        {"_ZN2nn5prepo10PlayReport4SaveEv", ok},
-#endif
-#endif
         {"_ZN2nn3hid18StartSixAxisSensorERKNS0_19SixAxisSensorHandleE", nop},
 #if defined(GAME_ALC)
         {"_ZN2nn2vi10InitializeEv", ok},

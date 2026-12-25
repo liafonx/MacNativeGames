@@ -3,7 +3,9 @@ from compression import zstd
 from hashlib import sha256
 import json
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -82,13 +84,39 @@ class Workspace(unittest.TestCase):
         self.assertTrue(stage.is_symlink())
 
     def test_translator_integrity_and_shared_sources(self):
-        translator = build.TRANSLATOR
-        self.assertTrue(translator.is_symlink())
-        self.assertEqual(inputs.sha(translator), inputs.EXPECTED['translator_sha256'])
-        self.assertEqual(inputs.sha(translator), translator.with_suffix('.sha256').read_text().split()[0])
+        self.assertTrue(build.TRANSLATOR.is_symlink())
+        build.check_translator(build.TRANSLATOR)
+        ledger = json.loads((GAME.parents[1] / 'tools/translator_changes.json').read_text())['translators']
+        self.assertEqual(inputs.EXPECTED['translator_code_sha256'],
+                         ledger['games/totk/prebuilt/macos-arm64/totk_xlate']['code_sha256'])
         for file in ('runtime/loader.c', 'runtime/settings_game.h', 'third_party/d2r/patch_nso.py',
                      'third_party/d2r_gfx/gfx/nvn/nvn_mtl.m', 'app/app_launcher.h'):
             self.assertEqual((GAME / file).resolve(strict=True), GAME.parents[1] / 'shared' / file)
+
+    @unittest.skipUnless(shutil.which('codesign'), 'requires macOS')
+    def test_a_translator_signed_again_is_the_same_translator(self):
+        """Every MNG Launcher signs it with its own time stamp and writes the new digest beside it: named by its file, no
+        release could build this game ("unverified translator", 1.3.0; #2628)."""
+        copy, digest = self.root / 'totk_xlate', self.root / 'totk_xlate.sha256'
+        shutil.copyfile(build.TRANSLATOR, copy)
+        subprocess.run(['codesign', '--force', '--sign', '-', '--identifier', 'org.example.release', copy], check=True,
+                       capture_output=True)
+        self.assertNotEqual(inputs.sha(copy), inputs.sha(build.TRANSLATOR))
+        digest.write_text(f'{inputs.sha(copy)}  {copy.name}\n')
+        build.check_translator(copy)
+        digest.write_text('0' * 64 + f'  {copy.name}\n')   # not the file its digest is of
+        with self.assertRaisesRegex(ValueError, 'unverified translator'):
+            build.check_translator(copy)
+        program = bytearray(copy.read_bytes())
+        program[0x8000] ^= 1                               # another program, its digest beside it
+        copy.write_bytes(program)
+        digest.write_text(f'{inputs.sha(copy)}  {copy.name}\n')
+        with self.assertRaisesRegex(ValueError, 'unverified translator'):
+            build.check_translator(copy)
+
+    def test_no_step_asks_for_the_translators_file(self):
+        for script in sorted((GAME / 'scripts').glob('*.py')):
+            self.assertNotIn("'translator_sha256'", script.read_text(), script.name)
 
     def test_bind_nro_products(self):
         key = sha256(b'module').hexdigest()
@@ -284,3 +312,97 @@ class Shaders(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             with self.assertRaisesRegex(ValueError, 'compute group'):
                 seed.request('probe', ('cs', ctl, bytes(16)), seed.answers_for({}), Path(temp) / 'code')
+
+
+class Seed(unittest.TestCase):
+    """prepare_shaders.prepare with stand-ins for the game and the translator: an update keeps the startup shaders while they
+    are what would be made, and makes them again from the first thing that is not the same."""
+    KEY = 'a' * 64
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name).resolve()
+        (self.work / 'build').mkdir()
+        self.out, self.made, self.broken = self.work / 'build/shader-seed', 0, False
+        answers = seed.answers_for({})
+        self.name = seed.variant(self.KEY, answers)
+        for what, stand_in in (('read_list', lambda: ({self.KEY: {self.name: answers}}, [('C', self.name + '_b', 't')])),
+                               ('inventory', lambda work, wanted: {self.KEY: ('ps', b'', b'')}),
+                               ('prepare_compaction', lambda *_: []), ('translate', self.translate)):
+            self.swap(seed, what, stand_in)
+
+    def swap(self, where, name, value):
+        patcher = patch.object(where, name, value)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def translate(self, batch, programs, root, tools, **_):
+        self.made += 1
+        if self.broken:
+            raise ValueError('translation failed')
+        rows = []
+        for key, group in batch:
+            for name in group:
+                (root / (name + '_b.metal')).write_text(f'// made {self.made}')
+                (root / (name + '_b.json')).write_text('{}')
+                rows.append(('S', name + '_b', '1'))
+            (root / (key + '.variants')).write_text('[]')
+        return rows
+
+    def shader(self):
+        return self.out / (self.name + '_b.metal')
+
+    def test_a_seed_stays_while_it_is_what_would_be_made(self):
+        seed.prepare(self.work, 2)
+        before = [(p.name, p.stat().st_ino, p.stat().st_ctime_ns) for p in sorted(self.out.iterdir())]
+        seed.prepare(self.work, 5)   # the number of workers is no part of it
+        self.assertEqual(self.made, 1)
+        self.assertEqual([(p.name, p.stat().st_ino, p.stat().st_ctime_ns) for p in sorted(self.out.iterdir())], before)
+
+    def test_whatever_it_is_made_from_makes_it_again(self):
+        listed = self.work / 'shader_list.tsv'
+        listed.write_text('another list')
+        script = self.work / 'shader_inventory.py'
+        script.write_text('# another way to read the programs')
+        changes = {'the translation chain': lambda: patch.object(seed, 'CHAIN', seed.CHAIN + '-next'),
+                   'the shader list': lambda: patch.object(seed, 'LIST', listed),
+                   'the translator': lambda: patch.dict(inputs.EXPECTED, translator_code_sha256='0' * 64),
+                   'the game': lambda: patch.dict(inputs.EXPECTED, romfs_sha256='0' * 64),
+                   'SPIRV-Cross': lambda: patch.object(seed, 'CROSS', '0' * 40),
+                   'a script that makes it': lambda: patch.object(shaders, '__file__', str(script))}
+        for what, change in changes.items():
+            with self.subTest(what):
+                seed.prepare(self.work, 1)
+                made = self.made
+                with change():
+                    seed.prepare(self.work, 1)
+                    self.assertEqual(self.made, made + 1)
+                    seed.prepare(self.work, 1)
+                    self.assertEqual(self.made, made + 1)
+
+    def test_a_damaged_seed_is_made_again(self):
+        for damage in (lambda: self.shader().write_text('// cut'), lambda: self.shader().unlink(),
+                       lambda: (self.out / 'seed-manifest.json').write_text('{')):
+            seed.prepare(self.work, 1)
+            damage()
+            made = self.made
+            seed.prepare(self.work, 1)
+            self.assertEqual(self.made, made + 1)
+            self.assertEqual(self.shader().read_text(), f'// made {self.made}')
+
+    def test_a_seed_of_an_older_build_does_not_say_what_it_is_made_from(self):
+        seed.prepare(self.work, 1)
+        manifest = json.loads((self.out / 'seed-manifest.json').read_text())
+        del manifest['made_from']
+        (self.out / 'seed-manifest.json').write_text(json.dumps(manifest))
+        seed.prepare(self.work, 1)
+        self.assertEqual(self.made, 2)
+
+    def test_one_that_cannot_be_made_leaves_the_last(self):
+        seed.prepare(self.work, 1)
+        self.broken = True
+        with patch.object(seed, 'CROSS', '0' * 40), self.assertRaisesRegex(ValueError, 'translation failed'):
+            seed.prepare(self.work, 1)
+        self.assertEqual(self.shader().read_text(), '// made 1')
+        self.assertEqual([p.name for p in (self.work / 'build').iterdir() if p.is_dir()], ['shader-seed'])

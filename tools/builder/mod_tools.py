@@ -14,7 +14,8 @@ games/oot/scripts for Ocarina of Time (version oot, 2026-12-04; SCRIPTS), each l
   (exefs/) is only marked: each .pchtxt's @nsobid (and an .ips named after a build id) compared on its first 32 hex
   digits with 1.4.3's main key in the repo's own table
   (third_party/d2r/patch_nso.py, under "added in TOTK 1.4.3"), the same comparison mod_exefs makes with a 16-byte id.
-- recheck: the load folder's manifest.tsv and .heap compared with what make_mod_manifest would write for the current app.
+- recheck: the load folder's manifest.tsv, .heap and .texture-pack compared with what make_mod_manifest would write for the
+  current app and the player's installed texture pack.
 - S5.5 C1: a mod made for another version. A family is a RomFS name with its Product.<n> replaced by Product.*; when the
   mod holds a family the app has, with other numbers and none of the app's, it is not valid (other_version, the versions
   named); when it holds the app's number too, the other ones are only noted (other_ignored). RULES stamps each stored
@@ -320,8 +321,10 @@ def validate(repo, app, version, mod_dir):
 
 
 def recheck(repo, app, version, load):
-    """True when the load folder's manifest.tsv, or the heap tables beside it (.heap), are no longer what
-    make_mod_manifest would write for this app: the app's output overlays they were made from changed with a build."""
+    """True when the load folder's manifest.tsv, or the tables beside it, are no longer what make_mod_manifest would write
+    for this app: the app's output overlays the heap tables (.heap) were made from changed with a build, the mods were
+    applied before the memory their fonts need was counted, or the player installed another texture pack than the one the
+    tables of .texture-pack were merged with."""
     manifest_tool, _ = tools(repo, version)
     written = Path(load) / 'manifest.tsv'
     if not written.is_file():
@@ -331,9 +334,12 @@ def recheck(repo, app, version, load):
         return True
     if not hasattr(manifest_tool, 'heap_tables_held'):
         return False
+    load, romfs = Path(load), _app_romfs(app, version)
     try:
-        want = manifest_tool.heap_tables(Path(load), Path(app), version, _app_romfs(app, version), found.heap) \
-            if found.heap else {}
-    except ValueError:
+        heap = manifest_tool.app_heap_table(Path(app), version)
+        fonts, _ = manifest_tool.font_growth(load, romfs, found, heap, version)
+        want = manifest_tool.heap_tables(load, Path(app), version, romfs, found, heap, fonts)
+        return want != manifest_tool.heap_tables_held(load) or \
+            manifest_tool.pack_tables_stale(load, found, manifest_tool.installed_pack(version), want, heap)
+    except (OSError, ValueError):
         return True                             # Apply says why
-    return want != manifest_tool.heap_tables_held(Path(load))

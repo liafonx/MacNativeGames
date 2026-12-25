@@ -68,8 +68,10 @@ A folder without `manifest.tsv` means "no mod". Files copied into the folder but
 used. In detail:
 
 - A **new path** that is not listed is treated as absent: the game cannot see the file.
-- A **replacement whose size or hash changed** without regenerating the manifest stops the start with
-  `RomFS overlay file missing or wrong size` or `RomFS overlay integrity mismatch`.
+- A **replacement whose size or hash changed** (or that is gone) without regenerating the manifest stops the start with
+  `RomFS overlay file missing or wrong size: <file> ...` or `RomFS overlay integrity mismatch: <file> ...`. macOS shows a
+  notice with that reason and what to do: click **Apply mods** again on the game's Mods page in MNG Launcher, make the
+  manifest again, or move the folder away to play without mods.
 - A path that exists in the game but is not listed is read from the game, so the copied file has no
   effect.
 
@@ -215,7 +217,7 @@ Then, at the very end, the build:
   need it). A mod whose files the game would all take from the app instead replaces nothing, and then the
   folder is left alone: see below;
 - writes `manifest.tsv` with `scripts/make_mod_manifest.py` against the app just built, so a path the app
-  replaces itself is left out (the heap table included: the 2K overlay carries the mod's heap sizes; the UI
+  replaces itself is left out (the heap table goes to the folder's `.heap`, see below; the UI
   archive is merged instead, which leaves the mod's own copy next to it as `<name>.mod-original` - the game
   ignores it), and a misspelt path stops the build at its last step - the app is already written by then - with
   the reason instead of stopping the game later.
@@ -235,7 +237,7 @@ manifest. The build warns when it starts and again right before the copy:
 ...
 .../mods/v143: replaced by The Second Quest 1.4.3/romfs and its manifest.tsv (--install-mod-romfs); what it held before is kept in .../mods/v143.backup-20261021-213000
 4/4 app: .../mods/v143 holds 5250 files from The Second Quest 1.4.3/romfs now (what it held before: .../mods/v143.backup-20261021-213000; delete that folder once you no longer need it)
-   left out (the app replaces it, and the 2K overlay already carries these heap sizes): System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs
+   the mod's heap table System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs goes to .heap/: the game loads it in place of the app's, as it is when no output overlay applies, and grown as the app grows it for each of the app's 13 output sizes
    .../mods/v143/manifest.tsv: 5229 files (4200 replaced, 1029 added)
 ```
 
@@ -332,8 +334,16 @@ open --env TOTK_TEXTURE_PACK=1 "/path/to/Tears of the Kingdom.app"
 The enabled pack loads its checked texture overlay and selects the 8 GB memory layout. An ordinary launch keeps stock
 textures, size tables and memory layout. The installer fits the size tables to the app's game version and preserves
 all installed canvas-heap increments. Reinstall to a new output folder after changing the pack, game version or canvas
-modes, then update the saved path. `TOTK_TEXTURE_PACK_DIR` overrides the path. A conflicting `TOTK_DRAM_8GB=0`, missing
-files or another mod replacing the same size table stops startup with a log message. This feature is for Mac TOTK.
+modes, then update the saved path. `TOTK_TEXTURE_PACK_DIR` overrides the path. A conflicting `TOTK_DRAM_8GB=0` or missing
+files stop the start, and a notice on the screen says why. This feature is for Mac TOTK.
+
+The pack works together with the mods in `mods/v143`. The game reads one resource size table, so when the mods bring one
+too, applying them (the Mods page's Apply mods, or `make_mod_manifest.py`) merges it with the pack's, each record at its
+larger size, into the folder's `.texture-pack`; the game reads that one while the pack is on, and the mods' own table while
+it is off. **Apply the mods again after installing another pack**: tables that were not merged with each other stop the
+start with a notice that says so. A texture that both replace is the mod's. Heap sizes are merged the same way: the pack
+always brings a heap table (`System/HeapSize/...HeapDef...`), and mods that need heap sizes of their own get the larger of
+the two for every heap.
 
 For the older workflow that merges texture files into the player's other mods:
 
@@ -818,16 +828,21 @@ needed, but another mod that replaces `Pack/Bootup.pack` cannot be used with it.
     tool writes the merged archive in the mod folder, keeps the mod's own copy next to it as
     `<name>.mod-original`, and the merged file replaces the build's overlay (#73). It refuses when the mod changed the
     members the build patches (the capture animations) rather than silently dropping one side;
-  - the **heap table** is folded in by the build: with `--mod` the 2K overlay is built on top of the mod's table;
+  - the **heap table** goes to the mod folder's `.heap`: the mod's table, and one grown for each of the app's output sizes,
+    which the game reads in place of the app's. `--mod` is not needed for it. Apply the mods again after another build of the
+    app: a table made for the old one stops the start with a notice that says so;
   - any other one (the game-over flow) is left to the app, with a line saying which file it left out.
-- `make_mod_manifest.py` handles all of them itself: the UI archive is merged as above, and any other mod file whose
-  path the app replaces is left out of the manifest (with a line saying so), because both overlays cannot be loaded. For
-  the heap table the line says whether the app's 2K overlay carries the mod's sizes (`already carries these heap sizes`,
-  which the build arranges with `--mod`) or says to build with `--mod`.
+- **Fonts** (`Font/Font*.bfarc.zs`) can need more memory than the game keeps for its interface: with the English fonts it
+  has 16 KB left, and a font archive with one more font in it, or fonts with more kerning, ended the game about a second after
+  its start. The manifest tool counts what the mod's fonts need and, when it is more than the game's own, writes a `.heap`
+  with a bigger `UI` heap. Fonts it cannot read are said; the mod is still written.
+- `make_mod_manifest.py` handles all of them itself: the UI archive is merged as above, heap sizes go to `.heap`, and any
+  other mod file whose path the app replaces is left out of the manifest (with a line saying so), because both overlays
+  cannot be loaded.
 - A mod manager (TKMM, or Ryujinx's `mods/contents/<title id>/<name>`) provides `exefs/` and `romfs/` in one folder:
   `--mod` takes that folder - its `exefs` patches are merged, and a manager's merged `.ips` may hold several mods'
   records in one file - and `--install-mod-romfs` has the build replace the version folder with its `romfs/` and
-  write the manifest itself (no `--exclude` needed: the manager's heap table and the app's 2K overlay are reconciled).
+  write the manifest itself (no `--exclude` needed: the manager's heap table goes to `.heap`).
   Re-merge in the manager and build again after every change: the game checks every file's hash
   at start. This is also how several mods with code patches are
   combined: merge them in the manager first, then build with `--mod <the manager's output folder>
@@ -844,8 +859,9 @@ needed, but another mod that replaces `Pack/Bootup.pack` cannot be used with it.
 
 ### When the start stops
 
-The game closes the window and writes one line to `~/Library/Logs/MacNativeGames/totk.log` instead of starting with data
-it cannot trust. The line above it names the file. The log is off by default: turn it on with
+The game closes the window instead of starting with data it cannot trust. macOS shows a notice with the reason and what to
+do about it, and `~/Library/Logs/MacNativeGames/exits.log` gets the same reason as one line. The whole log,
+`~/Library/Logs/MacNativeGames/totk.log`, is off by default: turn it on with
 `defaults write org.macnativegames.totk TOTK_DEBUG_LOG -bool YES` (`org.macnativegames.botw` for Breath of the Wild) and start
 the game again. The `grep` checks on this page need it too.
 
@@ -951,8 +967,9 @@ Mac 版王国之泪和旷野之息在一次完整核对之后为 mod 目录留�
 没有 `manifest.tsv` 就等于没有 mod。只把文件复制进目录但不写进清单，游戏不会使用：
 
 - 清单里没有的**新路径**会被当成不存在，游戏完全看不到这个文件。
-- 覆盖已有文件但大小或哈希变了、又没有重新生成清单，启动会直接报
-  `RomFS overlay file missing or wrong size` 或 `RomFS overlay integrity mismatch`。
+- 覆盖已有文件但大小或哈希变了（或者文件不见了）、又没有重新生成清单，启动会停下，报
+  `RomFS overlay file missing or wrong size: <文件> …` 或 `RomFS overlay integrity mismatch: <文件> …`。macOS 会弹出提示，
+  写明原因和做法：在 MNG Launcher 这个游戏的模组页再点一次**应用模组**，或者重新生成清单；不用模组就把文件夹移走。
 - 原版有这个路径、但清单里没列，游戏会读取原版文件，复制进去的文件看起来“没有效果”。
 
 ### 安装步骤
@@ -1068,7 +1085,7 @@ python3.14 build_app.py "/path/to/Tears of the Kingdom.xci" -k "/path/to/my-keys
   文件）不会删除，而是挪到旁边的 `<version>.backup-<日期>-<时间>`（游戏不读这个目录，不需要了自己删掉）。如果
   这个 mod 的文件最终一个都不会被游戏加载，那就什么都没替换，目录保持不动，见下文；
 - 用 `scripts/make_mod_manifest.py` 对着刚构建好的 App 生成 `manifest.tsv`，所以 App 自己替换的路径会被排除
-  （包括堆表：2K 覆盖文件已经带着 mod 的堆大小；UI 归档则是合并，模组原文件会以 `<name>.mod-original` 留在旁边，
+  （堆表写进模组文件夹的 `.heap`，见下文；UI 归档则是合并，模组原文件会以 `<name>.mod-original` 留在旁边，
   游戏不会读它）；路径大小写写错的会终止构建并给出原因，而不是等到启动时才停止。
 
 版本目录在完整副本就绪之前不会被动：构建先把 mod 的 `romfs/` 复制到它旁边的一个目录里、在那里写好清单，确认完整
@@ -1084,7 +1101,7 @@ App 自己会替换的文件），它其实什么都没替换——这时构建�
 ...
 .../mods/v143: replaced by The Second Quest 1.4.3/romfs and its manifest.tsv (--install-mod-romfs); what it held before is kept in .../mods/v143.backup-20261021-213000
 4/4 app: .../mods/v143 holds 5250 files from The Second Quest 1.4.3/romfs now (what it held before: .../mods/v143.backup-20261021-213000; delete that folder once you no longer need it)
-   left out (the app replaces it, and the 2K overlay already carries these heap sizes): System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs
+   the mod's heap table System/HeapSize/Product.Nin_NX_NVN.HeapDef.byml.zs goes to .heap/: the game loads it in place of the app's, as it is when no output overlay applies, and grown as the app grows it for each of the app's 13 output sizes
    .../mods/v143/manifest.tsv: 5229 files (4200 replaced, 1029 added)
 ```
 
@@ -1162,8 +1179,14 @@ open --env TOTK_TEXTURE_PACK=1 "/游戏路径/Tears of the Kingdom.app"
 
 启用时一起加载经过校验的材质、容量表和 8 GB 内存布局；普通启动保留原版资源与内存布局。
 安装工具按 App 的实际游戏版本生成容量表，并保留各档分辨率的堆增量。更新材质包、游戏版本或画布档位后，
-安装到新目录并修改路径文件。`TOTK_TEXTURE_PACK_DIR` 可覆盖路径；显式关闭 8 GB 布局、文件缺失或其他模组
-替换同一容量表时会停止启动并记录原因。此功能只用于 Mac 的王国之泪。
+安装到新目录并修改路径文件。`TOTK_TEXTURE_PACK_DIR` 可覆盖路径；显式关闭 8 GB 布局或文件缺失时会停止启动，
+并在屏幕上说明原因。此功能只用于 Mac 的王国之泪。
+
+材质包可以和 `mods/v143` 里的模组一起用。游戏只读一张资源容量表，所以模组也带这张表时，应用模组（模组页的“应用模组”，
+或 `make_mod_manifest.py`）会把它和材质包的合并，每一项取大的那个，写进模组文件夹的 `.texture-pack`；开着材质包时游戏读这张
+合并的表，不开时读模组自己的。**换了材质包之后要再应用一次模组**：两张表没有互相合并过时，游戏会停止启动，并在屏幕上说明。
+两边都改的贴图以模组的为准。堆大小也这样合并：材质包总带着自己的堆表（`System/HeapSize/…HeapDef…`），需要自己堆大小的模组
+和它一起用时，每一块堆取两边大的那个。
 
 下面是把材质与其他模组合并的旧用法：
 
@@ -1546,15 +1569,18 @@ python3 games/totk/scripts/make_botw_button_icons.py "$HOME/Library/Application 
   - **UI 归档**是**合并**的：翻译模组的归档保留自己的贴图，同时接受构建对快捷菜单的改动——工具把合并后的归档写进模组
     目录，模组原文件保留为旁边的 `<name>.mod-original`，合并后的文件取代构建的覆盖层（#73）。如果模组改动了构建也会
     修改的成员（那些 capture 动画），工具会拒绝，而不是悄悄丢掉一侧；
-  - **堆表**由构建叠加：带 `--mod` 时 2K 覆盖文件是在模组那份堆表之上生成的；
+  - **堆表**写进模组文件夹的 `.heap`：模组那份，再按 App 的每一种输出尺寸各放大一份，游戏用它们代替 App 自己的，不需要
+    `--mod`。App 重新打包之后要再应用一次模组：给旧 App 做的堆表会让游戏停止启动，并在屏幕上说明；
   - 其余路径（比如 game-over 流程）留给 App，并打印说明排除了哪个文件。
-- 这些文件由 `make_mod_manifest.py` 自己处理：UI 归档按上面的方式合并，其它与 App 自身替换项相同的模组文件不会写进
-  清单（并打印一行说明），因为两份覆盖无法同时加载。堆表那一行说明 App 是否已经带着这些堆大小，
-  否则提示用 `--mod` 重新构建。
+- **字体**（`Font/Font*.bfarc.zs`）要的内存可能比游戏留给界面的多：用英文字体时游戏只剩 16 KB，字体归档里多一个字体，或者字体
+  带的字距更多，游戏就会在启动约一秒后结束。清单工具会算出模组的字体要多少内存，比游戏自己的多时，就写一份 `UI` 堆更大的
+  `.heap`。读不懂的字体会打印说明，模组照样写好。
+- 这些文件由 `make_mod_manifest.py` 自己处理：UI 归档按上面的方式合并，堆大小写进 `.heap`，其它与 App 自身替换项相同的模组
+  文件不会写进清单（并打印一行说明），因为两份覆盖无法同时加载。
 - 模组管理器（TKMM，或 Ryujinx 的 `mods/contents/<title id>/<name>`）给出的是同一个文件夹里的 `exefs/` 和 `romfs/`：
   把这个文件夹交给 `--mod`（里面的 `exefs` 补丁会合并，管理器合并出来的 `.ips` 可能一个文件里装着好几个模组的记录），
   再加上 `--install-mod-romfs` 让构建把对应版本的 mods 目录整个换成它的 `romfs/` 并生成清单（不需要再手动
-  `--exclude`：管理器的堆表和 App 的 2K 覆盖文件会自动协调）。每次在管理器里重新合并后都要重新构建，因为游戏启动时会逐个校验文件哈希。多个带代码
+  `--exclude`：管理器的堆表会写进 `.heap`）。每次在管理器里重新合并后都要重新构建，因为游戏启动时会逐个校验文件哈希。多个带代码
   补丁的 mod 也是这样合的：先在管理器里合并，再用 `--mod <管理器的输出文件夹> --install-mod-romfs` 构建；两个补丁文件改到同一批字节
   时构建会拒绝，并同时报出这两个文件。
 - [Graft](https://github.com/nickpetrovic/graft)（nickpetrovic 做的社区模组管理器，MIT，要从源码编译）是给这些 Mac App
@@ -1566,7 +1592,7 @@ python3 games/totk/scripts/make_botw_button_icons.py "$HOME/Library/Application 
 
 ### 启动停止时
 
-游戏会关掉窗口，并在 `~/Library/Logs/MacNativeGames/totk.log` 写下最后一行原因，它上面一行就是出问题的文件。日志默认关闭：先用 `defaults write org.macnativegames.totk TOTK_DEBUG_LOG -bool YES`（旷野之息是 `org.macnativegames.botw`）打开，再启动一次。本页的 `grep` 检查也需要先打开日志。
+游戏会关掉窗口。macOS 会弹出提示，写明原因和做法，`~/Library/Logs/MacNativeGames/exits.log` 里也有同样的一行原因。完整日志 `~/Library/Logs/MacNativeGames/totk.log` 默认关闭：先用 `defaults write org.macnativegames.totk TOTK_DEBUG_LOG -bool YES`（旷野之息是 `org.macnativegames.botw`）打开，再启动一次。本页的 `grep` 检查也需要先打开日志。
 
 - `two overlays replace the same file`：清单里列了 App 自己也会替换的路径——通常是手工写的清单或别的工具写的清单（UI 归档
   的情况会改成合并而不是排除），
