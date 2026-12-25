@@ -42,13 +42,16 @@ METAL_FLAGS = [*BASE_METAL_FLAGS, "-fpreserve-invariance", "-fwrapv"]
 # a changed translation must be investigated before it receives the workaround.
 SIZE_POLICY = REPO/'games/totk/third_party/d2r_gfx/gfx/nvn/oot_mesh_size.h'
 SIZE_SOURCE = re.search(r'#define OOT_MESH_SIZE_SOURCE_SHA256 "([0-9a-f]{64})"', SIZE_POLICY.read_text())[1]
+NOWRAP_SOURCE = re.search(r'#define OOT_MESH_NOWRAP_SOURCE_SHA256 "([0-9a-f]{64})"', SIZE_POLICY.read_text())[1]
 SIZE_MACOS_MAJOR = int(re.search(r'#define OOT_MESH_SIZE_MACOS_MAJOR (\d+)', SIZE_POLICY.read_text())[1])
 HOST_MACOS_MAJOR = int(platform.mac_ver()[0].split('.')[0] or 0)
 
 
 def optimization_flags(source_sha):
-    return ['-Os'] if (
-        HOST_MACOS_MAJOR == SIZE_MACOS_MAJOR and source_sha == SIZE_SOURCE) else []
+    """What this source is compiled with after METAL_FLAGS (the last option of a pair counts)."""
+    if HOST_MACOS_MAJOR != SIZE_MACOS_MAJOR:
+        return []
+    return ['-Os'] if source_sha == SIZE_SOURCE else ['-fno-wrapv'] if source_sha == NOWRAP_SOURCE else []
 
 
 @functools.lru_cache(maxsize=1)
@@ -66,7 +69,7 @@ def mac_sdk_root():
 
 
 def source_sdk_root(source_sha):
-    return mac_sdk_root() if optimization_flags(source_sha) else ''
+    return mac_sdk_root() if '-Os' in optimization_flags(source_sha) else ''
 
 
 def digest(path):

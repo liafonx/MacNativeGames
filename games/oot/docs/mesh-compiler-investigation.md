@@ -105,6 +105,27 @@ This single-source Mac policy has been tested on M1 Max; other Mac GPUs have
 not been exercised. It does not alter source semantics, reduce resolution,
 enable fast math, suppress failures, or omit a draw.
 
+## The text of chain oot-native-v30
+
+The translator of chain `oot-native-v30-voteu-lmem` writes this mesh shader anew
+(56,290 bytes, SHA-256
+`de323692efbcf7466b2d0537a66afd824ca4f4df616b3e071e81f21d2c2a1552`), and the size
+workaround does not carry over. Pipelines of variant 4 on an M1 Pro with macOS
+27.2.1, each from a library of its own:
+
+| Library of the mesh shader | Pipeline result |
+|---|---|
+| the build's options | compiler crash |
+| `-Os`, `-O1`, `-O2` or `-O3`, with and without the macOS SDK | compiler crash |
+| `-Os` with `-std=metal3.2` or `metal4.0`, no loop unrolling, no vectorizer | compiler crash |
+| `-O0` | success |
+| the build's options with `-fno-wrapv` after them, with and without the SDK | success, repeated |
+| compiled from its source by the runtime (`MTLCompileOptions`) | success |
+
+`-fwrapv` only defines what a signed overflow gives, and the runtime's own
+compiles never have it. The library builder leaves it out for this one source on
+macOS 27.
+
 ## Separate issue: runtime GPU hang
 
 Earlier castle-river gameplay failures reported

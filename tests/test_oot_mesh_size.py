@@ -29,6 +29,16 @@ class OfflineOptions(unittest.TestCase):
             with mock.patch.object(libs, 'HOST_MACOS_MAJOR', major):
                 self.assertEqual(libs.optimization_flags(libs.SIZE_SOURCE), [])
 
+    def test_one_source_is_built_without_wrapv(self):
+        self.assertNotEqual(libs.NOWRAP_SOURCE, libs.SIZE_SOURCE)
+        self.assertIn('-fwrapv', libs.METAL_FLAGS)
+        with mock.patch.object(libs, 'HOST_MACOS_MAJOR', 27):
+            self.assertEqual(libs.optimization_flags(libs.NOWRAP_SOURCE), ['-fno-wrapv'])
+            self.assertEqual(libs.source_sdk_root(libs.NOWRAP_SOURCE), '')   # only -Os needs the SDK's environment
+        for major in (26, 28, 0):
+            with mock.patch.object(libs, 'HOST_MACOS_MAJOR', major):
+                self.assertEqual(libs.optimization_flags(libs.NOWRAP_SOURCE), [])
+
     def test_changed_policy_rebuilds_one_library_and_then_reuses_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); cache = root/'seed'; cache.mkdir(); out = root/'libs'

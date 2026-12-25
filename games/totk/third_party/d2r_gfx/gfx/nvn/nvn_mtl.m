@@ -3828,8 +3828,8 @@ static void gpu_tag_done(uint64_t f, double g0, double g1) {
 /* The commit records for mtl_gpu_cost_ms (gpu_cost.h), where GPU_COST_RECORDS is 1; elsewhere these do nothing.
    gpu_crec_begin goes with gpu_tag_begin and returns the commit's sequence number. gpu_crec_commit stamps the commit just
    before the Metal commit, after the waits between the tag and the commit (the encode stage's rs_sync of an early split),
-   so a CPU wait while the GPU is idle stays out of the frame's cost. gpu_crec_done stores the GPU end with gpu_tag_done's
-   rule for a usable time and runs before gpu_tag_done: the reader waits for the frame's pending count to reach 0. */
+   so a CPU wait while the GPU is idle stays out of the frame's cost. gpu_crec_done stores the GPU end (gpu_cost_end) and
+   runs before gpu_tag_done: the reader waits for the frame's pending count to reach 0. */
 static inline uint64_t gpu_crec_begin(uint64_t f) {
 #if GPU_COST_RECORDS
     uint64_t s = atomic_fetch_add(&g_cseq, 1); unsigned r = s % CRING, k = f % GRING;
@@ -3851,7 +3851,7 @@ static inline void gpu_crec_commit(uint64_t seq) {
 }
 static inline void gpu_crec_done(uint64_t seq, double g0, double g1) {
 #if GPU_COST_RECORDS
-    unsigned r = seq % CRING; if (seq && g1 - g0 > 0 && g0 > 0 && atomic_load(&g_crec[r].seq) == seq) atomic_store(&g_crec[r].end, (uint64_t)(g1 * 1e9));
+    unsigned r = seq % CRING; if (seq && atomic_load(&g_crec[r].seq) == seq) atomic_store(&g_crec[r].end, gpu_cost_end(g0, g1));
 #else
     (void)seq; (void)g0; (void)g1;
 #endif
@@ -3895,8 +3895,8 @@ double mtl_gpu_busy_ms_newest(uint64_t *frame) {
     return -1;
 }
 #if GPU_COST_RECORDS
-/* Walk frame f's commit records (ring slot k) in commit order with gpu_cost_step; 0 when a record is gone or has no usable
-   time. On return *e is the end of the frame's GPU work. */
+/* Walk frame f's commit records (ring slot k) in commit order with gpu_cost_step; 0 when a record is gone or not finished.
+   On return *e is the end of the frame's GPU work. */
 static int gpu_crec_walk(uint64_t f, unsigned k, uint64_t *e, uint64_t *ns) {
     uint64_t s0 = atomic_load(&g_gpu_s0[k]), s1 = atomic_load(&g_gpu_s1[k]);
     if (atomic_load(&g_crec_f[k]) != f || !s0 || s1 < s0 || s1 - s0 >= CRING) return 0;
@@ -3910,8 +3910,7 @@ static int gpu_crec_walk(uint64_t f, unsigned k, uint64_t *e, uint64_t *ns) {
     }
     return 1;
 }
-/* Frame f's GPU cost in ms (gpu_cost.h), or -1 when f or f - 1 is not finished, or a record of either is gone or has no
-   usable time. At the play picture the GPU trails the game by about 1.5 frames and idles about 2 ms inside each frame
+/* Frame f's GPU cost in ms (gpu_cost.h), or -1 when f or f - 1 is not finished, or a record of either is gone. At the play picture the GPU trails the game by about 1.5 frames and idles about 2 ms inside each frame
    between commits; the busy time leaves that out, so the controller took levels whose frames ran 17-18 ms (55-57 fps at a
    16.7 ms target). */
 double mtl_gpu_cost_ms(uint64_t f) {

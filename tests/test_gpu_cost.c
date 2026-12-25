@@ -36,6 +36,13 @@ int main(void) {
     const uint64_t inside[][2] = {{50, 90}};
     CHECK(cost(100, inside, 1) == 0, "inside the previous frame: %llu", (unsigned long long)cost(100, inside, 1));
 
+    /* a commit without GPU work has no time span; it is finished and costs nothing, and the commits around it still count */
+    const uint64_t none = gpu_cost_end(0, 0);
+    CHECK(none && gpu_cost_end(2, 2) == none && gpu_cost_end(1, 2) == 2000000000ull, "ends: %llu", (unsigned long long)none);
+    CHECK(gpu_cost_end(0, 2) == 2000000000ull, "a missing start keeps the end");
+    const uint64_t empty[][2] = {{10, 105}, {106, none}, {107, 118}};
+    CHECK(cost(100, empty, 3) == 16, "an empty commit: %llu", (unsigned long long)cost(100, empty, 3));
+
     if (fails) return 1;
     puts("test_gpu_cost: ok");
     return 0;
