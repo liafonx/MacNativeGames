@@ -70,13 +70,15 @@ int main(int argc, char **argv) {
 
 SAVED_HARNESS = r'''
 #include <stdio.h>
+#include <stdlib.h>
+enum { SETTINGS_OOT_SCREEN = 10 };
 static int stored, have;
 static int settings_read_int(const char *name, int *value) { (void)name; if (!have) return 0; *value = stored; return 1; }
 %(function)s
 int main(void) {
     have = 0; printf("none=%%d", settings_oot_canvas_saved());
     have = 1;
-    for (stored = -1; stored <= 10; stored++) printf(" %%d=%%d", stored, settings_oot_canvas_saved());
+    for (stored = -1; stored <= 11; stored++) printf(" %%d=%%d", stored, settings_oot_canvas_saved());
     puts("");
     return 0;
 }
@@ -173,7 +175,7 @@ class ResolutionRow(Compiled):
         self.settings = SETTINGS.read_text(encoding='utf-8')
         row = function(self.settings, 'settings_oot_output_row')
         self.labels = re.findall(r'settings_text\("([^"]+)","([^"]+)"\)', row)[1:]      # the first pair is the row's title
-        self.offered = [int(n) for n in re.findall(r'@(\d+)', re.search(r'@\[(@\d+(?:,@\d+)*)\]', row).group(1))]
+        self.offered = [int(n) for n in re.findall(r'@(\d+)', re.search(r'@\[(@\d+(?:,@\d+)*),@\(SETTINGS_OOT_SCREEN\)\]', row).group(1))]
         entries = re.search(r'runtime_oot_canvas_set\(int index, int live\) \{\s*static const struct \{[^}]*\} list\[\] = \{(.*?)\};',
                             self.patches, re.S).group(1)
         self.canvases = [(int(w), int(h), float(s.rstrip('f'))) for w, h, s in re.findall(r'\{(\d+),(\d+),([0-9.]+f?)\}', entries)]
@@ -182,7 +184,8 @@ class ResolutionRow(Compiled):
 
     def test_the_row_offers_both_4k_choices(self):
         self.assertEqual(self.offered, [0, 1, 2, 3, 4, 5, 6, 7])
-        self.assertEqual(len(self.labels), len(self.offered))
+        self.assertEqual(len(self.labels), len(self.offered) + 1)       # and the screen's size, last
+        self.assertEqual(self.labels[8], ('屏幕大小（%u×%u，3D 大小自动）', 'Screen size (%u×%u, automatic 3D size)'))
         self.assertEqual(self.labels[6], ('4K（2K 放大）', '4K (from 2K)'))
         self.assertEqual(self.labels[7], ('4K（3840×2160 原生）', '4K (3840×2160 native)'))
         self.assertEqual(self.canvases[6][:2], (3840, 2160))
@@ -201,8 +204,8 @@ class ResolutionRow(Compiled):
         for index in self.offered:
             self.assertEqual(self.windows[index], self.canvases[index][:2], index)
 
-    def saved(self, text):
-        done = self.run_program(self.build('saved', SAVED_HARNESS % {'function': text}))
+    def saved(self, text, env=None):
+        done = self.run_program(self.build('saved', SAVED_HARNESS % {'function': text}), env=env)
         self.assertEqual(done.returncode, 0, done.stderr)
         return dict(pair.split('=') for pair in done.stdout.split())
 
@@ -213,8 +216,13 @@ class ResolutionRow(Compiled):
         for index in self.offered:
             self.assertEqual(got[str(index)], str(index), index)
         self.assertEqual(got['8'], '0')                          # the old number of "720p from 480p"
-        for other in ('-1', '9', '10'):
+        self.assertEqual(got['10'], '10')                        # the screen's size
+        for other in ('-1', '9', '11'):
             self.assertEqual(got[other], '1', other)
+        # OOT_CANVAS: another default; a saved choice wins
+        start = self.saved(text, {'OOT_CANVAS': '10'})
+        self.assertEqual((start['none'], start['3']), ('10', '3'))
+        self.assertEqual(self.saved(text, {'OOT_CANVAS': '9'})['none'], '1')
         # the check sees the change: with the range before 2026-11-18 both 4K choices fell back to the default
         before = self.saved(text.replace('v<=7', 'v<6'))
         self.assertEqual((before['6'], before['7']), ('1', '1'))

@@ -22,6 +22,7 @@ C_TESTS = \
 	totk_patch_layout \
 	totk_ui_heap \
 	drs_levels \
+	oot_drs \
 	fs_path \
 	feedback_settings \
 	haptics_synth \

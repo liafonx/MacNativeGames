@@ -4057,7 +4057,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     } else atomic_store(&g_nvn_ns, 0);
     g_acq_wait_ns = g_pq_wait_ns = 0;
     PSTEP(PS_STATS);
-#ifdef GAME_TOTK2   /* the frame's GPU cost: the busy time leaves out the idle between commits of a queued frame (nvn_mtl.m mtl_gpu_cost_ms) */
+#if GPU_COST_RECORDS   /* the frame's GPU cost: the busy time leaves out the idle between commits of a queued frame (nvn_mtl.m mtl_gpu_cost_ms) */
     if (dm_drs_gpu_note) { double g = mtl_gpu_cost_ms_newest(NULL); if (g > 0) dm_drs_gpu_note(g); }
 #else
     if (dm_drs_gpu_note) { double g = mtl_gpu_busy_ms_newest(NULL); if (g > 0) dm_drs_gpu_note(g); }   // the newest finished frame: the 8-frame-late read below lags too much to steer on
@@ -4065,7 +4065,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     if (f >= 8) { double g = mtl_gpu_ms(f - 8); if (g >= 0) { tpush(3, g);
             if (dm_drop_active && dm_drop_active() == 1) { double gb = g; uint64_t a0, a1; if (mtl_gpu_span(f - 8, &a0, &a1) && a1 > a0 && (a1 - a0) / 1e6 < gb) gb = (a1 - a0) / 1e6; if (gb > 0) dm_drop_gpu(f - 8, gb); }   // busy time: buffers overlap (mtl_gpu_busy_ms_newest)
             trow(f - 8, "@gpu_ms", g); g_hr[g_hn++ % HRN] = g;
-#ifdef GAME_TOTK2
+#if GPU_COST_RECORDS
             if (frame_rec()) { double c = mtl_gpu_cost_ms(f - 8); if (c > 0) trow(f - 8, "@gpu_cost_ms", c); }   // the dynamic resolution steers on this (on the busy time where it is not known)
 #endif
             }   // GPU 时间滞后 8 帧取（已完成） | GPU time is taken 8 frames late (already completed)

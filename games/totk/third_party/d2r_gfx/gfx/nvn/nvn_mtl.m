@@ -3657,11 +3657,11 @@ static uint64_t g_up_total_ns;   // 上传累计耗时（与逐帧 @upload_ms �
 // ---------- Per-frame GPU time aggregation ----------
 #define GRING 1024
 static struct { _Atomic uint64_t frame, ns, t0, t1; _Atomic int pending; } g_gpu[GRING];   // t0 / t1：该帧最早 GPUStart / 最晚 GPUEnd（mach 绝对时间 ns） | t0 / t1: the frame's earliest GPUStart / latest GPUEnd (mach absolute time, ns)
-#ifdef GAME_TOTK2
+#if GPU_COST_RECORDS   // nvn_obj.h
 #include "gpu_cost.h"
-/* Tears of the Kingdom NS2's dynamic resolution (runtime/tk2_drs.h) steers on each frame's GPU cost (gpu_cost.h,
-   mtl_gpu_cost_ms): one record per commit, in commit order; a frame's records lie between its first and last sequence
-   number (g_gpu_s0 / g_gpu_s1). */
+/* The dynamic resolution of Tears of the Kingdom NS2 (runtime/tk2_drs.h) and of Ocarina of Time on the Mac
+   (games/oot/runtime/oot_drs.h) steers on each frame's GPU cost (gpu_cost.h, mtl_gpu_cost_ms): one record per commit, in
+   commit order; a frame's records lie between its first and last sequence number (g_gpu_s0 / g_gpu_s1). */
 #define CRING 8192
 static struct { _Atomic uint64_t seq, frame, commit, end; } g_crec[CRING];   // commit: CPU clock at commit; end: GPUEnd (mach ns)
 static _Atomic uint64_t g_cseq = 1, g_crec_f[GRING], g_gpu_s0[GRING], g_gpu_s1[GRING];   // g_crec_f: the frame whose first / last sequence number a slot holds
@@ -3825,13 +3825,13 @@ static void gpu_tag_done(uint64_t f, double g0, double g1) {
     }
     atomic_fetch_sub(&g_gpu[k].pending, 1);
 }
-/* Tears of the Kingdom NS2's commit records for mtl_gpu_cost_ms (gpu_cost.h); elsewhere these do nothing.
+/* The commit records for mtl_gpu_cost_ms (gpu_cost.h), where GPU_COST_RECORDS is 1; elsewhere these do nothing.
    gpu_crec_begin goes with gpu_tag_begin and returns the commit's sequence number. gpu_crec_commit stamps the commit just
    before the Metal commit, after the waits between the tag and the commit (the encode stage's rs_sync of an early split),
    so a CPU wait while the GPU is idle stays out of the frame's cost. gpu_crec_done stores the GPU end with gpu_tag_done's
    rule for a usable time and runs before gpu_tag_done: the reader waits for the frame's pending count to reach 0. */
 static inline uint64_t gpu_crec_begin(uint64_t f) {
-#ifdef GAME_TOTK2
+#if GPU_COST_RECORDS
     uint64_t s = atomic_fetch_add(&g_cseq, 1); unsigned r = s % CRING, k = f % GRING;
     atomic_store(&g_crec[r].seq, 0); atomic_store(&g_crec[r].frame, f); atomic_store(&g_crec[r].end, 0);
     atomic_store(&g_crec[r].commit, clock_gettime_nsec_np(CLOCK_UPTIME_RAW)); atomic_store(&g_crec[r].seq, s);
@@ -3843,14 +3843,14 @@ static inline uint64_t gpu_crec_begin(uint64_t f) {
 #endif
 }
 static inline void gpu_crec_commit(uint64_t seq) {
-#ifdef GAME_TOTK2
+#if GPU_COST_RECORDS
     unsigned r = seq % CRING; if (seq && atomic_load(&g_crec[r].seq) == seq) atomic_store(&g_crec[r].commit, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
 #else
     (void)seq;
 #endif
 }
 static inline void gpu_crec_done(uint64_t seq, double g0, double g1) {
-#ifdef GAME_TOTK2
+#if GPU_COST_RECORDS
     unsigned r = seq % CRING; if (seq && g1 - g0 > 0 && g0 > 0 && atomic_load(&g_crec[r].seq) == seq) atomic_store(&g_crec[r].end, (uint64_t)(g1 * 1e9));
 #else
     (void)seq; (void)g0; (void)g1;
@@ -3894,7 +3894,7 @@ double mtl_gpu_busy_ms_newest(uint64_t *frame) {
     }
     return -1;
 }
-#ifdef GAME_TOTK2
+#if GPU_COST_RECORDS
 /* Walk frame f's commit records (ring slot k) in commit order with gpu_cost_step; 0 when a record is gone or has no usable
    time. On return *e is the end of the frame's GPU work. */
 static int gpu_crec_walk(uint64_t f, unsigned k, uint64_t *e, uint64_t *ns) {
