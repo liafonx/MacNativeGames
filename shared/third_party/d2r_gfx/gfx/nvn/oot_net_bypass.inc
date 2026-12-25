@@ -12,22 +12,25 @@
      fragment            writes T, the tonemapped picture, in a 1536x864 texture (NVN format 0x3f); its viewport is the
                          rendered region, which the game's dynamic resolution moves (1536x864 at first, about 683x384 in
                          the settled village)
-     compute  f8965bff   T -> 384x216 (0x14), plus two storage buffers it writes          kept: other readers unknown
+     compute  f8965bff   T -> 384x216 (0x14), plus two storage buffers it writes          skipped
      compute  d17eefaf   384x216 + a resident 192x128 table -> B (0x25)                    skipped
      compute  a335c1db   B, T (texture slot 3) -> C (0x40, image slot 2)                   skipped
      compute  network    C -> O, the 2048x1152 canvas (0x3f); fa3033d0 at full resolution, d99fbeeb at the low one;
                          1.44-1.47 ms a frame either way                                    replaced: MetalFX T -> O
      fragment            the HUD, drawn onto O
    The network is recognised by what it reads (the first dispatch after a335c1db, in the same frame, that samples C),
-   not by its key, so every resolution variant is covered. B and C are read by nothing else in the frame.
+   not by its key, so every resolution variant is covered. B and C are read by nothing else in the frame. Of what f8965bff
+   writes, d17eefaf reads the texture and one buffer, and no other draw or dispatch reads any of it (every binding of
+   every draw and dispatch checked against the three ranges in the village); the other buffer holds 16 bytes.
 
-   Safety: d17eefaf and a335c1db are skipped only in frames that start with a scaler ready and T's rendered region known,
+   Safety: f8965bff, d17eefaf and a335c1db are skipped only in frames that start with a scaler ready and T's rendered region known,
    so the network never runs on a stale C unless the MetalFX encode itself fails (logged; bypass waits until ready again).
    MetalFX writes O directly when O's usage allows it; otherwise into its own texture, copied to O when the formats match.
    Neither possible: the game's network stays (logged once). */
+#define NB_TILE_KEY "f8965bffbdf51d78"
 #define NB_PREP_KEY "d17eefaff4f0bc23"
 #define NB_MIX_KEY "a335c1db6270c355"
-enum { NB_T_SLOT = 3, NB_C_SLOT = 2, NB_DIRECT_TRIES = 30, NB_VP = 8 };
+enum { NB_T_SLOT = 3, NB_C_SLOT = 2, NB_DIRECT_TRIES = 30, NB_VP = 8, NB_WAIT_POLLS = 50 };   // NB_WAIT_POLLS: 1 ms polls, see netbp_dispatch
 static _Atomic int g_nb_on = -1;
 static int g_nb_ready, g_nb_own, g_nb_tries, g_nb_gave_up;   // replay thread only
 static uint64_t g_nb_skip_frame = ~0ull, g_nb_mix_frame = ~0ull, g_nb_c_serial, g_nb_done, g_nb_fail, g_nb_novp;
@@ -200,7 +203,8 @@ static int netbp_dispatch(NvShader *cs) {
     if (!scale_on && !copy_on) { g_nb_ready = g_nb_ready_copy = 0; return 0; }
     if (!scale_on && g_nb_ready && !g_nb_ready_copy) g_nb_ready = 0;   // a scaler was ready, MetalFX is off now
     uint64_t f = atomic_load(&g_cur_frame);
-    if (!strncmp(cs->key, NB_PREP_KEY, 16)) { if (g_nb_ready_copy && !netbp_copy_on()) g_nb_ready = g_nb_ready_copy = 0;   // net_copy turned off: the network runs again from this frame
+    if (!strncmp(cs->key, NB_PREP_KEY, 16) && g_nb_skip_frame == f) return 1;   // its input was skipped in this frame
+    if (!strncmp(cs->key, NB_TILE_KEY, 16) || !strncmp(cs->key, NB_PREP_KEY, 16)) { if (g_nb_ready_copy && !netbp_copy_on()) g_nb_ready = g_nb_ready_copy = 0;   // net_copy turned off: the network runs again from this frame
         if (g_nb_ready) { g_nb_skip_frame = f; return 1; } return 0; }
     if (!strncmp(cs->key, NB_MIX_KEY, 16)) {
         int tt = netbp_tid(NB_T_SLOT, 0), tc = netbp_tid(NB_C_SLOT, 1);
@@ -241,6 +245,9 @@ static int netbp_dispatch(NvShader *cs) {
     }
     rp_end(); blit_close(); rs_sync();   // MetalFX encodes on the command buffer itself
     pt_mark(g_cb, 'X', nil);
+    // T has the 3D's size, so a new 3D size (oot_drs.h) needs its own scaler: 2-3 ms on the background queue. Wait for it, because this frame's
+    // C was not made: without a scaler the network would show the picture of an older frame.
+    for (int i = 0; i < NB_WAIT_POLLS && !mfxup_prepare(MFXUP_DOCKED, t, g_nb_own ? nil : o, o.width, o.height, MFXUP_PERCEPTUAL); i++) usleep(1000);
     id<MTLTexture> w = mfxup_encode_ex(MFXUP_DOCKED, g_cb, t, cw, ch, g_nb_own ? nil : o, o.width, o.height, MFXUP_PERCEPTUAL);
     if (w && g_nb_own) {
         if (w.pixelFormat != o.pixelFormat) { MLOG("【红】[net-bypass] MetalFX's own texture is format %lu, O is %lu: no copy; the game's network stays", (unsigned long)w.pixelFormat, (unsigned long)o.pixelFormat); g_nb_gave_up = 1; w = nil; }
