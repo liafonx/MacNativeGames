@@ -457,10 +457,11 @@ static void oot_canvas_relayout(void) {
 /* 10, "Screen size": the canvas is the largest 16:9 size of the main display's native mode, 16k x 9k with k a multiple of 8
    (3456x1944 on a 3456x2234 panel; Tears of the Kingdom NS2's rule, games/totk/runtime/tk2_canvas.h), at most the window
    textures' 3840x2160. Its 3D has no fixed size: it follows the GPU time (oot_drs.h) and MetalFX fills the canvas. The time a
-   frame may take is the frame lock's, or 60 fps's without one; TOTK_DRS_TARGET_MS=<5..100> sets another. */
+   frame may take is the frame lock's, or 60 fps's without one; TOTK_DRS_TARGET_MS=<5..100> sets another.
+   12 is that canvas with the 3D at the same size, 11 the same at 2880x1620: nothing is upscaled. */
 #include "native_screen.h"
 #include "oot_drs.h"
-enum { OOT_CANVAS_SCREEN = 10 };
+enum { OOT_CANVAS_SCREEN = 10, OOT_CANVAS_SCREEN_NATIVE = 12 };
 static unsigned oot_screen_k;
 static void oot_screen_decide(void) {
     unsigned pw, ph, k; native_screen_pixels(&pw, &ph);
@@ -504,18 +505,18 @@ static void oot_drs_start(unsigned canvas_h) {   /* after runtime_oot_scale_set,
     fprintf(stderr, "[oot] the 3D size follows the GPU time: %d to 100 %% of the canvas\n", 100 * d.smallest / OOT_DRS_FULL);
 }
 void runtime_oot_canvas_set(int index, int live) {
-    static const struct { unsigned w, h; float scale; } list[] = {{1280,720,0.6667f},{1280,720,1},{1920,1080,0.6667f},{1920,1080,1},{2560,1440,0.75f},{2560,1440,1},{3840,2160,0.6667f},{3840,2160,1},{1280,720,0.6667f},{0,0,0}};
-    const int screen = index == OOT_CANVAS_SCREEN;
+    static const struct { unsigned w, h; float scale; } list[] = {{1280,720,0.6667f},{1280,720,1},{1920,1080,0.6667f},{1920,1080,1},{2560,1440,0.75f},{2560,1440,1},{3840,2160,0.6667f},{3840,2160,1},{1280,720,0.6667f},{0,0,0},{0,0,0},{2880,1620,1},{0,0,1}};
+    const int follow = index == OOT_CANVAS_SCREEN, screen = follow || index == OOT_CANVAS_SCREEN_NATIVE;
     if (!screen && (index < 0 || index >= (int)(sizeof list / sizeof *list))) return;
     if (atomic_load(&oot_vr_canvas)) { fprintf(stderr, "[oot] resolution %d kept for flat play: VR's size holds the canvas\n", index); return; }
     extern void dm_gfx_set_flag(const char *name, int value);
     unsigned w, h; if (screen) runtime_oot_screen_canvas(&w, &h); else { w = list[index].w; h = list[index].h; }
     uint64_t size = (uint64_t)h << 32 | w;
     if (oot_output_cell) atomic_store(oot_output_cell, size); else oot_output_pending = size;
-    if (screen) oot_drs_start(h);
+    if (follow) oot_drs_start(h);
     else if (list[index].scale > 0) runtime_oot_scale_set(list[index].scale); else runtime_oot_internal_res_set(0);   /* 9: patch_oot_fixed_res's scale */
     dm_gfx_set_flag("mfx_upscale", 0); dm_gfx_set_flag("mfx_output", 0);   /* no second upscale after the canvas */
-    fprintf(stderr, "[oot] resolution %d: canvas %ux%u, 3D scale %g\n", index, w, h, screen ? (double)oot_scale_listed : (double)list[index].scale);
+    fprintf(stderr, "[oot] resolution %d: canvas %ux%u, 3D scale %g\n", index, w, h, follow ? (double)oot_scale_listed : (double)list[index].scale);
     if (live) oot_canvas_relayout();
 }
 /* VR: the canvas is the size picked in the VR page, the headset's shape (about 1.1:1, as TotK's eye pictures; user 2026-11-23:
