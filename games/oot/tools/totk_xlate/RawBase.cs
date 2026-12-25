@@ -14,6 +14,8 @@
 // (docs/mesh-compiler-investigation.md). The table is nvn_gmem_pages.h; its address stands in words 0 and 1 of the range table.
 // A mesh shader with fewer than MeshReads such reads keeps its text: the gain is nothing there (65a079a2: 2,906 -> 2,930
 // instructions with one read), and ac2f3feb, with five, ends the compiler service in the new form.
+// The two buffers are named without "&(*spvDescriptorSet0.x)": the reflection takes that form for a store (MslStoresThrough), and
+// a buffer marked as written gets no copy at the encode, so the GPU could read words the game is changing.
 // Raw writes keep their own search. Measured in Kokiri Forest on an M1 Pro: GPU 24.6 -> 19.9 ms.
 using System.Collections.Generic;
 using System.Globalization;
@@ -37,7 +39,7 @@ static class RawBase
     static readonly Regex Assign = new(@"^\s*(?:(?:const )?(?:int|uint|float|bool) )?(_\d+) = (.*);$", RegexOptions.Compiled | RegexOptions.Multiline);
     static readonly Regex Cast = new(@"^(?:int|uint|as_type<(?:int|uint|float)>)\((.*)\)$", RegexOptions.Compiled);
     static readonly Regex Name = new(@"^_\d+$", RegexOptions.Compiled), Literal = new(@"^\(?-?\d+u?\)?$", RegexOptions.Compiled);
-    static readonly Regex Pointer = new(@"^(\(\*spvDescriptorSet0\.[a-z]p_s\d+\)\._m0)\[(\d+)\]$", RegexOptions.Compiled);
+    static readonly Regex Pointer = new(@"^\(\*spvDescriptorSet0\.([a-z]p_s\d+)\)\._m0\[(\d+)\]$", RegexOptions.Compiled);
     static readonly Regex Table = new(@"^((?:_\d+, )*)\(\*spvDescriptorSet0\.(\w+)\), _\d+$", RegexOptions.Compiled);
 
     /// <summary>The MSL with each traceable read based on its pointer's pool, and the number of reads rewritten.</summary>
@@ -59,7 +61,7 @@ static class RawBase
             Match at = Pointer.Match(Base(m.Groups[2].Value, value, 0) ?? ""), rest = Table.Match(m.Groups[4].Value);
             if (!at.Success || !rest.Success) return m.Value;
             int n = words[m.Groups[1].Value]; used.Add(n); reads++;
-            return $"dm_read{n}({m.Groups[2].Value}, {m.Groups[3].Value}, {rest.Groups[1].Value}as_type<ulong>(uint2(*reinterpret_cast<constant packed_uint2*>(reinterpret_cast<ulong>(&{at.Groups[1].Value}[{at.Groups[2].Value}])))), reinterpret_cast<ulong>(&(*spvDescriptorSet0.{rest.Groups[2].Value})._m0[0]))";
+            return $"dm_read{n}({m.Groups[2].Value}, {m.Groups[3].Value}, {rest.Groups[1].Value}as_type<ulong>(uint2(*reinterpret_cast<constant packed_uint2*>(reinterpret_cast<ulong>(spvDescriptorSet0.{at.Groups[1].Value}) + {4 * long.Parse(at.Groups[2].Value, CultureInfo.InvariantCulture)}ul))), reinterpret_cast<ulong>(spvDescriptorSet0.{rest.Groups[2].Value}))";
         });
         if (reads < MeshReads && msl.Contains("[[mesh]] void main0(")) return msl;
         count = reads;

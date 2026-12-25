@@ -55,7 +55,7 @@ kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0
     out[id * 5] = uint(_60); out[id * 5 + 1] = uint(_63); out[id * 5 + 2] = uint(_61); out[id * 5 + 3] = uint(_62); out[id * 5 + 4] = uint(_72);
 }
 '''
-BASE = 'as_type<ulong>(uint2(*reinterpret_cast<constant packed_uint2*>(reinterpret_cast<ulong>(&(*spvDescriptorSet0.cp_s0)._m0[2])))), reinterpret_cast<ulong>(&(*spvDescriptorSet0.cp_s1)._m0[0]))'
+BASE = 'as_type<ulong>(uint2(*reinterpret_cast<constant packed_uint2*>(reinterpret_cast<ulong>(spvDescriptorSet0.cp_s0) + 8ul))), reinterpret_cast<ulong>(spvDescriptorSet0.cp_s1))'
 
 
 def main():
@@ -89,6 +89,7 @@ def main():
     check('three words, the later two in out parameters', 'int _63 = dm_read3(_51, _53, _61, _62, ' + BASE + ';' in out)
     check('a read with no pointer keeps its helper', 'int _72 = _20(_70, _71, (*spvDescriptorSet0.cp_s1), _41);' in out)
     check('the search of that helper is the page lookup', 'for (uint i = 1;' not in out and 'dm_find(reinterpret_cast<ulong>(&cp_s1._m0[0]), a)' in out)
+    check('no buffer looks written to the reflection', '&(*spvDescriptorSet0.' not in out)
     plain = MSL.replace('thread spvUnsafeArray<uint, 8>&', 'thread spvUnsafeArray<uint, 7>&')
     check('a source without the helpers is unchanged', rewrite('plain', plain) == (plain, 0))
     mesh = MSL.replace('kernel void main0(', 'static void dm_stage_body(') + '[[mesh]] void main0() {}\n'
