@@ -378,6 +378,7 @@ static partial class ShaderService
         if (Get(rq, "arch") is JsonValue arch) job["arch"] = arch.DeepClone();   // "sm86": Ampere code (NVN2, Switch 2); absent: Maxwell
         if (Get(rq, "nvn2_cs") is JsonArray cs) job["nvn2_cs"] = cs.DeepClone();   // an NVN2 compute shader's c[0] layout (Program.cs)
         if (Get(rq, "shared") is JsonValue sh) job["shared"] = sh.DeepClone();   // compute shared memory bytes when the request knows them (Program.cs)
+        if (Get(rq, "lmem") is JsonValue lm) job["lmem"] = lm.DeepClone();   // compute local memory bytes a thread, from the control section (Program.cs)
         // Shaders read structures word by word through loaded addresses; coalescing the words of one LDG into one raw
         // read (patch 0026) is the default: for mesh shaders since 2026-11-07 (8 of OOT's 39 change, GPU-oracle and in-game
         // verified, +4.5% village fps), for every stage since 2026-11-11 (chain v26). In one frame of the Kokiri forest the

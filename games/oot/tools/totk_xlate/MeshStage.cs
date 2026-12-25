@@ -84,6 +84,9 @@ sealed class MeshStage
             int op=BitConverter.ToUInt16(code,o)&0xfff;
             if(op==0x984||op==0x388||op==0x988||op==0x38c||op==0x98c||op==0xf8c)throw new Exception("mesh has overlapping explicit shared memory");
         }
+        // The SPH (taken off below) holds a thread's local memory: words 1 and 2 low and high, word 3 the call stack of 32 threads.
+        int lmem=(int)(BitConverter.ToUInt32(code,4)&0xffffff)+(int)(BitConverter.ToUInt32(code,8)&0xffffff)+(int)(BitConverter.ToUInt32(code,12)&0xffffff)/32;
+        if(lmem>0)job["lmem"]=lmem;
         layout=new[]{0,16,output,prim};
         string path=Path.Combine(outDir,(string)rq["variant"]+".mesh.code");File.WriteAllBytes(path,code[0x80..]);job["code"]=path;
         job["local"]=new JsonArray(threads,1,1);job["shared"]=shared;job["stage_memory"]=new JsonArray(layout.Select(x=>(JsonNode)JsonValue.Create(x)).ToArray());

@@ -600,6 +600,12 @@ static NSMutableDictionary *variant_request(NSString *shader, int stage, const u
             rq[@"nvn2_cs"] = @[@(control[0xb1]), @(control[0xb2]), @(control[0xb3]), @(c0), @(control[0xa9] * 4)];
             uint32_t shared; memcpy(&shared, control + 0x64, 4);
             if (shared) rq[@"shared"] = @((shared + 15) / 16 * 16);
+#ifdef GAME_OOT
+            /* +0x68: a thread's local memory (one of the game's kernels has 4,752 bytes, the translator's default is 4,096).
+               Another game's requests stay as they are: a new key makes each of its kernels translate again. */
+            uint32_t lmem; memcpy(&lmem, control + 0x68, 4);
+            if (lmem) rq[@"lmem"] = @(lmem);
+#endif
         }
     }
     rq[@"depth_minus_w"] = totk_depth_near_minus_w() ? @YES : @NO;   // nvnDeviceSetDepthMode: NEAR_IS_MINUS_W needs the GL -> Metal clip-z conversion in every vertex shader
