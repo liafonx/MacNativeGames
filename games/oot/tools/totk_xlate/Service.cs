@@ -453,6 +453,7 @@ static partial class ShaderService
         src = PostProcess(src);
         src = GatherOffsets.Rewrite(src);   // textureGatherOffsets with its offsets written out (GatherOffsets.cs)
         if (stage == "ps") src = FragZSnap.Rewrite(src, out _);   // gl_FragCoord.z against a stored depth of its own surface (FragZSnap.cs)
+        src = RawBase.Rewrite(src, out _);   // a read through a guest pointer looks up its base pointer's pool, once (RawBase.cs)
         if (src != File.ReadAllText(msl))
             File.WriteAllText(msl, src);
         // the capture entry point after main0 (it reuses main0's structs and helpers); the reflection below reads main0 only

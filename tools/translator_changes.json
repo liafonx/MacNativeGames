@@ -109,7 +109,7 @@
    ]
   },
   "games/oot/prebuilt/macos-arm64/totk_xlate": {
-   "code_sha256": "c95f0c79d824a570fb1f1987ad8381c185005c333ea3639eec5d2c8f450f95db",
+   "code_sha256": "672b66962737fb2d26fe9edce0908f6ac7235fb88083f8571ce05b7aadc4382a",
    "history": [
     {
      "code_sha256": "fc53f9da008eb9ea116a6350a6c9467e148c3dc288bbc698a1903c4ed0260fa0",
@@ -134,6 +134,14 @@
      "why": "两处翻译输出的改动：① VOTEU 把投票结果写进统一谓词（UP），不再覆盖同号的普通谓词（PR #2640）：眼睛着色器 f14f0f8863871723 的眼白被不相关的寄存器染成青、绿、紫色。② 计算、task、mesh 着色器的局部内存大小取自游戏自己的控制段（+0x68）或着色器头（第 1–3 字），不再一律 4,096 字节（nxnative 14decbda，MIT）：1 个计算着色器用 4,752 字节，10 个 mesh 着色器用 7,472–9,264 字节，原来数组被截短；其余的不再占用多余的线程栈。",
      "necessary": "两处都写在翻译出的 MSL 里：谓词的目标寄存器和数组的长度在 Ryujinx 解码时就定了，运行时改不了。和 v29（mesh 分块、内联乘法）合在一次翻译器改变里，只重翻一次。",
      "evidence": "games/oot/tests/ampere_voteu_uniform_predicate.py 通过；tests/test_oot_local_memory.py（请求 4,752 / 64 字节时数组正好那么长，不带大小时仍是 4,096）；tests/test_oot_mesh_blocks.py、test_oot_mul_extended.py、test_oot_mesh_output_layout.py 通过；构建：dotnet SDK 10.0.103 NativeAOT。"
+    },
+    {
+     "code_sha256": "672b66962737fb2d26fe9edce0908f6ac7235fb88083f8571ce05b7aadc4382a",
+     "date": "2026-12-25",
+     "commit": "oot/m1-play: RawBase.cs, chain oot-native-v31-raw-base",
+     "why": "通过游戏指针读内存的着色器（2,252 个里的 2,235 个）不再为每次读取内联一遍地址区间二分查找：地址是「指针 + 偏移」、指针在存储缓冲固定位置时，只按指针查一次内存池（页号 → 记录，nvn_gmem_pages.h，按 constant 读，编译器每次绘制只做一次），落在这个池里的读取直接加偏移；落在外面的才单独再查。林克的顶点着色器 54,857 → 4,947 条指令；M1 Pro 上科基里森林一帧 GPU 24.6 → 19.9 毫秒，海拉鲁平原 22.2 → 18.6，城下镇 24.8 → 18.6，卡卡利科村 22.1 → 17.8。",
+     "necessary": "查找循环是翻译器写进 MSL 的（补丁 0019–0030 的读取函数），指针来源也只有翻译出的文本里才看得到；运行时改文本会改变每个着色器库的摘要，等于没有预编译库。读取少于 8 次的 mesh 着色器保持原文（没有收益，且 ac2f3feb 换写法会让苹果的编译服务崩溃）。",
+     "evidence": "games/oot/tests/raw_base.py 通过（文本 8 项；GPU 上 5,898,240 个读数与 CPU 逐池扫描一致，含 420,448 次离开指针所在池的读取；把后备查找改坏时测试失败）；tests/test_gmem_pages.c（120 万个地址）；2,314 份改写后的源码全部编译通过，66 个 mesh 着色器逐个建管线无崩溃；五个地点新旧画面逐一对比相同；构建：dotnet SDK 10.0.103 NativeAOT。"
     }
    ]
   },

@@ -14598,6 +14598,7 @@ static uint64_t g_geo_bind[5];   // GPU addresses of the geometry helper buffers
 #define GMEM_MAP_ENTRIES 4096
 #define GMEM_MAP_ENTRY 32
 #include "nvn_gmem_index.h"
+#include "nvn_gmem_pages.h"
 /* Keep both immutable ABIs cached. Mixed old/new shaders must not rewrite
    a table another encoded draw is using or rebuild it for every stage. */
 static id<MTLBuffer> g_gmem_buf[2]; static uint64_t g_gmem_gen[2];
@@ -14622,6 +14623,31 @@ static int raw_range_cache_on(void) {
     int v=atomic_load_explicit(&g_raw_range_cache,memory_order_relaxed);
     if(v<0){const char *e=getenv("OOT_RAW_RANGE_CACHE");v=e?atoi(e)!=0:1;atomic_store(&g_raw_range_cache,v);}
     return v;
+}
+/* The page table beside the range table (nvn_gmem_pages.h): one buffer for every generation, brought up to date at each build of a
+   range table, whose words 0 and 1 carry its address. Called under g_mu. */
+#define GMEM_RECORDS 32768u
+static id<MTLBuffer> g_gmem_page_buf; static gmem_pages g_gmem_page; static gmem_range *g_gmem_was; static size_t g_gmem_nwas;
+static uint64_t gmem_pages_sync(const gmem_range *ranges, size_t n) {
+    const uint64_t gb = UINT64_C(1) << (30 - GMEM_PAGE_SHIFT);
+    uint64_t a = n ? ranges[0].lo >> GMEM_PAGE_SHIFT : 0, b = n ? ((ranges[n - 1].hi - 1) >> GMEM_PAGE_SHIFT) + 1 : 1;
+    if (!g_gmem_page_buf || a < g_gmem_page.first || b > g_gmem_page.first + g_gmem_page.count) {   // the first one, or pools beyond it
+        if (g_gmem_page_buf) { a = MIN(a, g_gmem_page.first); b = MAX(b, g_gmem_page.first + g_gmem_page.count); }
+        uint64_t first = a / gb * gb, count = (b + gb - 1) / gb * gb + gb - first; const size_t pages = sizeof(gmem_page_head) + GMEM_RECORDS * sizeof(gmem_record);
+        id<MTLBuffer> nb = [g_dev newBufferWithLength:pages + (count + 1) * 2 options:MTLResourceStorageModeShared];
+        uint32_t *freed = g_gmem_page.freed ? g_gmem_page.freed : malloc(GMEM_RECORDS * sizeof *freed);
+        if (!nb || !freed) MDIE("raw global memory: page table");
+        if (g_gmem_page_buf) table_buffer_put(g_gmem_page_buf, g_fence + 1);
+        uint8_t *c = nb.contents; *(gmem_page_head *)c = (gmem_page_head){nb.gpuAddress + pages, nb.gpuAddress + sizeof(gmem_page_head), first, count};
+        g_gmem_page = (gmem_pages){(uint16_t *)(c + pages), (gmem_record *)(c + sizeof(gmem_page_head)), first, count, GMEM_RECORDS, 1, freed, 0, 0};
+        g_gmem_page_buf = nb; g_gmem_nwas = 0; res_add(nb);
+        MLOG("raw global memory: page table of %llu KB, %llu GB from %#llx", (unsigned long long)nb.length >> 10, (unsigned long long)(count / gb), (unsigned long long)first << GMEM_PAGE_SHIFT);
+    }
+    gmem_range *now = malloc((n + 1) * sizeof *now); if (!now) MDIE("raw global memory: range list");
+    memcpy(now, ranges, n * sizeof *now);
+    if (!gmem_pages_update(&g_gmem_page, g_gmem_was, g_gmem_nwas, now, n)) MDIE("raw global memory: more than %u pools", GMEM_RECORDS - 1);
+    free(g_gmem_was); g_gmem_was = now; g_gmem_nwas = n;
+    return g_gmem_page_buf.gpuAddress;
 }
 static uint64_t gmem_map_gpu(int compatible) {
     uint64_t gen = atomic_load_explicit(&g_pool_gen, memory_order_acquire);
@@ -14660,6 +14686,7 @@ static uint64_t gmem_map_gpu(int compatible) {
     if(made_resident)res_commit();   // still under g_mu: a pool marked resident is committed when the lock is released
     gmem_index_build((uint64_t *)t,(uint32_t)n,(uint32_t)capacity,buckets);
     if(cached)((uint32_t *)t)[4]|=UINT32_C(0x80000000);
+    ((uint64_t *)t)[0]=gmem_pages_sync((const gmem_range *)t+1,(size_t)n-1);   // entry 0 ends at 0, so its start is free
     pthread_mutex_unlock(&g_mu);
     res_add(b);res_commit();
     if(g_gmem_buf[cached])table_buffer_put(g_gmem_buf[cached],g_fence+1);

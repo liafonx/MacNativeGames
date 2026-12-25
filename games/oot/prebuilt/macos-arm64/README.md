@@ -41,6 +41,8 @@ These are translator checks; they do not replace a Forest Temple gameplay check.
 
 Chain `oot-native-v30-voteu-lmem` adds mesh dispatches in blocks of 1,024 groups and an inline 64-bit multiply (v29), writes `VOTEU` to a uniform predicate (patch `0034`), and gives compute, task and mesh shaders the local memory the game names. The program embeds .NET 10.0.3.
 
+Chain `oot-native-v31-raw-base` looks up the memory pool of a guest pointer once instead of searching the range table at every read behind it (`RawBase.cs`, `nvn_gmem_pages.h`). `games/oot/tests/raw_base.py` checks the text and compares both forms on the GPU with a scan of the pools.
+
 ## Licences of what is compiled in
 
 `totk_xlate` contains, besides this repository's own MIT code and Ryujinx's shader recompiler (MIT; see `THIRD_PARTY_NOTICES.md` at the repository root):
