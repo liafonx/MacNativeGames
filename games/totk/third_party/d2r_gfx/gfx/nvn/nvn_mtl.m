@@ -1564,7 +1564,7 @@ void dm_gfx_querylog_next(long n); void dm_gfx_passdump_next(long n); void dm_gf
 // and a report hands the slot table together with its buffer (retained) to the completion callback to sum and write back; after a report a new slot is used, so later draws are not counted into the reported value.
 // (Previously always wrote 0: occlusion query = 'fully occluded', campfires / light sources got culled - the character select screen calls ResetCounter 21 times per frame)
 typedef struct { void *buf; uint32_t slot, n; } vis_slot;   // n (TOTK_ANOMALY): further consecutive slots of the same buffer counted with it (0 = just this one)
-typedef struct { int n, skipped; vis_slot s[]; } vis_list;   // skipped: a counted draw since the reset was skipped (draw_skipped)
+typedef struct { int n, skipped, refs; vis_slot s[]; } vis_list;   // skipped: a counted draw since the reset was skipped (draw_skipped); refs: the report's completion work, and its pending record (cpend_now)
 #ifdef GAME_SPLR
 #define VIS_SLOTS 32768
 #else
@@ -1601,9 +1601,19 @@ static vis_slot *g_vs; static int g_nvs, g_vscap;      // 自上次清零以来�
 static uint64_t g_cnt_report[32], g_cnt_reset[32];       // 各计数器类型的报告 / 清零次数（诊断） | Report / reset counts per counter type (diagnostics)
 static void vis_clear(void) { for (int i = 0; i < g_nvs; i++) CFRelease(g_vs[i].buf); g_nvs = 0; g_vis_cur = -1; g_vis_skipped = 0; }
 static vis_list *vis_snapshot(void) {
-    vis_list *l = malloc(sizeof *l + g_nvs * sizeof(vis_slot)); l->n = g_nvs; l->skipped = g_vis_skipped;
+    vis_list *l = malloc(sizeof *l + g_nvs * sizeof(vis_slot)); l->n = g_nvs; l->skipped = g_vis_skipped; l->refs = 1;
     for (int i = 0; i < g_nvs; i++) { l->s[i] = g_vs[i]; CFRetain(g_vs[i].buf); }
     return l;
+}
+static uint64_t vis_sum(const vis_list *l) {   // once the command buffers that counted have completed
+    uint64_t sum = 0;
+    for (int k = 0; k < l->n; k++) { const uint64_t *c = ((__bridge id<MTLBuffer>)l->s[k].buf).contents; for (uint32_t q = 0; q <= l->s[k].n; q++) sum += c[l->s[k].slot + q]; }
+    return sum;
+}
+static void vis_put(vis_list *l) {
+    if (!l || __atomic_sub_fetch(&l->refs, 1, __ATOMIC_ACQ_REL)) return;
+    for (int k = 0; k < l->n; k++) CFRelease(l->s[k].buf);
+    free(l);
 }
 // 本次提交里已编码、尚未在 GPU 上执行的缓冲写（拷贝 / uniform 内联更新）的目标区间：编码期在 CPU 侧读这些地址读到的是旧值（uv_proof 读 uniform 时避开）
 // Target ranges of buffer writes (copies / inline uniform updates) already encoded in this submission but not yet executed on the GPU: reading these addresses on the CPU side at encode time yields old values (uv_proof avoids them when reading uniforms)
@@ -3547,14 +3557,28 @@ void mtl_sub_counter(uint64_t addr, uint32_t type) { post((post_op){2, NULL, 0, 
 // handler of their submit) are kept in a ring with the value they will write: 0 for timestamp / unimplemented types,
 // unknown for samples passed. cond_eval consults the ring first, then the pool memory, so a conditional sees the same
 // counter values the GPU would. Results are cached per op pointer per frame so the lookahead scanners and the replay agree.
+#ifdef GAME_OOT
+/* Ocarina of Time counts the visible samples of each object in the depth pre-pass, and makes the object's draws in the
+   main passes of the same frame conditional on that count (about 900 objects a frame in Kokiri Forest, a third of them
+   hidden). The console's GPU decides; here the replay does, and a report reaches memory only when its whole submission has
+   completed, so every hidden object was drawn. The count itself is complete with the command buffer that counted: the
+   record keeps the slots and that command buffer's number (g_rdseq), and cpend_now reads them there. */
+typedef struct { uint64_t addr, fence, val; int known; uint64_t seq; vis_list *vis; } cpend_ent;
+#define CPEND_N 8192
+#else
 typedef struct { uint64_t addr, fence, val; int known; } cpend_ent;
 #define CPEND_N 4096
+#endif
 static cpend_ent g_cpend[CPEND_N]; static unsigned g_cpend_head, g_cpend_tail; static pthread_mutex_t g_cpend_mu = PTHREAD_MUTEX_INITIALIZER;   // TOTK: [tail, head) may still be pending (fences rise with the index, so completions clear a prefix)
 static uint64_t g_crep_addr[1024], g_crep_frame[1024]; static uint32_t g_crep_type[1024]; static unsigned g_crep_n;   // diagnostic: recent counter report addresses
 /* Index (2026-11-08): address -> the ring index + 1 of its newest record, under g_cpend_mu. Records of one address enter in
    order and complete in fence order, so the newest one answers exactly as the backward scan did (cond_eval ran that scan
    twice per conditional over up to 4,096 records: 0.7 ms a frame). An address without a slot falls back to the scan. */
+#ifdef GAME_OOT
+#define CPEND_IDX 65536   // two addresses for each object and frame in flight
+#else
 #define CPEND_IDX 8192
+#endif
 static struct { uint64_t addr; unsigned idx; } g_cpend_idx[CPEND_IDX];
 static uint64_t g_cpend_index_ok, g_cpend_index_bad;   // OOT_POOL_MEMO_CHECK: index answers compared with the scan
 static int g_cpend_idx_lossy;   // an address lost its slot to a full probe window: until the ring drains, an absent address must be scanned for
@@ -3568,13 +3592,29 @@ static unsigned *cpend_slot(uint64_t addr, int insert) {
     if (!insert) return NULL;
     g_cpend_idx[h].addr = addr; g_cpend_idx_lossy = 1; return &g_cpend_idx[h].idx;   // the probe window is full: this slot's old address loses its index
 }
-static void cpend_push(uint64_t addr, uint64_t fence, uint64_t val, int known) {
-    pthread_mutex_lock(&g_cpend_mu); g_cpend[g_cpend_head % CPEND_N] = (cpend_ent){addr, fence, val, known}; *cpend_slot(addr, 1) = g_cpend_head + 1; g_cpend_head++; pthread_mutex_unlock(&g_cpend_mu);
+static uint64_t g_rdseq, g_rdseq_done;   // command buffers committed / completed, see rdseq_begin
+static uint64_t g_occl_now_same, g_occl_now_other;   // OOT_POOL_MEMO_CHECK: counts that cpend_now gave, compared with what the report wrote
+static void cpend_push(uint64_t addr, uint64_t fence, uint64_t val, int known, vis_list *vis) {
+    pthread_mutex_lock(&g_cpend_mu); cpend_ent *e = &g_cpend[g_cpend_head % CPEND_N];
+#ifdef GAME_OOT
+    if (vis) __atomic_add_fetch(&vis->refs, 1, __ATOMIC_RELAXED);
+    vis_put(e->vis);   // a full ring drops its oldest record
+    *e = (cpend_ent){addr, fence, val, known, g_rdseq + 1, vis};
+#else
+    (void)vis; *e = (cpend_ent){addr, fence, val, known};
+#endif
+    *cpend_slot(addr, 1) = g_cpend_head + 1; g_cpend_head++; pthread_mutex_unlock(&g_cpend_mu);
 }
 static void cpend_done(uint64_t fence) {   // the records of this submit are now in memory
     pthread_mutex_lock(&g_cpend_mu);
     if (g_cpend_head - g_cpend_tail > CPEND_N) g_cpend_tail = g_cpend_head - CPEND_N;
+#ifdef GAME_OOT
+    for (unsigned i = g_cpend_tail; i != g_cpend_head; i++) { cpend_ent *e = &g_cpend[i % CPEND_N]; if (!e->addr || e->fence != fence) continue;
+        if (e->vis && e->known && pool_memo_check_on()) { uint64_t m; memcpy(&m, (const void *)(uintptr_t)e->addr, 8); if (m == e->val) g_occl_now_same++; else g_occl_now_other++; }
+        e->addr = 0; vis_put(e->vis); e->vis = NULL; }
+#else
     for (unsigned i = g_cpend_tail; i != g_cpend_head; i++) if (g_cpend[i % CPEND_N].addr && g_cpend[i % CPEND_N].fence <= fence) g_cpend[i % CPEND_N].addr = 0;
+#endif
     while (g_cpend_tail != g_cpend_head && !g_cpend[g_cpend_tail % CPEND_N].addr) g_cpend_tail++;
     if (g_cpend_tail == g_cpend_head && g_cpend_idx_lossy) { memset(g_cpend_idx, 0, sizeof g_cpend_idx); g_cpend_idx_lossy = 0; }   // nothing pending: the index starts over complete
     pthread_mutex_unlock(&g_cpend_mu);
@@ -3598,6 +3638,55 @@ static int cpend_lookup(uint64_t addr, uint64_t *val) {
     }
     pthread_mutex_unlock(&g_cpend_mu); return r;
 }
+#ifdef GAME_OOT
+static _Atomic int g_occl_now = -1;
+static uint64_t g_occl_now_n[3], g_occl_now_ns;   // counts read from their slots, waits for a command buffer, counts not known in time
+static int occl_now_on(void) {   // OOT_OCCL_NOW=0 or `flag occl_now 0`: a pending count is unknown and its object is drawn
+    int v = atomic_load_explicit(&g_occl_now, memory_order_relaxed);
+    if (v < 0) { const char *e = getenv("OOT_OCCL_NOW"); v = !(e && !strcmp(e, "0")); atomic_store(&g_occl_now, v); }
+    return v;
+}
+/* The value of a report that cpend_lookup found pending and unknown: 1 = known, 0 = still unknown (its command buffer is not
+   committed yet, or did not complete in 100 ms), -1 = written meanwhile (read memory). Waits for a committed command buffer. */
+static int cpend_now(uint64_t addr, uint64_t *val) {
+    if (!occl_now_on()) return 0;
+    for (int waited = 0;; waited = 1) {
+        cpend_ent *e = NULL; uint64_t seq = 0; int r = -1;
+        pthread_mutex_lock(&g_cpend_mu);
+        unsigned n = g_cpend_head - g_cpend_tail; if (n > CPEND_N) n = CPEND_N;
+        const unsigned *s = cpend_slot(addr, 0);
+        if (s && *s && g_cpend_head - (*s - 1) <= n) e = &g_cpend[(*s - 1) % CPEND_N];
+        else if (!s && g_cpend_idx_lossy) for (unsigned k = 0; k < n && !e; k++) if (g_cpend[(g_cpend_head - 1 - k) % CPEND_N].addr == addr) e = &g_cpend[(g_cpend_head - 1 - k) % CPEND_N];
+        if (e && e->addr == addr) {
+            seq = e->seq; r = 0;
+            if (e->known) { *val = e->val; r = 1; }
+            else if (__atomic_load_n(&g_rdseq_done, __ATOMIC_ACQUIRE) >= seq) {   // as the completion handler will write it
+                e->val = atomic_load(&g_occl_vis) ? 1u << 20 : vis_sum(e->vis); if (!e->val && e->vis->skipped) e->val = 1;
+                e->known = 1; *val = e->val; r = 1; g_occl_now_n[0]++;
+            }
+        }
+        pthread_mutex_unlock(&g_cpend_mu);
+        if (r) return r;
+        if (waited || seq > g_rdseq) { g_occl_now_n[2]++; return 0; }
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); struct timespec end; clock_gettime(CLOCK_REALTIME, &end);
+        end.tv_nsec += 100000000; if (end.tv_nsec >= 1000000000) { end.tv_sec++; end.tv_nsec -= 1000000000; }
+        pthread_mutex_lock(&g_mu);
+        for (int rc = 0; !rc && __atomic_load_n(&g_rdseq_done, __ATOMIC_ACQUIRE) < seq;) rc = pthread_cond_timedwait(&g_cv, &g_mu, &end);
+        pthread_mutex_unlock(&g_mu);
+        g_occl_now_n[1]++; g_occl_now_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    }
+}
+static void occl_now_stats(uint64_t frame) {
+    static uint64_t from; if (!from) from = frame; if (frame < from + 1200) return;
+    double k = (double)(frame - from);
+    MLOG("[occl-now] frames %llu-%llu, a frame: %.1f counts read in time, %.2f waits (%.2f ms), %.2f not known", (unsigned long long)from, (unsigned long long)frame,
+         g_occl_now_n[0] / k, g_occl_now_n[1] / k, g_occl_now_ns / 1e6 / k, g_occl_now_n[2] / k);
+    if (pool_memo_check_on()) MLOG("[occl-now] check: %llu counts as the report wrote them, %llu different", (unsigned long long)g_occl_now_same, (unsigned long long)g_occl_now_other);
+    from = frame; memset(g_occl_now_n, 0, sizeof g_occl_now_n); g_occl_now_ns = 0;
+}
+#else
+static int occl_now_on(void) { return 0; }
+#endif
 extern uint64_t g_draw_skip[16];
 static _Atomic uint64_t g_cur_frame;
 static _Atomic int g_skipvc_any, g_skipvc_color, g_skipvc_depth;   // flag skipvc / skipvc_color / skipvc_depth (diagnostic)
@@ -3612,6 +3701,11 @@ static int cond_eval(const void *payload, const void *op) {
     cond_cache_ent *ce = &g_cond_cache[((uintptr_t)op >> 3) & 1023];
     if (ce->op == op && ce->frame == frame) { g_cond_last.cached = 1; return ce->result; }
     uint64_t x = 0, y = 0; int kx = cpend_lookup(c->addr, &x), ky = cpend_lookup(c->addr + 16, &y), enabled = 1, unknown = 0;
+#ifdef GAME_OOT
+    if (kx == 0) kx = cpend_now(c->addr, &x);
+    if (ky == 0) ky = cpend_now(c->addr + 16, &y);
+    occl_now_stats(frame);
+#endif
     if (kx == 0 || ky == 0) unknown = 1;
     else {
         void *bf; uint64_t off;
@@ -4006,19 +4100,20 @@ static int split_early_on(void) { static int v = -1; if (v < 0) { const char *e 
    waits, 106.5 s in 10,800 frames, 97 fps against 115 without the fence; the vertex-buffer writes waited about 10 ms each).
    Encoders start with a queue barrier (above), so the command buffers complete in commit order; a read in a command buffer
    committed earlier (an upload batch) is covered by the later number, which can only wait longer. */
-static uint64_t g_rdseq, g_rdseq_done;   // command buffers committed / completed (published after q4_commit / in the feedback)
+static uint64_t g_rdseq, g_rdseq_done;   // command buffers committed / completed (published after q4_commit / in the feedback); also cpend_now (OOT)
 /* OOT_RACE_CHECK uses the same numbers: when each command buffer's feedback ran (later than its GPU end, so a write after it
    is certainly after the GPU finished that command buffer). A raced range whose first recorded write came after the
    command buffer that read it had completed is no race: the GPU read the bytes before the CPU changed them. */
 static _Atomic uint64_t g_rdseq_t[4096], g_rdseq_tseq[4096];
 static int rdf_chunk(void) { static int v = -1; if (v < 0) { const char *e = getenv("OOT_GPU_READ_FENCE"); v = e && atoi(e) == 2; } return v; }
 static uint64_t rdseq_begin(TotkCommitOptions *o) {   // before q4_commit: the number of the command buffer about to be committed
-    if (!(rdf_on() && rdf_chunk()) && !race_on()) return 0;
+    if (!(rdf_on() && rdf_chunk()) && !race_on() && !occl_now_on()) return 0;
     uint64_t s = g_rdseq + 1;
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)f;   // the time first: a write the fence releases below is recorded after it
         atomic_store(&g_rdseq_t[s & 4095], clock_gettime_nsec_np(CLOCK_UPTIME_RAW)); atomic_store(&g_rdseq_tseq[s & 4095], s);
         uint64_t v = __atomic_load_n(&g_rdseq_done, __ATOMIC_ACQUIRE);
-        while (v < s && !__atomic_compare_exchange_n(&g_rdseq_done, &v, s, 1, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {} }];
+        while (v < s && !__atomic_compare_exchange_n(&g_rdseq_done, &v, s, 1, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
+        if (occl_now_on()) { pthread_mutex_lock(&g_mu); pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu); } }];   // cpend_now waits
     return s;
 }
 static uint64_t rdseq_done_at(uint64_t s) { return s && atomic_load(&g_rdseq_tseq[s & 4095]) == s ? atomic_load(&g_rdseq_t[s & 4095]) : 0; }   // 0: not known (yet)
@@ -4156,8 +4251,7 @@ uint64_t mtl_sub_commit(void) {
         for (int i = 0; i < n; i++) {
             if (ops[i].kind == 1) { if (ops[i].mode == 1) *ops[i].val += ops[i].v; else *ops[i].val = ops[i].v; }
             else if (ops[i].kind == 3) {   // 通过采样数：自清零以来各槽之和 | Samples passed: the sum of all slots since the reset
-                vis_list *l = ops[i].vis; uint64_t sum = 0;
-                for (int k = 0; k < l->n; k++) { const uint64_t *c = ((__bridge id<MTLBuffer>)l->s[k].buf).contents; for (uint32_t q = 0; q <= l->s[k].n; q++) sum += c[l->s[k].slot + q]; CFRelease(l->s[k].buf); }
+                vis_list *l = ops[i].vis; uint64_t sum = vis_sum(l);
                 static int qlog = -1; if (qlog < 0) qlog = getenv("TOTK_QUERY_LOG") != NULL;
                 if (qlog) MLOG("[query] frame=%llu fence=%llu addr=%#llx slots=%d samples=%llu", (unsigned long long)gpu_f, (unsigned long long)fence, (unsigned long long)ops[i].addr, l->n, (unsigned long long)sum);
                 if (ops[i].qlog) MLOG("[query] F%llu dst=%#llx samples=%llu sphere=%g,%g,%g,%g%s", (unsigned long long)gpu_f, (unsigned long long)ops[i].addr, (unsigned long long)sum,
@@ -4169,7 +4263,7 @@ uint64_t mtl_sub_commit(void) {
                    object is drawn for a frame. */
                 if (!sum && l->skipped) { sum = 1; atomic_fetch_add_explicit(&g_occl_raised, 1, memory_order_relaxed); }
                 nq++; nzero += sum == 0;
-                free(l); uint64_t rec[2] = {sum, gpu_ticks()}; memcpy((void *)ops[i].addr, rec, sizeof rec);
+                vis_put(l); uint64_t rec[2] = {sum, gpu_ticks()}; memcpy((void *)ops[i].addr, rec, sizeof rec);
             }
             // TOTK: NVNcounterData = {counter, timestamp}; TIMESTAMP / TIMESTAMP_TOP reports write counter 0 (the timestamp is the second word).
             // The game's conditional clears depend on that 0 (see cond_eval); other unimplemented counter types also report 0.
@@ -5134,6 +5228,9 @@ void dm_gfx_set_flag(const char *name, int v) {
     if (!strcmp(name, "taa_tile")) { taa_tile_set(v); return; }
     if (!strcmp(name, "taa_mask_min")) { taa_mask_min_set(v); return; }
     if (!strcmp(name, "wb_stage")) { splr_wb_stage_set(v); return; }
+#endif
+#ifdef GAME_OOT
+    if (!strcmp(name, "occl_now")) { atomic_store(&g_occl_now, v != 0); MLOG("[flag] occl_now = %d", v != 0); return; }
 #endif
     if (!strcmp(name, "occl_visible")) { atomic_store(&g_occl_vis, v); MLOG("[flag] occl_visible = %d", v); return; }
     if (!strcmp(name, "drvfill")) { atomic_store(&g_drvfill_on, v != 0); MLOG("[flag] drvfill = %d", v != 0); return; }
@@ -24312,10 +24409,11 @@ static void mtl_exec_list(const uint8_t *p) {
                 break; }
             case OP_REPORT_COUNTER: { uint64_t t, ad; memcpy(&t, a, 8); memcpy(&ad, (const uint8_t *)a + 8, 8); g_cnt_report[t & 31]++;
                 PD("Q report type=%llu cmd=%p dst=%#llx", (unsigned long long)t, p, (unsigned long long)ad);
-                cpend_push(ad, g_fence + 1, 0, t != NVN_COUNTER_TYPE_SAMPLES_PASSED);   // TOTK: value the completion handler will write (counter word)
+                vis_list *counted = t == NVN_COUNTER_TYPE_SAMPLES_PASSED ? vis_snapshot() : NULL;
+                cpend_push(ad, g_fence + 1, 0, !counted, counted);   // TOTK: value the completion handler will write (counter word)
                 { unsigned k = g_crep_n++ & 1023; g_crep_addr[k] = ad; g_crep_frame[k] = atomic_load(&g_cur_frame); g_crep_type[k] = (uint32_t)t; }
                 if (t == NVN_COUNTER_TYPE_SAMPLES_PASSED) {
-                    post_op q = {3, NULL, 0, 0, ad, (uint32_t)t, vis_snapshot()};
+                    post_op q = {3, NULL, 0, 0, ad, (uint32_t)t, counted};
                     if ((long)atomic_load(&g_cur_frame) <= atomic_load(&g_ql_until)) {   // "querylog": the proxy draw's sphere (vertex uniform block 1)
                         const p_bind_buf *u = &S.ubo[0][1]; q.qlog = 1;
                         if (u->addr && u->size >= 16) pend_read(u->addr, q.sph, sizeof q.sph, 0); else q.sph[3] = -1;
@@ -27072,6 +27170,50 @@ int mtl_probe_vr_ui_layout(void) {
     if(widths[0]<=0||heights[0]<=widths[0]||widths[1]!=heights[1]||widths[2]!=widths[1]||heights[2]*2!=heights[1])MDIE("native UI camera pixel aspect/scissor mismatch");
     defer_obj_release(color);defer_obj_release(rb);return 3+probe_vr_ui_rays();
 }
+#ifdef GAME_OOT
+/* cpend_now: a count is known once the command buffer that counted has completed, before its submission has. */
+static int probe_occl_now(id<MTLTexture> color) {
+#define OCCL_CHECK(c) do { if (!(c)) MDIE("occlusion count probe: " #c); checked++; } while (0)
+    const NSUInteger W = color.width, H = color.height; const uint64_t A = 0x1000, B = 0x1010, C = 0x1020; uint64_t v = 0; int checked = 0;
+    mtl_sub_begin(); vis_clear(); g_vis = probe_buf(VIS_SLOTS * 8); memset(g_vis.contents, 0, VIS_SLOTS * 8);
+    g_vis_n = 0; g_vis_on = g_vis_counting = g_enc_has_vis = 1; g_enc_vis = 0;
+    MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+    rp.colorAttachments[0].texture = color; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.visibilityResultBuffer = g_vis; rp.renderTargetWidth = W; rp.renderTargetHeight = H;
+    id<MTL4RenderCommandEncoder> en = enc_r_begin(rp); uint32_t cf[8] = {MTLPixelFormatRGBA8Unorm}; const float rgba[4] = {0, 1, 0, 1};
+    clear_quad_core(en, cf, 0, 0, 1, W, H, 0, 15, rgba, (MTLScissorRect){0, 0, W, H});
+    vis_count_begin(en); enc_r_draw(en, MTLPrimitiveTypeTriangle, 0, 3);
+    vis_list *l[5]; l[0] = vis_snapshot(); cpend_push(A, g_fence + 1, 0, 0, l[0]);
+    vis_clear(); l[1] = vis_snapshot(); cpend_push(B, g_fence + 1, 0, 0, l[1]);
+    g_vis_skipped = 1; l[2] = vis_snapshot(); cpend_push(C, g_fence + 1, 0, 0, l[2]);   // a counted draw was not drawn
+    enc_r_end(en);
+    OCCL_CHECK(cpend_now(A, &v) == 0);                  // its command buffer is not committed
+    mtl_sub_split();
+    OCCL_CHECK(cpend_now(A, &v) == 1 && v == W * H);
+    OCCL_CHECK(cpend_now(B, &v) == 1 && v == 0);
+    OCCL_CHECK(cpend_now(C, &v) == 1 && v == 1);
+    vis_clear(); l[3] = vis_snapshot(); cpend_push(A, g_fence + 1, 0, 0, l[3]);
+    OCCL_CHECK(cpend_now(A, &v) == 0);                  // the newest report of an address decides
+    uint64_t same[17]; int n = 0;                       // one address more than a probe window holds: the first loses its index
+#define OCCL_HASH(a) ((unsigned)((((a) >> 3) * 0x9e3779b97f4a7c15ull) >> 40) & (CPEND_IDX - 1))
+    for (uint64_t a = 0x2000; n < 17; a += 8) if (!n || OCCL_HASH(a) == OCCL_HASH(same[0])) same[n++] = a;
+    for (int i = 0; i < 17; i++) { vis_list *x = vis_snapshot(); cpend_push(same[i], g_fence + 1, 0, 0, x); vis_put(x); }
+    OCCL_CHECK(g_cpend_idx_lossy);
+    mtl_sub_split();
+    for (int i = 0; i < 17; i++) { v = 1; OCCL_CHECK(cpend_now(same[i], &v) == 1 && v == 0); }
+    mtl_sub_commit(); mtl_finish();
+    OCCL_CHECK(cpend_now(A, &v) == -1 && cpend_now(same[0], &v) == -1 && !g_cpend_idx_lossy);   // the records end with their submission
+    mtl_sub_begin(); cpend_push(A, g_fence + 1, 0, 0, l[3]); mtl_sub_commit();
+    mtl_sub_begin(); l[4] = vis_snapshot(); cpend_push(A, g_fence + 1, 0, 0, l[4]); mtl_finish();
+    OCCL_CHECK(cpend_now(A, &v) == 0);                  // the submission before leaves this one's record
+    mtl_sub_commit(); mtl_finish();
+    OCCL_CHECK(cpend_now(A, &v) == -1);
+    for (int i = 0; i < 5; i++) { OCCL_CHECK(l[i]->refs == 1); vis_put(l[i]); }
+    vis_clear(); g_vis_on = g_vis_counting = g_enc_has_vis = g_enc_vis = 0; return checked;
+#undef OCCL_HASH
+#undef OCCL_CHECK
+}
+#endif
 int mtl_probe_visibility(void) {
     mtl_init();const NSUInteger W=32,H=32;
     MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
@@ -27103,7 +27245,11 @@ int mtl_probe_visibility(void) {
         if(sum!=expected[i])MDIE("visibility probe report %d: %llu != %llu",i,(unsigned long long)sum,(unsigned long long)expected[i]);
         free(l);checked++;
     }
-    vis_clear();g_vis_on=g_vis_counting=g_enc_has_vis=g_enc_vis=0;defer_obj_release(color);return checked;
+    vis_clear();g_vis_on=g_vis_counting=g_enc_has_vis=g_enc_vis=0;
+#ifdef GAME_OOT
+    checked+=probe_occl_now(color);
+#endif
+    defer_obj_release(color);return checked;
 }
 int mtl_probe_midclear(void) {
     mtl_init();
