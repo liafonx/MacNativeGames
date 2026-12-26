@@ -11,6 +11,7 @@ Each library is named by its source, so a run reuses every one already built; a 
   build_shader_libs.py --cache <translation cache (TOTK_SHADER_CACHE)> --out <folder of the game binary>/shader-libs
 """
 import argparse
+import collections
 import concurrent.futures
 import functools
 import hashlib
@@ -18,6 +19,7 @@ import json
 import os
 import platform
 import re
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -27,7 +29,9 @@ sys.path.insert(0, str(REPO))
 from build_app import (FRAG_MATH_RELAXED, METAL_FLAGS as BASE_METAL_FLAGS, METAL_FLAGS_RELAXED,   # noqa: E402
                        OOT_FRAG_MATH_RULE as MATH_RULE, frag_math_verdict, metal_compiler, shader_lib_options, shader_libs_restart)
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'dev'))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from game_slot import GameSlot
+import shader_opt
 
 # Match totk_precise_opts: the invariant position attribute requires this option.
 # -fwrapv: SPIR-V, GLSL and the Switch's GPUs wrap on signed overflow; spirv-cross writes signed OpIMul / OpIAdd as plain int
@@ -100,6 +104,65 @@ def stamp_math_rule(stamp):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def write_atomic(path, text):
+    temp = path.with_name(f'{path.name}.tmp-{os.getpid()}')
+    temp.write_text(text, encoding='utf8')
+    temp.replace(path)
+
+
+def optimizer_rule():
+    """Names the optimized texts: by the rewrite and by the rule that says which texts compile with relaxed math."""
+    return hashlib.sha256(f'{shader_opt.RULE} {MATH_RULE}'.encode()).hexdigest()[:16]
+
+
+def optimize_source(job):
+    """Worker: writes <folder>/<digest>.metal (optimized text) or <digest>.refused (reason); a text not wanted is 'plain'."""
+    folder, sha, src, relaxed = job
+    text = Path(src).read_text(encoding='utf8')
+    if not shader_opt.wanted(text):
+        return sha, 'plain'
+    try:
+        result = shader_opt.optimize(text, relaxed)
+        reason = '' if shader_opt.gains(text, result) else 'no gain'
+    except shader_opt.Refused as e:
+        reason = ' '.join(str(e).split())[:300]
+    write_atomic(Path(folder)/f'{sha}.{"refused" if reason else "metal"}', reason or result)
+    return sha, 'refused' if reason else 'metal'
+
+
+def prepare_optimized(folder, by_sha, relaxed, jobs):
+    """The optimized texts (digest -> file) of the sources (digest -> file), kept in <folder> = shader-opt/<optimizer_rule()>; a
+    text with no file there is rewritten now, on `jobs` processes; relaxed: the digests that compile with relaxed math. plain.txt
+    holds the digests of the texts that are not wanted, so a later run reads none of them. Folders of other rules go when this
+    one is complete. Returns (texts, one line about the work)."""
+    folder.mkdir(parents=True, exist_ok=True)
+
+    def listing():
+        names = os.listdir(folder)
+        return {n[:-6] for n in names if n.endswith('.metal')}, {n[:-8] for n in names if n.endswith('.refused')}
+    plain_file = folder/'plain.txt'
+    plain = set(plain_file.read_text().split()) if plain_file.is_file() else set()
+    metal, refused = listing()
+    have = plain | metal | refused
+    missing = [(str(folder), sha, str(src), sha in relaxed) for sha, src in by_sha.items() if sha not in have]
+    if len(missing) > 32:   # worth the start of worker processes
+        with concurrent.futures.ProcessPoolExecutor(jobs) as pool:
+            made = list(pool.map(optimize_source, missing, chunksize=16))
+    else:
+        made = list(map(optimize_source, missing))
+    if any(kind == 'plain' for _, kind in made):
+        write_atomic(plain_file, '\n'.join(sorted(plain | {sha for sha, kind in made if kind == 'plain'})) + '\n')
+    for other in folder.parent.iterdir():
+        if other != folder and other.is_dir() and re.fullmatch('[0-9a-f]{16}', other.name):
+            shutil.rmtree(other)
+    metal, refused = listing()
+    texts = {sha: folder/f'{sha}.metal' for sha in by_sha if sha in metal and sha not in refused}
+    reasons = collections.Counter(re.sub(r'\d+', 'N', (folder/f'{sha}.refused').read_text())[:60] for sha in by_sha if sha in refused)
+    top = ', '.join(f'{reason} x{n}' for reason, n in reasons.most_common(3))
+    return texts, (f'shader text optimizer {folder.name}: {len(texts):,} optimized, {sum(reasons.values()):,} refused'
+                   + (f' ({top})' if top else '') + f', {len(by_sha) - len(missing):,} of {len(by_sha):,} texts kept from the last run')
 
 
 # libraries-verified.json: each library's device, inode, size and modification time with the digest it was checked with.
@@ -188,6 +251,7 @@ def main():
     prior_options = prior.get('optimization_flags', {}) if known else {}
     prior_sdks = prior.get('sdk_roots', {}) if known else {}
     prior_relaxed = set(prior.get('relaxed_math', ())) if known else set()
+    prior_optimized = prior.get('optimized', {}) if known else {}
     todo, source_hashes = {}, {}
     # A source the seed recorded as checked (prepare_ns2_seed.py record_verified) keeps that digest; the rest, and every
     # library not recorded as unchanged, are hashed on all cores (one thread took minutes per build).
@@ -222,14 +286,15 @@ def main():
             return digest(lib) == known[lib.name]
         unique = sorted(set(source_digests))
         lib_states = dict(zip(unique, pool.map(lib_ok, unique)))
+    by_sha = {}
     for src, sha in zip(sources, source_digests):
         source_hashes[src.name] = sha
-        if not lib_states[sha]:
-            todo.setdefault(sha, src)
-    print(f'{len(sources)} translated shaders, {len(todo)} to compile with {compiler} '
-          f'({read[0]} sources and {read[1]} libraries read; the rest kept the digests recorded with them)', flush=True)
+        by_sha.setdefault(sha, src)
 
     made = set()   # the libraries compiled now: only they are hashed again for the manifest below
+    # The optimized text of a source (shader_opt) is compiled under the digest of the original, which the game looks up. A
+    # library made from another text than this run would use is compiled again; OOT_SHADER_OPT=0 uses every original.
+    optimized_texts, optimized_digests, folder = {}, {}, a.out.with_name('shader-opt')/optimizer_rule()
 
     def compile_one(item):
         digest, src = item
@@ -237,30 +302,53 @@ def main():
         flags = [*METAL_FLAGS, *(METAL_FLAGS_RELAXED if digest in relaxed else []), *optimization_flags(digest)]
         sdk = source_sdk_root(digest)
         compile_env = dict(env, SDKROOT=sdk) if sdk else env
-        r = subprocess.run([metal, *flags, '-o', partial, src], capture_output=True, text=True, env=compile_env)
-        parser_depth = None
-        if r.returncode and 'bracket nesting level exceeded maximum of 256' in r.stderr:
-            # Two genuine OOT shaders have deeper structured control flow. This
-            # changes only the compiler's parser limit, not their code or math.
+
+        def compile_text(text):
+            r = subprocess.run([metal, *flags, '-o', partial, text], capture_output=True, text=True, env=compile_env)
+            parser_depth = None
+            if r.returncode and 'bracket nesting level exceeded maximum of 256' in r.stderr:
+                # Two genuine OOT shaders have deeper structured control flow. This
+                # changes only the compiler's parser limit, not their code or math.
+                partial.unlink(missing_ok=True)
+                parser_depth = 1024
+                r = subprocess.run([metal, *flags, '-fbracket-depth=1024', '-o', partial, text],
+                                   capture_output=True, text=True, env=compile_env)
+            return r, parser_depth
+        r, parser_depth = compile_text(optimized_texts.get(digest, src))
+        fell_back = bool(r.returncode) and digest in optimized_texts
+        if fell_back:   # the original text keeps the library; the refusal keeps the next run from trying the optimized one
+            write_atomic(folder/f'{digest}.refused', next((x for x in r.stderr.splitlines() if x.strip()), 'did not compile'))
+            optimized_texts[digest].unlink(missing_ok=True)
             partial.unlink(missing_ok=True)
-            parser_depth = 1024
-            r = subprocess.run([metal, *flags, '-fbracket-depth=1024', '-o', partial, src],
-                               capture_output=True, text=True, env=compile_env)
+            r, parser_depth = compile_text(src)
         if r.returncode:
             partial.unlink(missing_ok=True)
             (a.out/f'{digest}.metallib').unlink(missing_ok=True)
-            return digest, parser_depth, f'{src.name}\n{r.stdout}{r.stderr}'
+            return digest, parser_depth, f'{src.name}\n{r.stdout}{r.stderr}', fell_back
         partial.replace(a.out/f'{digest}.metallib')
-        return digest, parser_depth, None
+        return digest, parser_depth, None, fell_back
 
-    failed, done = [], 0
+    failed, done, fell = [], 0, 0
     os.environ.setdefault('TOTK_GAME_SLOT_DIR', str(Path.home() / 'Library/Application Support/MacNativeGames/TOTK/game-slot'))
     with GameSlot(owner='build', purpose='OOT offline Metal libraries', expect_seconds=1800):
+        if os.environ.get('OOT_SHADER_OPT') != '0':
+            found, summary = prepare_optimized(folder, by_sha, relaxed, a.jobs)
+            print(summary, flush=True)
+            optimized_texts.update(found)
+            with concurrent.futures.ThreadPoolExecutor(min(16, (os.cpu_count() or 4) * 2)) as pool:
+                optimized_digests.update(zip(found, pool.map(digest, found.values(), chunksize=256)))
+        todo = {sha: src for sha, src in by_sha.items()
+                if not lib_states[sha] or prior_optimized.get(sha + '.metallib') != optimized_digests.get(sha)}
+        print(f'{len(sources)} translated shaders, {len(todo)} to compile with {compiler} '
+              f'({read[0]} sources and {read[1]} libraries read; the rest kept the digests recorded with them)', flush=True)
         with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
-            for source_hash, parser_depth, f in pool.map(compile_one, todo.items()):
+            for source_hash, parser_depth, f, fell_back in pool.map(compile_one, todo.items()):
                 done += 1
                 if parser_depth:
                     parser_depths[source_hash + '.metallib'] = parser_depth
+                if fell_back:
+                    fell += 1
+                    del optimized_texts[source_hash], optimized_digests[source_hash]
                 if f:
                     failed.append(f)
                 else:
@@ -269,7 +357,8 @@ def main():
                     print(f'  {done} / {len(todo)}', flush=True)
     log = a.out/'failed.log'
     log.write_text('\n'.join(failed))
-    print(f'{len(todo) - len(failed)} compiled, {len(failed)} failed' + (f' (incomplete; {log})' if failed else ''))
+    print(f'{len(todo) - len(failed)} compiled, {len(failed)} failed' + (f' (incomplete; {log})' if failed else '')
+          + (f'; {fell} optimized texts did not compile, their originals did' if fell else ''))
     # Preserve verified successes even when another shader failed; a retry only
     # compiles the missing/changed outputs. Incomplete manifests cannot be packed.
     # The manifest's digests. A library lib_ok checked above (against libraries-verified.json or by its digest) and not
@@ -308,6 +397,10 @@ def main():
         others = [(name, expected) for name, expected in known.items() if prior.get('math_rule') == MATH_RULE
                   and name not in files and Path(name).name == name and name.endswith('.metallib')]
         files.update({name: d for (name, _), d in zip(others, pool.map(variant_digest, others, chunksize=256)) if d})
+    # The text each library was compiled from, where it is not the original. A binding variant keeps its entry.
+    optimized = {name: optimized_digests[name[:-9]] for name in files if name[:-9] in optimized_digests}
+    optimized.update({name: prior_optimized[name] for name in files if name[:-9] not in by_sha and name in prior_optimized})
+    optimized = dict(sorted(optimized.items()))
     report = dict(schema=1, compiler=identity, complete=not failed, subset=bool(a.only), sources=source_hashes, files=files,
                   math_rule=MATH_RULE, relaxed_math=sorted(relaxed | {n.removesuffix('.metallib') for n, _ in others} & prior_relaxed),
                   optimization_flags={name: optimization_flags(name.removesuffix('.metallib')) for name in files
@@ -315,6 +408,7 @@ def main():
                   sdk_roots={name: source_sdk_root(name.removesuffix('.metallib')) for name in files
                              if source_sdk_root(name.removesuffix('.metallib'))},
                   parser_depths={k: v for k, v in parser_depths.items() if k in files},
+                  optimized=optimized,
                   preparation_sha256=digest(Path(__file__).resolve()))
     partial = manifest.with_suffix('.partial')
     partial.write_text(json.dumps(report, indent=2) + '\n')
