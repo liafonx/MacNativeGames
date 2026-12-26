@@ -1341,6 +1341,7 @@ static void pool_res(pidx_ent *p, int origin) {   // caller holds g_mu; first ca
 void mtl_pool_res_stats(uint64_t v[4]) {   // registered pools, their bytes, pools / bytes in the residency set
     pthread_mutex_lock(&g_mu); v[0] = (uint64_t)g_pools.n; v[1] = g_pool_bytes; v[2] = g_pool_res_n; v[3] = g_pool_res_bytes; pthread_mutex_unlock(&g_mu);
 }
+#include "nvn_pool_parts.inc"
 void mtl_pool_add(const void *mem, uint64_t size) {
     mtl_init(); g_reg_gen++;
     uintptr_t pg = (uintptr_t)getpagesize(), lo = (uintptr_t)mem, hi = lo + size;
@@ -1376,6 +1377,7 @@ void mtl_pool_del(const void *mem) {
         pool_gone_note(lo, hi);
         if (ent.res) { res_remove(buf); g_pool_res_n--; g_pool_res_bytes -= hi - lo; }
         [g_keep removeObjectIdenticalTo:buf];
+        pool_parts_drop(mem);
     }
     pthread_mutex_unlock(&g_mu);
     /* MemoryPoolFinalize has the replay section and has unpublished the pool
@@ -1410,20 +1412,20 @@ static const pool_tls_ent *pool_tls_find(uintptr_t a, uint64_t len) {
     }
     return NULL;
 }
-static void pool_tls_keep(const pidx_ent *p, uintptr_t a) {   // caller holds g_mu; p was just made resident; a: the address looked up
+static void pool_tls_keep(const pidx_ent *p, const pidx_ent *q, uintptr_t a) {   // caller holds g_mu; p: the pool, q: what pool_find_resident answered with; a: the address looked up
     int i = (int)(p - g_pools.e);
     if (i < 0 || i >= g_pools.n) return;
     if (i > 0 && g_pools.maxhi[i - 1] > p->lo) return;          // an earlier pool reaches into this one
     if (i + 1 < g_pools.n && g_pools.e[i + 1].lo < p->hi) return; // a later pool starts inside this one
-    pool_tls_ent ent = {p->lo, p->hi, p->base, p->buf, p->gpu, atomic_load_explicit(&g_pool_gen, memory_order_relaxed)};
+    pool_tls_ent ent = {q->lo, q->hi, q->base, q->buf, q->gpu, atomic_load_explicit(&g_pool_gen, memory_order_relaxed)};
     g_ptls[g_ptls_next++ % POOL_TLS_N] = ent;
     if (pool_hash_on()) g_phash[pool_hash_slot(a)] = ent;
 }
 // The locked search; with keep, a pool it finds is remembered by this thread.
 static int pool_lookup_locked(uint64_t addr, uint64_t len, void **buf, uint64_t *base, uint64_t *gpu, int keep) {
     pthread_mutex_lock(&g_mu);
-    pidx_ent *p = pool_query((uintptr_t)addr, len);
-    if (p) { pool_res(p, 1); *buf = p->buf; *base = p->base; *gpu = p->gpu; if (keep) pool_tls_keep(p, (uintptr_t)addr); }
+    const pidx_ent *q; pidx_ent *p = pool_find_resident((uintptr_t)addr, len, 1, &q);
+    if (p) { *buf = q->buf; *base = q->base; *gpu = q->gpu; if (keep) pool_tls_keep(p, q, (uintptr_t)addr); }
     pthread_mutex_unlock(&g_mu);
     return p != NULL;
 }
@@ -1446,8 +1448,8 @@ static int pool_lookup(uint64_t addr, uint64_t len, void **buf, uint64_t *base, 
 static int mtl_addr_range(uint64_t addr, uint64_t len, uintptr_t *lo, uintptr_t *hi) {
     if (pool_tls_on()) { const pool_tls_ent *e = pool_tls_find((uintptr_t)addr, len); if (e) { *lo = e->lo; *hi = e->hi; return 1; } }
     pthread_mutex_lock(&g_mu);
-    pidx_ent *p = pool_query((uintptr_t)addr, len);
-    if (p) { pool_res(p, 2); *lo = p->lo; *hi = p->hi; if (pool_tls_on()) pool_tls_keep(p, (uintptr_t)addr); }
+    const pidx_ent *q; pidx_ent *p = pool_find_resident((uintptr_t)addr, len, 2, &q);
+    if (p) { *lo = q->lo; *hi = q->hi; if (pool_tls_on()) pool_tls_keep(p, q, (uintptr_t)addr); }
     pthread_mutex_unlock(&g_mu);
     return p != NULL;
 }
@@ -1506,10 +1508,10 @@ static void memory_inventory_report(uint64_t frame) { @autoreleasepool {
     typedef struct { uint64_t id, lo, hi, base, bytes, addressed, origin, resident; } prow;
     typedef struct { uint64_t id, kind, site, bytes, lo, length, storage; } arow;
     pthread_mutex_lock(&g_mu);
-    size_t np = (size_t)g_pools.n;
+    size_t np = (size_t)g_pools.n + (size_t)g_parts.n;   // the pools, then the parts of large ones
     prow *ps = calloc(np ? np : 1, sizeof *ps);
     if (ps) for (size_t i = 0; i < np; i++) {
-        const pidx_ent *p = &g_pools.e[i]; id<MTLBuffer> b = (__bridge id)p->buf;
+        const pidx_ent *p = i < (size_t)g_pools.n ? &g_pools.e[i] : &g_parts.e[i - (size_t)g_pools.n]; id<MTLBuffer> b = (__bridge id)p->buf;
         ps[i] = (prow){(uintptr_t)p->buf, p->lo, p->hi, p->base, b.allocatedSize,
             pidx_overlaps(&g_addressed, p->lo, p->hi), [objc_getAssociatedObject(b, &g_pool_origin_key) unsignedLongLongValue], (uint64_t)p->res};
     }
@@ -14692,8 +14694,9 @@ static uint64_t gmem_map_gpu(int compatible) {
     pthread_mutex_lock(&g_mu);
     gen = atomic_load_explicit(&g_pool_gen, memory_order_acquire);
     size_t capacity=GMEM_MAP_ENTRIES;
-    while(capacity<=(size_t)g_pools.n && capacity<(1u<<20))capacity<<=1;
-    if(capacity<=(size_t)g_pools.n){pthread_mutex_unlock(&g_mu);MDIE("raw global memory: pool count exceeds representable capacity");}
+    const size_t nranges=(size_t)g_pools.n+(size_t)g_parts.n;
+    while(capacity<=nranges && capacity<(1u<<20))capacity<<=1;
+    if(capacity<=nranges){pthread_mutex_unlock(&g_mu);MDIE("raw global memory: pool count exceeds representable capacity");}
     uint64_t max_end=0;
     for(int k=0;k<g_pools.n;k++)max_end=MAX(max_end,g_pools.e[k].hi);
     uint32_t buckets=indexed&&g_pools.n?gmem_index_count(g_pools.e[0].lo,max_end):0;
@@ -14704,9 +14707,10 @@ static uint64_t gmem_map_gpu(int compatible) {
     // Header's start/end remain zero. Word 4 supplies the shader search size.
     ((uint32_t *)t)[4]=(uint32_t)capacity;
     int n=1,made_resident=0;uint64_t end=0;
-    for(int k=0;k<g_pools.n;k++){
-        pidx_ent *p=&g_pools.e[k];
+    for(int k=0,j=0;k<g_pools.n||j<g_parts.n;){   // both sorted by address
+        pidx_ent *p=j<g_parts.n&&(k==g_pools.n||g_parts.e[j].lo<g_pools.e[k].lo)?&g_parts.e[j++]:&g_pools.e[k++];
         if(!pool_res_all()&&!pidx_overlaps(&g_addressed,p->lo,p->hi))continue;
+        if(pool_in_parts(p))continue;   // its parts are ranges of their own
         if(!p->res){   // as pool_res(p, 3), with one commit for all of this build's pools below (it was one kernel call a pool)
             if(memory_inventory_path())objc_setAssociatedObject((__bridge id)p->buf,&g_pool_origin_key,@(3),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             res_add((__bridge id<MTLBuffer>)p->buf);p->res=1;g_pool_res_n++;g_pool_res_bytes+=p->hi-p->lo;made_resident++;
