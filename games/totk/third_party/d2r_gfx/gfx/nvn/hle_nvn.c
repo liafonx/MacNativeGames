@@ -2985,7 +2985,12 @@ NVN(nvnCommandBufferFenceSync, void, NVNcommandBuffer *c, NVNsync *s, NVNsyncCon
    always done before what follows (seedds/nxnative does the same). */
 /* Recorded into a command buffer and replayed in order on the single Metal queue (as nvnCommandBufferWaitEvent): nothing to do
    at the record but the queue trace */
-NVN(nvnCommandBufferWaitSync, void, NVNcommandBuffer *c, const NVNsync *s) { qtrace("cb-wait", c, (long)(uintptr_t)s, 0); }
+#ifdef GAME_OOT
+void mtl_aq_sync_recorded(void);   // oot_async_queue.inc
+#else
+#define mtl_aq_sync_recorded() ((void)0)
+#endif
+NVN(nvnCommandBufferWaitSync, void, NVNcommandBuffer *c, const NVNsync *s) { mtl_aq_sync_recorded(); qtrace("cb-wait", c, (long)(uintptr_t)s, 0); }
 NVN(nvnQueueWaitSync, NVNboolean, NVNqueue *q, const NVNsync *s) { qtrace("queue-wait", q, (long)(uintptr_t)s, 0); qo_queue_wait_sync(q, (const sync_t *)s); return 1; }
 NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h) {
     NVN_BLOCKING(); qtrace("submit", q, n, 0);

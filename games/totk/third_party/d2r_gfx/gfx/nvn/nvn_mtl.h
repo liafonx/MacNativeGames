@@ -98,6 +98,7 @@ int mtl_ui_ghost_rect(float r[4]);   // 上面认到的那件货的屏幕矩形�
 
 int mtl_probe_upload_batch(void);
 
+int mtl_probe_async_queue(void); /* OOT: the compute queues on a second Metal queue. */
 int mtl_probe_visibility(void); /* Count / clear / resume / reset in one encoder. */
 
 int mtl_probe_vr_ui_layout(void); /* Native UI square-pixel and scissor GPU readback. */

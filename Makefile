@@ -34,6 +34,7 @@ C_TESTS = \
 	bow_state \
 	botw_fog \
 	oot_bow_state \
+	oot_async_queue \
 	trigger_ready \
 	link_moves \
 	screenshot \

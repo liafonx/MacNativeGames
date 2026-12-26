@@ -316,19 +316,26 @@ static void bg_gate(void) {
 }
 static inline void ka_stop_now(void);   // keep-alive spin kernel: leave now, game work is coming (below, keepalive_start)
 static void retire_idle_kick(void);
-static void q4_commit(id<MTL4CommandBuffer> cb, TotkCommitOptions *o) {
+static void q4_commit_on(id<MTL4CommandQueue> queue, id<MTL4CommandBuffer> cb, TotkCommitOptions *o) {
     bg_gate();
     gpu_budget_check("提交命令缓冲");
     atomic_fetch_add(&g_q4_inflight, 1);
     ka_stop_now();
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)f; if (atomic_fetch_sub(&g_q4_inflight, 1) == 1 && g_ka_idle) dispatch_semaphore_signal(g_ka_idle); retire_idle_kick(); }];
-    if (!nogpu()) { id<MTL4CommandBuffer> buffers[] = {cb}; [g_q4 commit:buffers count:1 options:o]; return; }
+    if (!nogpu()) { id<MTL4CommandBuffer> buffers[] = {cb}; [queue commit:buffers count:1 options:o]; return; }
     for (MTL4CommitFeedbackHandler h in o->handlers) h(nil);
 }
+static void q4_commit(id<MTL4CommandBuffer> cb, TotkCommitOptions *o) { q4_commit_on(g_q4, cb, o); }
 static void cb_commit(id<MTLCommandBuffer> cb) { bg_gate(); if (!nogpu()) [cb commit]; }
 static void cb_wait(id<MTLCommandBuffer> cb) { if (!nogpu()) [cb waitUntilCompleted]; }
 static id g_cb; // also inspected under the replay lock by idle retirement
 static uint64_t g_fence;                        // 已提交的最大栅栏值（提交线程独占递增） | Highest committed fence value (incremented exclusively by the submit thread)
+#ifdef GAME_OOT
+#include "oot_async_queue.inc"
+#else
+#define gpu_done() g_ev.signaledValue   // submissions completed on the GPU: ahead of the completion handler
+#define gpu_wait(fence, ms) [g_ev waitUntilSignaledValue:fence timeoutMS:ms]
+#endif
 /* Stereo by replaying a submission once per eye (vr开发.md section 23; "flag stereo_replay 1", off by default): the game
    runs and records once, with a frustum that covers both eyes; hle_nvn.c submit_exec replays the submission for the left
    eye (g_eye_pass 1), then for the right (2). The two replays are one submission of the game's: the GPU writes and pending
@@ -1161,6 +1168,9 @@ void mtl_init(void) {
     g_q4 = [g_dev newMTL4CommandQueueWithDescriptor:q4d error:&re];
     if (!g_q4) MDIE("建立 MTL4CommandQueue 失败");
     [g_q4 addResidencySet:g_res];
+#ifdef GAME_OOT
+    aq_init(q4d);
+#endif
     g_alloc_n = 3;
     for (int i = 0; i < 3; i++) {
         MTL4CommandAllocatorDescriptor *ad = [MTL4CommandAllocatorDescriptor new];
@@ -1969,6 +1979,9 @@ void mtl_sub_begin(void) {
     g_sub_pool = objc_autoreleasePoolPush();
     if (g_cg.ng) { static int once; if (!once++) MLOG("【红】[cube-merge] 上次提交结束时还有 %d 组没落地（不应发生）", g_cg.ng); g_cg.ng = 0; } g_cg_pending = 0; g_cg.take_seq = ~0ull;
     mtl_init(); g_sub_serial++;pool_input_reset();
+#ifdef GAME_OOT
+    aq_sub_begin();
+#endif
     { static int ka; if (!ka) { ka = 1; keepalive_start(); } atomic_store(&g_last_sub_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW)); }
     if (tbdr_on() == 0 && g_ruler_pending) { g_ruler_truth = 0; g_ruler_pending = 0; MLOG("DM_NVN_RULER：切到被测模式"); }
     defer_drain();
@@ -2376,6 +2389,9 @@ static void pt_apply_request(void) {
 }
 #include <dlfcn.h>
 static __attribute__((noinline)) void pt_mark(id cb, char kind, MTL4RenderPassDescriptor *d) {
+#ifdef GAME_OOT
+    aq_encoder(kind);
+#endif
     if (!pt_active()) return;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wframe-address"
@@ -2481,6 +2497,9 @@ static void vread_close(void) {   /* the open game pass ends: its targets join t
 }
 static void vread_open_rt(MTL4RenderPassDescriptor *pd);   /* the open game pass's targets (after the render state R) */
 static inline id<MTL4RenderCommandEncoder> enc_r_begin(MTL4RenderPassDescriptor *d) { blit_close();
+#ifdef GAME_OOT
+    aq_encoder('R');   // the encode stage opens a pass without pt_mark
+#endif
     if (!g_oot_bar_beginning) atomic_store_explicit(&g_oot_bar_last, 0, memory_order_relaxed);
     if (rs_stream_pass()) { int m = bar_start_mode(); vread_begin(m); id e = rs_pass_begin(d, g_vt, g_ft, g_cb, m, (uint64_t)bar_vis()); es_begin(e); return e; }   // TOTK: encode stage (nvn_render_stream.h)
     rs_sync();   // a pass encoded by A itself (stream off, or a diagnostic frame): B must have finished the previous pass on this command buffer
@@ -3599,7 +3618,7 @@ static void cpend_push(uint64_t addr, uint64_t fence, uint64_t val, int known, v
 #ifdef GAME_OOT
     if (vis) __atomic_add_fetch(&vis->refs, 1, __ATOMIC_RELAXED);
     vis_put(e->vis);   // a full ring drops its oldest record
-    *e = (cpend_ent){addr, fence, val, known, g_rdseq + 1, vis};
+    *e = (cpend_ent){addr, fence, val, known, aq_second() ? 0 : g_rdseq + 1, vis};
 #else
     (void)vis; *e = (cpend_ent){addr, fence, val, known};
 #endif
@@ -3660,14 +3679,14 @@ static int cpend_now(uint64_t addr, uint64_t *val) {
         if (e && e->addr == addr) {
             seq = e->seq; r = 0;
             if (e->known) { *val = e->val; r = 1; }
-            else if (__atomic_load_n(&g_rdseq_done, __ATOMIC_ACQUIRE) >= seq) {   // as the completion handler will write it
+            else if (seq && __atomic_load_n(&g_rdseq_done, __ATOMIC_ACQUIRE) >= seq) {   // as the completion handler will write it
                 e->val = atomic_load(&g_occl_vis) ? 1u << 20 : vis_sum(e->vis); if (!e->val && e->vis->skipped) e->val = 1;
                 e->known = 1; *val = e->val; r = 1; g_occl_now_n[0]++;
             }
         }
         pthread_mutex_unlock(&g_cpend_mu);
         if (r) return r;
-        if (waited || seq > g_rdseq) { g_occl_now_n[2]++; return 0; }
+        if (waited || !seq || seq > g_rdseq) { g_occl_now_n[2]++; return 0; }
         uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); struct timespec end; clock_gettime(CLOCK_REALTIME, &end);
         end.tv_nsec += 100000000; if (end.tv_nsec >= 1000000000) { end.tv_sec++; end.tv_nsec -= 1000000000; }
         pthread_mutex_lock(&g_mu);
@@ -4108,6 +4127,9 @@ static _Atomic uint64_t g_rdseq_t[4096], g_rdseq_tseq[4096];
 static int rdf_chunk(void) { static int v = -1; if (v < 0) { const char *e = getenv("OOT_GPU_READ_FENCE"); v = e && atoi(e) == 2; } return v; }
 static uint64_t rdseq_begin(TotkCommitOptions *o) {   // before q4_commit: the number of the command buffer about to be committed
     if (!(rdf_on() && rdf_chunk()) && !race_on() && !occl_now_on()) return 0;
+#ifdef GAME_OOT
+    if (aq_second()) return 0;   // the numbers complete in order only on one queue
+#endif
     uint64_t s = g_rdseq + 1;
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)f;   // the time first: a write the fence releases below is recorded after it
         atomic_store(&g_rdseq_t[s & 4095], clock_gettime_nsec_np(CLOCK_UPTIME_RAW)); atomic_store(&g_rdseq_tseq[s & 4095], s);
@@ -4147,7 +4169,11 @@ static void mtl_sub_split_done(dispatch_semaphore_t completed) {
     [g_cb endCommandBuffer];
     uint64_t rds = rdseq_begin(o);   // OOT_GPU_READ_FENCE=2
     gpu_crec_commit(gpu_s);
+#ifdef GAME_OOT
+    aq_cb_commit(g_cb, o);
+#else
     q4_commit(g_cb, o);
+#endif
     rdseq_end(rds);
     g_cb = next;
     [g_cb beginCommandBufferWithAllocator:alloc_parts_next(g_done)];   // not the submission's own: nvn_alloc_parts.h
@@ -4292,7 +4318,11 @@ uint64_t mtl_sub_commit(void) {
               f0 = gpu_f; nf = nall0 = nres = nres0 = 0;
           } }
         cpend_done(fence);
+#ifdef GAME_OOT
+        pthread_mutex_lock(&g_mu); aq_done(fence); pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
+#else
         pthread_mutex_lock(&g_mu); if (fence > g_done) g_done = fence; pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
+#endif
         defer_drain();
     }];
     void arena_commit(uint64_t fence); arena_commit(fence);
@@ -4312,9 +4342,15 @@ uint64_t mtl_sub_commit(void) {
     [g_cb endCommandBuffer];
     uint64_t rds = rdseq_begin(o);   // OOT_GPU_READ_FENCE=2
     gpu_crec_commit(gpu_s);
+#ifdef GAME_OOT
+    aq_cb_commit(g_cb, o);
+    rdseq_end(rds);
+    aq_committed(fence);
+#else
     q4_commit(g_cb, o);
     rdseq_end(rds);
     if (nogpu()) g_ev.signaledValue = fence; else [g_q4 signalEvent:g_ev value:fence];
+#endif
     dead_put_flush();   // textures created for finalized serials: released once this submission completes
     stor_sweep(fence);   // TOTK: storage-shared textures nobody held for a while
     treg_sweep_replaced();   // descriptor caches must not retain replaced CPU-uploaded storage indefinitely
@@ -5230,6 +5266,7 @@ void dm_gfx_set_flag(const char *name, int v) {
     if (!strcmp(name, "wb_stage")) { splr_wb_stage_set(v); return; }
 #endif
 #ifdef GAME_OOT
+    if (!strcmp(name, "async_queue")) { atomic_store(&g_aq_on, v != 0); MLOG("[flag] async_queue = %d", v != 0); return; }
     if (!strcmp(name, "occl_now")) { atomic_store(&g_occl_now, v != 0); MLOG("[flag] occl_now = %d", v != 0); return; }
 #endif
     if (!strcmp(name, "occl_visible")) { atomic_store(&g_occl_vis, v); MLOG("[flag] occl_visible = %d", v); return; }
@@ -5780,6 +5817,9 @@ static id<MTLTexture> tex_upgrade_usage(const tex_t *t, id<MTLTexture> base, MTL
         else for (NSUInteger s = 0; s < slices; s++)
             enc_b_copy_texture(b, base, s, l, MTLOriginMake(0, 0, 0), MTLSizeMake(w, h, 1), upgraded, s, l, MTLOriginMake(0, 0, 0));
     }
+#ifdef GAME_OOT
+    aq_replaced();
+#endif
     id holder = serial_get(t->serial);
     if ([holder isKindOfClass:[NvPkg class]]) { id<MTLTexture> old = ((NvPkg *)holder)->tex; pkg_views_drop((NvPkg *)holder); ((NvPkg *)holder)->tex = upgraded; memset(&((NvPkg *)holder)->key, 0, sizeof(reup_key)); defer_obj_release(old); ser_bump(t->serial); }   // key 0: the upgraded texture is not recycled
     else serial_put(t->serial, upgraded);
@@ -5873,6 +5913,9 @@ static id<MTLTexture> stor_recreate(const stor_key *k, id<MTLTexture> expected, 
             if (base.textureType == MTLTextureType3D) enc_b_copy_texture(b, base, 0, l, MTLOriginMake(0, 0, 0), MTLSizeMake(w, h, z), nt, 0, l, MTLOriginMake(0, 0, 0));
             else for (NSUInteger s = 0; s < slices; s++) enc_b_copy_texture(b, base, s, l, MTLOriginMake(0, 0, 0), MTLSizeMake(w, h, 1), nt, s, l, MTLOriginMake(0, 0, 0));
         }
+#ifdef GAME_OOT
+        aq_replaced();
+#endif
     }
     pthread_mutex_lock(&g_smu);
     e = nvn_hm_get(&g_stor_of_obj, &base_key);
@@ -6526,6 +6569,9 @@ static void up_flush(void) {
     cb_submit_label(cb, atomic_load(&g_cur_frame), "upload", 0, 0);
     [cb endCommandBuffer];
     q4_commit(cb, o);
+#ifdef GAME_OOT
+    aq_uploaded();
+#endif
     g_up_cb = nil; g_up_block = nil; g_up_block_off = g_up_block_size = 0; g_up_batch_bytes = 0; g_up_source_bytes = 0; g_up_block_pooled = 0; g_up_batch_pool = 0;
     g_up_sblock = nil; g_up_sblock_off = g_up_sblock_size = 0; g_up_sblock_pooled = 0; g_up_batch_spool = 0;
     [g_up_keep removeAllObjects];
@@ -15273,6 +15319,9 @@ static uint64_t gml_take(NvShader *sh,int stage,const uint64_t *slots,int resolv
    This never advances the logical fence, CPU post-ops, or arena retirement. */
 static void writer_boundary_seal(void) {
     if(!g_raw_writer_needs_seal)return;g_raw_writer_needs_seal=0;
+#ifdef GAME_OOT
+    if(aq_second())return;   // the tickets rise with the main queue; without one a reader waits for the submission
+#endif
     blit_close();mtl_sub_split_done(nil);
     if(!g_writer_event)g_writer_event=[g_dev newSharedEvent];
     uint64_t ticket=++g_writer_ticket;
@@ -16236,7 +16285,7 @@ static int pool_wait_precise_on(void) {
 static uint64_t pool_range_write_fence(const p_bind_buf *u) {
     if(g_pool_safe_epoch==g_pool_write_epoch)return 0;
     int precise=pool_wait_precise_on();
-    uint64_t done=precise?g_ev.signaledValue:__atomic_load_n(&g_done,__ATOMIC_ACQUIRE),fence=0;
+    uint64_t done=precise?gpu_done():__atomic_load_n(&g_done,__ATOMIC_ACQUIRE),fence=0;
     uint64_t writer_done=precise&&writer_boundary_on()?g_writer_event.signaledValue:0;
     if(!precise&&pend_hits(u->addr,u->size))return g_fence+1;
     if(g_pend_over_fence>done)fence=g_pend_over_fence;
@@ -16252,7 +16301,7 @@ static int pool_range_write_exact(const p_bind_buf *u,int *overflow) {
     *overflow=0;
     if(g_pool_safe_epoch==g_pool_write_epoch)return 0;
     int precise=pool_wait_precise_on();
-    uint64_t done=precise?g_ev.signaledValue:__atomic_load_n(&g_done,__ATOMIC_ACQUIRE);
+    uint64_t done=precise?gpu_done():__atomic_load_n(&g_done,__ATOMIC_ACQUIRE);
     uint64_t writer_done=precise&&writer_boundary_on()?g_writer_event.signaledValue:0;
     for(int i=0;i<g_npend;i++)if(g_pend_fence[i]>done&&u->addr<g_pend_hi[i]&&u->addr+u->size>g_pend_lo[i])return 1;
     for(int i=0;i<g_ngw;i++){const gw_t *w=&g_gw[i];if(w->ready_ticket&&w->ready_ticket<=writer_done)continue;if(w->fence>done&&w->lo<u->addr+u->size&&w->hi>u->addr)return 1;}
@@ -16281,7 +16330,7 @@ static void pool_inputs_wait(uint64_t fence) {
         // These ranges only describe GPU buffer writes (not CPU post-ops).
         // Metal commit feedback may arrive after unrelated later work; wait on
         // the queue's real GPU event without advancing the CPU post-op fence.
-        while(![g_ev waitUntilSignaledValue:fence timeoutMS:100]){
+        while(!gpu_wait(fence,100)){
             if(atomic_load(&g_last_commit_error))MDIE("descriptor input writer failed");
             if(__atomic_load_n(&g_done,__ATOMIC_ACQUIRE)>=fence)break;
         }
@@ -16291,6 +16340,9 @@ static void pool_inputs_wait(uint64_t fence) {
     }else{
         rp_end();upd_flush();blit_close();dispatch_semaphore_t ready=dispatch_semaphore_create(0);
         mtl_sub_split_done(ready);dispatch_semaphore_wait(ready,DISPATCH_TIME_FOREVER);
+#ifdef GAME_OOT
+        mtl_wait(g_fence,UINT64_MAX);   // earlier work of the other queue may still run
+#endif
         g_pool_safe_epoch=g_pool_write_epoch;g_pool_wait_current++;
     }
     if(atomic_load(&g_last_commit_error))MDIE("descriptor input synchronization failed");
@@ -16299,7 +16351,7 @@ static void pool_inputs_wait(uint64_t fence) {
 static void pool_inputs_wait_range(const p_bind_buf *u) {
     uint64_t fence=pool_range_write_fence(u);if(!fence)return;
     if(!writer_boundary_on()||!pool_wait_precise_on()||!g_writer_event){pool_inputs_wait(fence);return;}
-    uint64_t done=g_ev.signaledValue,ticket=0;int unknown=g_pend_over_fence>done;
+    uint64_t done=gpu_done(),ticket=0;int unknown=g_pend_over_fence>done;
     for(int i=0;i<g_npend;i++)if(g_pend_fence[i]>done&&u->addr<g_pend_hi[i]&&u->addr+u->size>g_pend_lo[i])unknown=1;
     for(int i=0;i<g_ngw;i++){
         const gw_t *w=&g_gw[i];if(w->fence<=done||w->lo>=u->addr+u->size||w->hi<=u->addr)continue;
@@ -23313,6 +23365,9 @@ static void dispatch(const p_dispatch *dp) {
         enc_b_end(g_blit); g_blit = nil;
         if (g_ind_splits++ % 20000 == 0) MLOG("indirect dispatch: the copy encoder ended before it, %llu times (%.16s)", (unsigned long long)g_ind_splits, cs->key);
     }
+#ifdef GAME_OOT
+    if (reuse) aq_encoder_class(ps.maxTotalThreadsPerThreadgroup);
+#endif
     int rangeless = cs_rangeless(cs); uint64_t host_ops = 0;
     if (reuse) { ce = disp_enc(rangeless); host_ops = g_dsp_host_ops; }
     else { if (g_blit) { enc_b_end(g_blit); g_blit = nil; } ce = pg_compute(); }
@@ -24402,6 +24457,9 @@ static void mtl_exec_list(const uint8_t *p) {
                     if (g_cg_pending) cg_flush();
                     if (g_hoist_n) MLOG("【红】guest queue stop with %d hoisted ops pending", g_hoist_n);
                     qo_push(p); g_qo_stopped = 1; g_exec_cur = NULL; return; }
+#ifdef GAME_OOT
+                { const qwait_ev *signalled = qwait_find(val, 0); if (signalled) aq_guest_wait(signalled->fence); }
+#endif
                 break; }
             case OP_SIGNAL_EVENT: { volatile uint32_t *val; uint32_t m, v; memcpy(&val, a, 8); memcpy(&m, (const uint8_t *)a + 8, 4); memcpy(&v, (const uint8_t *)a + 12, 4);
                 qwait_signal(val, m, v);
@@ -29119,6 +29177,9 @@ int mtl_probe_arg_epoch(void) {
 #include "nvn_memory_demand_probe.h"
 #include "nvn_stor_alias_probe.h"
 #include "nvn_arena_trim_probe.h"
+#ifdef GAME_OOT
+#include "nvn_async_queue_probe.h"
+#endif
 #include "nvn_cube_group_probe.h"
 #if defined(GAME_BOTW) || defined(GAME_OOT) || defined(GAME_SPLR)
 /* "ashot <path>" (botw.md, game-speed checks; at the end of the file so TOTK's line numbers stay as they were): the next
