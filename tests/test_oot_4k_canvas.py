@@ -71,7 +71,7 @@ int main(int argc, char **argv) {
 SAVED_HARNESS = r'''
 #include <stdio.h>
 #include <stdlib.h>
-enum { SETTINGS_OOT_SCREEN = 10, SETTINGS_OOT_3K = 11, SETTINGS_OOT_SCREEN_NATIVE = 12 };
+enum { SETTINGS_OOT_SCREEN_NATIVE = 12 };
 static int stored, have;
 static int settings_read_int(const char *name, int *value) { (void)name; if (!have) return 0; *value = stored; return 1; }
 %(function)s
@@ -175,12 +175,11 @@ class ResolutionRow(Compiled):
         self.settings = SETTINGS.read_text(encoding='utf-8')
         row = function(self.settings, 'settings_oot_output_row')
         self.labels = re.findall(r'settings_text\("([^"]+)","([^"]+)"\)', row)[1:]      # the first pair is the row's title
-        numbers = re.search(r'enum \{ SETTINGS_OOT_SCREEN = (\d+), SETTINGS_OOT_3K = (\d+), SETTINGS_OOT_SCREEN_NATIVE = (\d+) \};', self.settings)
-        self.screen, self.native_3k, self.screen_native = (int(n) for n in numbers.groups())
-        names = {'SETTINGS_OOT_SCREEN': self.screen, 'SETTINGS_OOT_3K': self.native_3k, 'SETTINGS_OOT_SCREEN_NATIVE': self.screen_native}
+        self.screen_native = int(re.search(r'enum \{ SETTINGS_OOT_SCREEN_NATIVE = (\d+) \};', self.settings).group(1))
+        names = {'SETTINGS_OOT_SCREEN_NATIVE': self.screen_native}
         choices = re.search(r'@\[(@0,@1,[^\]]*)\],\^int', row).group(1)
         self.offered = [names[n.strip('@()')] if '(' in n else int(n.strip('@')) for n in choices.split(',')]
-        self.fixed = [n for n in self.offered if n not in (self.screen, self.screen_native)]       # the screen's size is known at run time only
+        self.fixed = [n for n in self.offered if n != self.screen_native]       # the screen's size is known at run time only
         entries = re.search(r'runtime_oot_canvas_set\(int index, int live\) \{\s*static const struct \{[^}]*\} list\[\] = \{(.*?)\};',
                             self.patches, re.S).group(1)
         self.canvases = [(int(w), int(h), float(s.rstrip('f'))) for w, h, s in re.findall(r'\{(\d+),(\d+),([0-9.]+f?)\}', entries)]
@@ -188,26 +187,22 @@ class ResolutionRow(Compiled):
         self.windows = [(int(w), int(h)) for w, h in re.findall(r'\{(\d+),(\d+)\}', sizes)]
 
     def test_the_row_offers_every_choice_with_its_label(self):
-        self.assertEqual(self.offered, [0, 1, 2, 3, 4, 5, 11, 6, 7, 12, 10])
+        self.assertEqual(self.offered, [0, 1, 2, 3, 4, 5, 6, 7, 12])
         self.assertEqual(len(self.labels), len(self.offered))
         label = dict(zip(self.offered, self.labels))
-        self.assertEqual(label[self.screen], ('屏幕大小（%u×%u，3D 大小自动）', 'Screen size (%u×%u, automatic 3D size)'))
         self.assertEqual(label[self.screen_native], ('屏幕大小（%u×%u 原生）', 'Screen size (%u×%u native)'))
-        self.assertEqual(label[self.native_3k], ('3K（2880×1620 原生）', '3K (2880×1620 native)'))
         self.assertEqual(label[6], ('4K（2K 放大）', '4K (from 2K)'))
         self.assertEqual(label[7], ('4K（3840×2160 原生）', '4K (3840×2160 native)'))
         self.assertEqual(self.canvases[6][:2], (3840, 2160))
         self.assertAlmostEqual(self.canvases[6][2] * 3840, 2560, delta=1)       # the 3D picture: 2560x1440
         self.assertEqual(self.canvases[7], (3840, 2160, 1.0))
-        self.assertEqual(self.canvases[self.native_3k], (2880, 1620, 1.0))
 
     def test_the_native_screen_choice_keeps_the_3d_at_full_size(self):
-        numbers = re.search(r'enum \{ OOT_CANVAS_SCREEN = (\d+), OOT_CANVAS_SCREEN_NATIVE = (\d+) \};', self.patches)
-        self.assertEqual(tuple(int(n) for n in numbers.groups()), (self.screen, self.screen_native))
+        numbers = re.search(r'enum \{ OOT_CANVAS_SCREEN_NATIVE = (\d+) \};', self.patches)
+        self.assertEqual(int(numbers.group(1)), self.screen_native)
         self.assertEqual(self.canvases[self.screen_native], (0, 0, 1.0))      # no size: the screen's
         chosen = function(self.patches, 'runtime_oot_canvas_set')
-        self.assertIn('follow = index == OOT_CANVAS_SCREEN, screen = follow || index == OOT_CANVAS_SCREEN_NATIVE', chosen)
-        self.assertIn('if (follow) oot_drs_start(h);', chosen)                # only the automatic choice moves the 3D's size
+        self.assertIn('screen = index == OOT_CANVAS_SCREEN_NATIVE', chosen)
 
     def test_every_offered_canvas_fits_the_window_textures(self):
         size = re.search(r'patch_oot_window_textures\(Module \*m\) \{\s*const char \*e = getenv\("OOT_FB_SIZE"\); unsigned w = (\d+), h = (\d+);',
@@ -234,12 +229,13 @@ class ResolutionRow(Compiled):
         for index in self.offered:
             self.assertEqual(got[str(index)], str(index), index)
         self.assertEqual(got['8'], '0')                          # the old number of "720p from 480p"
-        for other in ('-1', '9', '13'):
+        for other in ('-1', '9', '10', '11', '13'):
             self.assertEqual(got[other], '1', other)
         # OOT_CANVAS: another default; a saved choice wins
-        start = self.saved(text, {'OOT_CANVAS': '10'})
-        self.assertEqual((start['none'], start['3']), ('10', '3'))
-        self.assertEqual(self.saved(text, {'OOT_CANVAS': '9'})['none'], '1')
+        start = self.saved(text, {'OOT_CANVAS': '12'})
+        self.assertEqual((start['none'], start['3']), ('12', '3'))
+        for other in ('9', '10', '11'):
+            self.assertEqual(self.saved(text, {'OOT_CANVAS': other})['none'], '1', other)
         # the check sees the change: with the range before 2026-11-18 both 4K choices fell back to the default
         before = self.saved(text.replace('v<=7', 'v<6'))
         self.assertEqual((before['6'], before['7']), ('1', '1'))

@@ -551,7 +551,7 @@ void mtl_set_frame(uint64_t f);
 void mtl_ub_present(double iv_ms);   // 同进程交替测量（DM_NVN_UB）：出图线程每帧报实际上屏间隔 | Same-process alternating measurement (DM_NVN_UB): the present thread reports the actual present interval every frame
 double mtl_gpu_ms(uint64_t f);
 double mtl_gpu_busy_ms_newest(uint64_t *frame);   // the GPU busy time of the newest finished frame (and its number), or -1 (nvn_mtl.m)
-#if defined(GAME_TOTK2) || (defined(GAME_OOT) && !TARGET_OS_IPHONE)   // the builds whose 3D size follows the GPU time
+#if defined(GAME_TOTK2) || (defined(GAME_OOT) && !TARGET_OS_IPHONE)   // the builds that record each frame's GPU cost
 #define GPU_COST_RECORDS 1
 double mtl_gpu_cost_ms(uint64_t f);                 // frame f's GPU cost, the idle between commits of a queued frame included (gpu_cost.h), or -1
 double mtl_gpu_cost_ms_newest(uint64_t *frame);     // the newest finished frame's GPU cost, else its busy time, or -1

@@ -3947,8 +3947,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     uint64_t f = g_frame, ps, dr; mtl_stats(&ps, &dr);
     trow(f, "@present_guest_ticks", o->interval);
     trow(f, "@present_effective_ticks", present_ticks(o));
-#if GPU_COST_RECORDS
-    if (frame_rec()) trow(f, "@drs_level", dm_drs_level());   // 0 = the first level below full size; -1 = not known (no level hook: TOTK_DRS_STEPS=0). Ocarina of Time: the 3D's size in percent of the canvas
+#ifdef GAME_TOTK2
+    if (frame_rec()) trow(f, "@drs_level", dm_drs_level());   // 0 = the first level below full size; -1 = not known (no level hook: TOTK_DRS_STEPS=0)
 #endif
 #if defined(GAME_OOT) && !TARGET_OS_IPHONE
     if (frame_rec() && dm_step_ratio) trow(f, "@step_ratio", dm_step_ratio());   // the game logic's step in 1/60 s

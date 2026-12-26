@@ -245,7 +245,7 @@ static int netbp_dispatch(NvShader *cs) {
     }
     rp_end(); blit_close(); rs_sync();   // MetalFX encodes on the command buffer itself
     pt_mark(g_cb, 'X', nil);
-    // T has the 3D's size, so a new 3D size (oot_drs.h) needs its own scaler: 2-3 ms on the background queue. Wait for it, because this frame's
+    // T has the 3D's size, so a new 3D size needs its own scaler: 2-3 ms on the background queue. Wait for it, because this frame's
     // C was not made: without a scaler the network would show the picture of an older frame.
     for (int i = 0; i < NB_WAIT_POLLS && !mfxup_prepare(MFXUP_DOCKED, t, g_nb_own ? nil : o, o.width, o.height, MFXUP_PERCEPTUAL); i++) usleep(1000);
     id<MTLTexture> w = mfxup_encode_ex(MFXUP_DOCKED, g_cb, t, cw, ch, g_nb_own ? nil : o, o.width, o.height, MFXUP_PERCEPTUAL);

@@ -22,7 +22,6 @@ C_TESTS = \
 	totk_patch_layout \
 	totk_ui_heap \
 	drs_levels \
-	oot_drs \
 	gmem_pages \
 	fs_path \
 	feedback_settings \

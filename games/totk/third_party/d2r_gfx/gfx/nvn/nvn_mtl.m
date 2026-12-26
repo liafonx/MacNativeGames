@@ -3681,9 +3681,9 @@ static uint64_t g_up_total_ns;   // 上传累计耗时（与逐帧 @upload_ms �
 static struct { _Atomic uint64_t frame, ns, t0, t1; _Atomic int pending; } g_gpu[GRING];   // t0 / t1：该帧最早 GPUStart / 最晚 GPUEnd（mach 绝对时间 ns） | t0 / t1: the frame's earliest GPUStart / latest GPUEnd (mach absolute time, ns)
 #if GPU_COST_RECORDS   // nvn_obj.h
 #include "gpu_cost.h"
-/* The dynamic resolution of Tears of the Kingdom NS2 (runtime/tk2_drs.h) and of Ocarina of Time on the Mac
-   (games/oot/runtime/oot_drs.h) steers on each frame's GPU cost (gpu_cost.h, mtl_gpu_cost_ms): one record per commit, in
-   commit order; a frame's records lie between its first and last sequence number (g_gpu_s0 / g_gpu_s1). */
+/* Each frame's GPU cost (gpu_cost.h, mtl_gpu_cost_ms): the dynamic resolution of Tears of the Kingdom NS2 steers on it
+   (runtime/tk2_drs.h), and the frame table shows it. One record per commit, in commit order; a frame's records lie between
+   its first and last sequence number (g_gpu_s0 / g_gpu_s1). */
 #define CRING 8192
 static struct { _Atomic uint64_t seq, frame, commit, end; } g_crec[CRING];   // commit: CPU clock at commit; end: GPUEnd (mach ns)
 static _Atomic uint64_t g_cseq = 1, g_crec_f[GRING], g_gpu_s0[GRING], g_gpu_s1[GRING];   // g_crec_f: the frame whose first / last sequence number a slot holds
