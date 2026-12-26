@@ -9,12 +9,13 @@ static int raw_write_domain_on(void) {
     if(v<0){const char *s=getenv("OOT_RAW_WRITE_DOMAIN");v=!TARGET_OS_IPHONE&&s&&atoi(s)!=0;atomic_store(&g_raw_write_domain,v);}
     return !TARGET_OS_IPHONE&&v;
 }
-/* Every guard word equals the immutable uniform bytes bound to this dispatch. */
+/* Every guard word equals the immutable uniform bytes bound to this dispatch, or lies in "word".."max". */
 static int raw_write_guards_match(NvShader *sh,NSArray *guards,int stage,const uint64_t *slots,int resolved) {
     for(NSDictionary *g in guards){
         if(![g isKindOfClass:NSDictionary.class]||![g[@"reg"] isKindOfClass:NSNumber.class]||![g[@"offset"] isKindOfClass:NSNumber.class]||![g[@"word"] isKindOfClass:NSNumber.class])return 0;
-        uint64_t reg=[g[@"reg"] unsignedLongLongValue],off=[g[@"offset"] unsignedLongLongValue],word=[g[@"word"] unsignedLongLongValue];
-        if(reg>=16||off>65532||off%4||word>UINT32_MAX)return 0;
+        uint64_t reg=[g[@"reg"] unsignedLongLongValue],off=[g[@"offset"] unsignedLongLongValue],word=[g[@"word"] unsignedLongLongValue],max=word;
+        if(g[@"max"]){if(![g[@"max"] isKindOfClass:NSNumber.class])return 0;max=[g[@"max"] unsignedLongLongValue];}
+        if(reg>=16||off>65532||off%4||word>max||max>UINT32_MAX)return 0;
         const p_bind_buf *u=&S.ubo[stage][reg];if(u->size<off+4||u->size>65536)return 0;
         int matched=0;NSNumber *arg=g[@"arg_id"];
         if(arg&&(![arg isKindOfClass:NSNumber.class]||arg.unsignedLongLongValue>=NVN_REFL_MAXB))return 0;
@@ -24,7 +25,7 @@ static int raw_write_guards_match(NvShader *sh,NSArray *guards,int stage,const u
             if(arg){if(b->kind!=NVN_RB_CBUF||b->aid!=arg.unsignedLongLongValue)continue;}
             else if(b->kind!=NVN_RB_CBUF&&b->kind!=NVN_RB_UBOP)continue;
             const uint8_t *bytes=bound_uniform_bytes(slots[b->aid],(size_t)u->size,nil);
-            uint32_t actual=0;if(!bytes)return 0;memcpy(&actual,bytes+off,4);if(actual!=word)return 0;matched=1;
+            uint32_t actual=0;if(!bytes)return 0;memcpy(&actual,bytes+off,4);if(actual<word||actual>max)return 0;matched=1;
         }
         if(!matched)return 0;
     }
@@ -36,7 +37,11 @@ static int raw_write_domain_match(NvShader *sh,NSDictionary *d,int stage,const u
     NSArray *grid=d[@"grid"],*local=d[@"local"],*guards=d[@"guards"],*ranges=d[@"high_intervals"];
     if(![grid isKindOfClass:NSArray.class]||grid.count!=3||![local isKindOfClass:NSArray.class]||local.count!=3||
        ![guards isKindOfClass:NSArray.class]||!guards.count||guards.count>256||![ranges isKindOfClass:NSArray.class]||!ranges.count||ranges.count>64)return 0;
-    for(int k=0;k<3;k++)if(![grid[k] isKindOfClass:NSNumber.class]||![local[k] isKindOfClass:NSNumber.class]||[grid[k] unsignedLongLongValue]!=g_dispatch_grid[k]||[local[k] unsignedLongLongValue]!=sh->rf.tg[k])return 0;
+    int smaller=[d[@"grid_max"] isKindOfClass:NSNumber.class]&&[d[@"grid_max"] intValue]==1;   // the proof holds for every smaller grid too
+    for(int k=0;k<3;k++){
+        if(![grid[k] isKindOfClass:NSNumber.class]||![local[k] isKindOfClass:NSNumber.class]||[local[k] unsignedLongLongValue]!=sh->rf.tg[k])return 0;
+        uint64_t n=[grid[k] unsignedLongLongValue];if(smaller?n<g_dispatch_grid[k]:n!=g_dispatch_grid[k])return 0;
+    }
     if(!raw_write_guards_match(sh,guards,stage,slots,resolved))return 0;
     uint64_t last=0;int first=1;
     for(NSArray *r in ranges){
@@ -92,7 +97,21 @@ static int raw_write_domain_probe(void) {
         ((uint32_t *)cpu)[0]^=1;
         g_dispatch_domain_direct=0;if(raw_write_domain_match(sh,proof,5,slots,1))MDIE("write-domain accepted indirect grid");checked++;
         g_dispatch_domain_direct=1;g_dispatch_grid[0]++;if(raw_write_domain_match(sh,proof,5,slots,1))MDIE("write-domain accepted changed grid");checked++;
-        g_dispatch_grid[0]--;g_dispatch_domain_simd=64;if(raw_write_domain_match(sh,proof,5,slots,1))MDIE("write-domain accepted different simd width");checked++;
+        g_dispatch_grid[0]--;
+        {   // a proof for a range of words and for every smaller grid
+            NSMutableDictionary *wide=[proof mutableCopy];wide[@"grid_max"]=@1;
+            uint32_t grids[3]={168,169,170};
+            for(int k=0;k<3;k++){g_dispatch_grid[0]=grids[k];if(raw_write_domain_match(sh,wide,5,slots,1)!=(k<2))MDIE("write-domain upper-bound grid %u",grids[k]);checked++;}
+            g_dispatch_grid[0]=169;
+            uint32_t span[4][3]={{0x12345600,0x123456ff,1},{0x12345678,0x12345678,1},{0x12345679,0x123456ff,0},{0,0x12345677,0}};
+            for(int k=0;k<4;k++){
+                wide[@"guards"]=@[@{@"reg":@0,@"offset":@0,@"word":@(span[k][0]),@"max":@(span[k][1])}];
+                if(raw_write_domain_match(sh,wide,5,slots,1)!=(int)span[k][2])MDIE("write-domain word range %d",k);checked++;
+            }
+            wide[@"guards"]=@[@{@"reg":@0,@"offset":@0,@"word":@0x12345678,@"max":@0x12345677}];
+            if(raw_write_domain_match(sh,wide,5,slots,1))MDIE("write-domain accepted an empty word range");checked++;
+        }
+        g_dispatch_domain_simd=64;if(raw_write_domain_match(sh,proof,5,slots,1))MDIE("write-domain accepted different simd width");checked++;
         g_dispatch_domain_simd=32;if(raw_write_domain_match(sh,proof,1,slots,1)||raw_write_domain_match(sh,proof,5,slots,0))MDIE("write-domain accepted unknown stage/input");checked++;
         {   // exact byte refinement: accepted only with its own guards, inside a proved stripe, ordered
             uint64_t s14=UINT64_C(14)<<32;

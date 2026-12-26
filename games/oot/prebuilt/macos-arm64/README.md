@@ -45,6 +45,8 @@ Chain `oot-native-v31-raw-base` looks up the memory pool of a guest pointer once
 
 Chain `oot-native-v32-live-registers` drops register merges whose value no later read can reach (patch `0035`). The flags that stand for the game's jumps hide this from the host compiler, which carried the old values through every round of a light loop: six of the ten heaviest pixel shaders lose 9 to 11 % of their machine instructions and most of their spill. It also names the buffers of the v31 lookup without an address-of expression, because the reflection takes that form for a store.
 
+`oot_write_proof.dylib` bounds the addresses that a compute shader's raw stores can reach (`RawWriteProof.cs`). It follows the branch decisions on the way to a store, and it widens uniform words that do not move the stores: a guard is then a range (`word` to `max`) or absent, so one proof holds while counts, times and seeds change. `"grid_max": 1` marks a proof that also covers every smaller dispatch. What it learned about a shader's words makes the later proofs of that shader take 0.4 s instead of 3 to 5 s. `games/oot/tests/raw_write_proof.py` compares it with an independent simulation of every thread.
+
 ## Licences of what is compiled in
 
 `totk_xlate` contains, besides this repository's own MIT code and Ryujinx's shader recompiler (MIT; see `THIRD_PARTY_NOTICES.md` at the repository root):

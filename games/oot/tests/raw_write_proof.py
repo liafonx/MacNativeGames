@@ -74,6 +74,109 @@ def fixture(operation=128, literal=3, hidden=False, atomic=False, wide_branch=Fa
     return struct.pack('<' + 'I' * len(words), *words)
 
 
+class Shader:
+    """A compute shader with branches in the same writer ABI; `k` numbers its threads over all groups."""
+
+    def __init__(self, words):
+        self.variables, self.rows, self.constants, self.next = [], [], {}, 300
+        self.words = words
+        group, local = self.op(61, 4, 30), self.op(61, 4, 31)
+        self.k = self.op(128, 2, self.op(132, 2, self.op(81, 2, group, 0), self.const(32)), self.op(81, 2, local, 0))
+
+    def op(self, code, kind, *operands):
+        self.next += 1
+        self.rows.append(instruction(code, kind, self.next, *operands))
+        return self.next
+
+    def const(self, value):
+        return self.constants.setdefault(value & MASK, 1000 + len(self.constants))
+
+    def word(self, index):
+        return self.op(61, 2, self.op(65, 22, 25, self.const(index)))
+
+    def branch(self, condition):
+        """if (condition): opens the true block, returns the label that end() closes."""
+        self.next += 2
+        true, merge = self.next - 1, self.next
+        self.rows += [instruction(247, merge, 0), instruction(250, condition, true, merge), instruction(248, true)]
+        return merge
+
+    def end(self, merge):
+        self.rows += [instruction(249, merge), instruction(248, merge)]
+
+    def write(self, low, high):
+        self.next += 2   # each call has its own two argument variables, as in the translator's output
+        a, b = self.next - 1, self.next
+        self.variables += [instruction(59, 6, a, 7), instruction(59, 6, b, 7)]
+        self.rows += [instruction(62, a, low), instruction(62, b, high)]
+        self.op(57, 1, 200, a, b)
+
+    def code(self):
+        whole = fixture()
+        words = list(struct.unpack('<' + 'I' * (len(whole) // 4), whole))
+        rows, at = [], 5
+        while at < len(words):
+            rows.append(words[at:at + (words[at] >> 16)])
+            at += words[at] >> 16
+        entry = next(i for i, row in enumerate(rows) if row[0] & 0xffff == 54 and row[2] == 100)
+        head, first = [], True
+        for row in rows[:entry]:
+            op = row[0] & 0xffff
+            if op == 30:
+                row = instruction(30, 20, *[2] * self.words)   # the uniform block has `words` uints
+            if op == 72:
+                head += [instruction(72, 20, i, 35, 4 * i) for i in range(self.words)]
+                continue
+            if op == 54 and first:   # constants come before the first function
+                head += [instruction(43, 2, ident, value) for value, ident in self.constants.items()]
+                first = False
+            head.append(row)
+        rows = head + [instruction(54, 1, 100, 0, 8), instruction(248, 101)] + self.variables + self.rows + [instruction(253), instruction(56)]
+        flat = [0x07230203, 0x00010300, 0, 2000, 0] + [w for row in rows for w in row]
+        return struct.pack('<' + 'I' * len(flat), *flat)
+
+
+def branch_cases():
+    """(name, shader, words, writes(k, words) -> [(low, high)], what the loosened guards must allow)"""
+    # A literal select whose condition the branch around the call decides: the other arm is dead.
+    s = Shader(1)
+    c = s.op(176, 3, s.k, s.const(4))
+    m = s.branch(c)
+    s.write(s.const(0), s.op(128, 2, s.word(0), s.op(132, 2, s.op(169, 2, c, s.const(0), s.const(1)), s.const(0x7fffffff))))
+    s.end(m)
+    yield 'select', s.code(), [14], lambda k, w: [(0, w[0])] if k < 4 else [], {}
+    # r = far; if (c) r = 7; if (!c) r = 8: the far value never reaches the write.
+    s = Shader(1)
+    c = s.op(176, 3, s.k, s.const(4))
+    start = 101
+    m = s.branch(c)
+    one = s.next - 1
+    s.end(m)
+    r1 = s.op(245, 2, s.const(MASK - 14), start, s.const(7), one)
+    n = s.op(168, 3, c)
+    m2 = s.branch(n)
+    two = s.next - 1
+    s.end(m2)
+    r2 = s.op(245, 2, r1, m, s.const(8), two)
+    s.write(s.const(0), s.op(128, 2, r2, s.word(0)))
+    yield 'cascade', s.code(), [14], lambda k, w: [(0, w[0] + (7 if k < 4 else 8))], {}
+    # A call behind k < 4 and k >= 8 never runs; its address must not spoil the proof.
+    s = Shader(1)
+    m = s.branch(s.op(176, 3, s.k, s.const(4)))
+    m2 = s.branch(s.op(174, 3, s.k, s.const(8)))
+    s.write(s.const(0), s.op(130, 2, s.k, s.const(9)))
+    s.end(m2)
+    s.end(m)
+    s.write(s.const(0), s.word(0))
+    yield 'dead call', s.code(), [14], lambda k, w: [(0, w[0])], {}
+    # Word 0 = address, 1 = item count, 2 = a float whose low bits only move the write a little.
+    s = Shader(3)
+    m = s.branch(s.op(176, 3, s.k, s.word(1)))
+    s.write(s.op(132, 2, s.k, s.const(4)), s.op(128, 2, s.word(0), s.op(199, 2, s.word(2), s.const(7))))
+    s.end(m)
+    yield 'loose', s.code(), [0x12345, 5, 0x3f800000], lambda k, w: [(4 * k, w[0] + (w[2] & 7))] if k < w[1] else [], {1: 1023, 2: MASK}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--library', type=Path, required=True)
@@ -88,9 +191,10 @@ def main():
     comparisons = 0
     reports = []
 
-    def run(code, word, immutable=True, bind=True):
-        request = dict(abi=1, spirv=base64.b64encode(code).decode(), grid=[16, 1, 1], local=[32, 1, 1], simd_width=32,
-                       bindings=[dict(name='u', reg=0, arg_id=0, immutable=immutable, data=base64.b64encode(struct.pack('<I', word)).decode())] if bind else [])
+    def run(code, word, immutable=True, bind=True, grid=16):
+        words = word if isinstance(word, list) else [word]
+        request = dict(abi=1, spirv=base64.b64encode(code).decode(), grid=[grid, 1, 1], local=[32, 1, 1], simd_width=32,
+                       bindings=[dict(name='u', reg=0, arg_id=0, immutable=immutable, data=base64.b64encode(struct.pack('<' + 'I' * len(words), *words)).decode())] if bind else [])
         reply = ctypes.create_string_buffer(131072)
         n = prove(json.dumps(request).encode(), reply, len(reply))
         assert n > 0
@@ -131,6 +235,27 @@ def main():
         comparisons += 1
         assert any(a <= high << 32 and (high << 32) + 4 <= b for a, b in wide['byte_intervals']), wide
         comparisons += 1
+    for name, code, words, writes, loose in branch_cases():
+        for base in (words[0], words[0] + 6):   # a second place: the same shader with its buffer elsewhere
+            words = [base] + words[1:]
+            result = run(code, words)
+            assert result['ok'] and result['grid_max'] == 1, (name, result)
+            guards = {g['offset'] // 4: g for g in result['byte_guards']}
+            assert guards[0]['word'] == base and 'max' not in guards[0], (name, guards)
+            for index, top in loose.items():
+                assert index not in guards if top == MASK else (guards[index]['word'], guards[index]['max']) == (0, top), (name, guards)
+            tries = [words] + [[base] + [rng.randrange(loose[i] + 1) if i in loose else words[i] for i in range(1, len(words))] for _ in range(20)]
+            for value in tries:   # every input that the guards accept, also with fewer groups
+                for k in range(16 * 32):
+                    for low, high in writes(k, value):
+                        address = (high << 32) + low
+                        assert any(a <= high <= b for a, b in result['high_intervals']), (name, k, value, result)
+                        assert any(a <= address and address + 4 <= b for a, b in result['byte_intervals']), (name, k, value, result)
+                        comparisons += 2
+            span = sum(b - a for a, b in result['byte_intervals'])
+            assert span <= 8 * 4 * 512, (name, span)   # the proof stays narrow
+        reports.append(dict(case=name, intervals=result['high_intervals'], guards=result['byte_guards']))
+        (args.work / f'case-{name.replace(" ", "-")}.spv').write_bytes(code)
     for name, result in [('unattested-store', run(fixture(hidden=True), 7)),
                          ('mutable-uniform', run(fixture(), 7, immutable=False)),
                          ('missing-uniform', run(fixture(), 7, bind=False)),
@@ -140,7 +265,7 @@ def main():
         comparisons += 1
     output = dict(ok=True, comparisons=comparisons, cases=reports, scope='synthetic range/ABI checks; no game FPS claim')
     (args.work / 'results.json').write_text(json.dumps(output, indent=2) + '\n')
-    print(f'raw-write-proof: pass {comparisons} independent comparisons; exact byte refinement, ordinary/atomic stores, uint32 wrap/shift, 64-bit unknown branch and four rejection controls')
+    print(f'raw-write-proof: pass {comparisons} independent comparisons; exact byte refinement, ordinary/atomic stores, uint32 wrap/shift, 64-bit unknown branch, branch decisions, word ranges and four rejection controls')
 
 
 if __name__ == '__main__':

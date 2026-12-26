@@ -111,7 +111,7 @@ class WhatEachDependsOn(unittest.TestCase):
 @unittest.skipUnless(all(os.environ.get(k) for k in ('MNG_OOT_PROBE', 'MNG_OOT_GAME_DATA', 'MNG_OOT_REWRITTEN')),
                      'requires the built OOT Metal runtime and verified local data')
 class PoolSetProbe(unittest.TestCase):
-    CHECKED = 379   # 367 before 2026-11-18; 4 for the exact ID set and 3 for the captures (pool_ids_probe), 5 for the raw table (gmem_list_gen_probe)
+    CHECKED = 411   # 367 before 2026-11-18; 4 for the exact ID set and 3 for the captures (pool_ids_probe), 5 for the raw table (gmem_list_gen_probe), 32 for guards with a range and for smaller grids (raw_write_domain_probe)
 
     def run_probe(self, **switches):
         env = dict(os.environ, **switches, TOTK_GAME_DATA=os.environ['MNG_OOT_GAME_DATA'], TOTK_SLOT_OWNER='claude',

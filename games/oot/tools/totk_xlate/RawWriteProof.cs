@@ -138,6 +138,10 @@ static class RawWriteProof
         readonly Dictionary<uint, Dictionary<uint, uint[]>> baseCfg = new();
         readonly Dictionary<uint, HashSet<uint>> baseReach = new();
         readonly Dictionary<uint, Dictionary<uint, HashSet<uint>>> baseDom = new();
+        readonly Dictionary<uint, Dictionary<uint, List<uint>>> preds = new();
+        readonly Dictionary<(int, int, uint), Range> loose;
+        readonly Dictionary<(uint, uint), Range> spans = new();
+        bool loopsKnown;
         uint entry;
         int budget = 2_000_000;
         void Tick(int n = 1) { if ((budget -= n) < 0) throw new InvalidOperationException("analysis budget exhausted"); }
@@ -149,8 +153,20 @@ static class RawWriteProof
             if (r.Any(v => v == 0 || v > 1_048_576)) throw new InvalidOperationException("dispatch shape unsupported");
             return r;
         }
-        public Analyzer(JsonObject request)
+        // The word of a bound uniform buffer, or null.
+        public static uint? Word(JsonObject request, (int Reg, int Arg, uint Offset) key)
         {
+            foreach (JsonObject b in request["bindings"].AsArray())
+                if ((int)b["reg"] == key.Reg && ((int?)b["arg_id"] ?? 0) == key.Arg)
+                {
+                    byte[] data = Convert.FromBase64String((string)b["data"]);
+                    return key.Offset + 4 <= data.Length ? BitConverter.ToUInt32(data, (int)key.Offset) : null;
+                }
+            return null;
+        }
+        public Analyzer(JsonObject request, Dictionary<(int, int, uint), Range> loose)
+        {
+            this.loose = loose;
             if ((int?)request["abi"] != 1) throw new InvalidOperationException("raw write ABI missing");
             grid = Triplet(request["grid"]); local = Triplet(request["local"]);
             simd = (uint?)request["simd_width"] ?? 0;
@@ -251,6 +267,8 @@ static class RawWriteProof
                     };
                     if (f.Succ[b].Any(v => !f.Blocks.ContainsKey(v))) throw new InvalidOperationException("invalid branch target");
                 }
+                var into = preds[functions.First(v => v.Value == f).Key] = new();
+                foreach (var (b, next) in f.Succ) foreach (uint s in next.Distinct()) { if (!into.TryGetValue(s, out var l)) into[s] = l = new(); l.Add(b); }
                 Recompute(f, true);
             }
         }
@@ -354,7 +372,8 @@ static class RawWriteProof
             foreach (uint idx in path)
             {
                 Inst v = Def(t); ulong[] iv = Values(Eval(idx));
-                if (iv == null || iv.Length == 0) return Unsupported;
+                if (iv == null) return Unsupported;
+                if (iv.Length == 0) return new(Array.Empty<Range>()); // the load never runs
                 if (v.Op == Op.OpTypeStruct)
                 {
                     if (iv.Length != 1 || iv[0] >= (ulong)v.A.Length || !members.TryGetValue((t, (uint)iv[0], (uint)Decoration.Offset), out uint delta)) return Unsupported;
@@ -377,6 +396,12 @@ static class RawWriteProof
             var result = new List<Value>();
             foreach (ulong off in offsets)
             {
+                if (loose.TryGetValue((regs[p], aids[p], (uint)off), out Range span))
+                {
+                    result.Add(new(new[] { span }));
+                    if (span.Hi - span.Lo < Mask) spans[(p, (uint)off)] = span;
+                    continue;
+                }
                 uint word = BitConverter.ToUInt32(data, (int)off);
                 reads[(p, (uint)off)] = word; result.Add(Const(word));
             }
@@ -440,19 +465,22 @@ static class RawWriteProof
             }
             if (op == Op.OpPhi)
             {
-                var leaves = new List<Value>(); var seen = new HashSet<uint>();
-                var pending = new Stack<uint>(); pending.Push(x.Id);
-                while (pending.TryPop(out uint id))
+                // Each arm keeps the branch decisions on its way: "if (c) r = 9; if (!c) r = 8;" never keeps the old r.
+                var leaves = new List<Value>(); var seen = new HashSet<(uint, string)>();
+                var pending = new Stack<(uint Id, SortedDictionary<uint, uint> Path)>(); pending.Push((x.Id, new()));
+                while (pending.TryPop(out var item))
                 {
-                    Tick(); if (!seen.Add(id)) continue;
+                    var (id, path) = item;
+                    if (seen.Count > 512) path = new(); // many paths: go on without decisions
+                    Tick(); if (!seen.Add((id, string.Join(",", path)))) continue;
                     Inst v = Def(id);
                     if (v.Op == Op.OpPhi)
                     {
                         Function f = functions[v.Fn];
                         for (int k = 0; k < v.A.Length; k += 2)
-                            if (f.Reach.Contains(v.A[k + 1]) && f.Succ[v.A[k + 1]].Contains(v.Block)) pending.Push(v.A[k]);
+                            if (f.Reach.Contains(v.A[k + 1]) && f.Succ[v.A[k + 1]].Contains(v.Block) && Follow(path, v.A[k + 1], v.Block, v.Fn) is { } next) pending.Push((v.A[k], next));
                     }
-                    else if ((v.Op is Op.OpCopyObject or Op.OpBitcast) && Bits32(v.Type) && Bits32(Def(v.A[0]).Type)) pending.Push(v.A[0]);
+                    else if ((v.Op is Op.OpCopyObject or Op.OpBitcast) && Bits32(v.Type) && Bits32(Def(v.A[0]).Type)) pending.Push((v.A[0], path));
                     else leaves.Add(Eval(id));
                 }
                 return leaves.Count == 0 ? Shape(x.Type) : Union(leaves);
@@ -460,8 +488,9 @@ static class RawWriteProof
             if (op == Op.OpSelect)
             {
                 // Both literal Boolean arms bound a carry without reading its operands.
+                // A branch that dominates this call may already decide the condition: then only one arm is live.
                 if (constants.TryGetValue(a[1], out uint t) && constants.TryGetValue(a[2], out uint f) && t <= 1 && f <= 1)
-                    return Union(new[] { Const(t), Const(f) });
+                    return facts.TryGetValue(a[0], out uint known) ? Const(known != 0 ? t : f) : Union(new[] { Const(t), Const(f) });
                 Value cond = Eval(a[0]); var ds = new List<Value>();
                 if (Contains(cond, 1)) ds.Add(Eval(a[1]));
                 if (Contains(cond, 0)) ds.Add(Eval(a[2]));
@@ -503,6 +532,27 @@ static class RawWriteProof
             { Value d = Eval(a[0]); return d.R == null ? Full : Normal(d.R.Select(r => new Range(Mask ^ r.Hi, Mask ^ r.Lo))); }
             if (op == Op.OpSNegate && Int32(x.Type)) return Binary(Op.OpISub, Const(0), Eval(a[0]));
             return Shape(x.Type);
+        }
+        // The decisions of `path` and those that lead over the edge from -> to; null when they contradict each other.
+        // Only conditions outside loops count: they have one value in an invocation.
+        SortedDictionary<uint, uint> Follow(SortedDictionary<uint, uint> path, uint from, uint to, uint fn)
+        {
+            if (!loopsKnown) return path;
+            var next = new SortedDictionary<uint, uint>(path);
+            for (int n = 0; n < 8; n++)
+            {
+                Inst x = functions[fn].Blocks[from][^1];
+                if (x.Op == Op.OpBranchConditional && x.A[1] != x.A[2] && Stable(x.A[0]))
+                {
+                    uint c = x.A[0], v = to == x.A[1] ? 1u : 0;
+                    for (Inst d = Def(c); d.Op is Op.OpLogicalNot or Op.OpCopyObject; d = Def(c)) { if (d.Op == Op.OpLogicalNot) v = 1 - v; c = d.A[0]; }
+                    if (next.TryGetValue(c, out uint old) && old != v) return null;
+                    next[c] = v;
+                }
+                if (!preds[fn].TryGetValue(from, out var p) || p.Count != 1) break;
+                to = from; from = p[0];
+            }
+            return next;
         }
         void Clear() { memo.Clear(); active.Clear(); }
         void Prune(bool dom, int iterations)
@@ -628,13 +678,15 @@ static class RawWriteProof
                 foreach (uint b in f.Reach)
                     if (f.Succ[b].Any(s => Reaches(f.Succ, s, b))) cyclic.Add(b);
             }
+            loopsKnown = true;
             var results = new List<Value>(); var callResults = new JsonArray();
             foreach (Inst call in calls.Where(x => baseReach[x.Fn].Contains(x.Block)))
             {
                 Context(call); uint p = call.A[2]; Inst var = Def(p);
                 if (var.Op != Op.OpVariable || var.A[0] != (uint)StorageClass.Function || Root(p) != p) throw new InvalidOperationException("writer high argument unsupported");
                 Value d = LocalLoad(p, new(), call);
-                if (d.R == null || d.R.Length == 0 || d.R.Any(r => r.Hi == Mask)) throw new InvalidOperationException("unbounded write address at call " + call.Id + " high=" + p);
+                if (d.R is { Length: 0 }) continue; // no value fits the branches before this call: it never runs
+                if (d.R == null || d.R.Any(r => r.Hi == Mask)) throw new InvalidOperationException("unbounded write address at call " + call.Id + " high=" + p);
                 // A scalar store may cross the 4-GiB boundary. The ABI promises a
                 // maximum 4-byte access per helper, so include its successor stripe.
                 d = Normal(d.R.SelectMany(r => new[] { r, new Range(r.Lo + 1, r.Hi + 1) }));
@@ -642,9 +694,10 @@ static class RawWriteProof
             }
             Value domain = Union(results);
             if (domain.R == null || domain.R.Length == 0 || domain.R.Any(r => r.Hi == Mask)) throw new InvalidOperationException("empty or unbounded proof");
-            var highReads = new Dictionary<(uint, uint), uint>(reads);
-            var proof = new JsonObject { ["ok"] = true, ["abi"] = 1, ["grid"] = JsonTriplet(grid), ["local"] = JsonTriplet(local), ["simd_width"] = simd,
-                ["guards"] = Guards(highReads), ["high_intervals"] = JsonRanges(domain), ["calls"] = callResults, ["analysis_steps"] = 2_000_000 - budget };
+            var highReads = new Dictionary<(uint, uint), uint>(reads); var highSpans = new Dictionary<(uint, uint), Range>(spans);
+            // The write ranges only grow with the grid: the proof holds for every smaller grid too.
+            var proof = new JsonObject { ["ok"] = true, ["abi"] = 1, ["grid"] = JsonTriplet(grid), ["grid_max"] = 1, ["local"] = JsonTriplet(local), ["simd_width"] = simd,
+                ["guards"] = Guards(highReads, highSpans), ["high_intervals"] = JsonRanges(domain), ["calls"] = callResults, ["analysis_steps"] = 2_000_000 - budget };
             // Refinement (2026-11-08): the helper writes the 4-byte word at (high << 32) + low,
             // so the low word's range narrows each 4-GiB stripe to exact bytes. Its extra
             // uniform reads become separate guards: when they do not match at a dispatch,
@@ -656,20 +709,23 @@ static class RawWriteProof
             if (bytes != null)
             {
                 proof["byte_intervals"] = new JsonArray(bytes.Select(r => (JsonNode)new JsonArray(JsonValue.Create(r.Lo), JsonValue.Create(r.Hi))).ToArray());
-                proof["byte_guards"] = Guards(reads);
+                proof["byte_guards"] = Guards(reads, spans);
             }
             proof["analysis_steps"] = highSteps; proof["refine_steps"] = 2_000_000 - budget;
             return proof;
         }
-        JsonArray Guards(Dictionary<(uint, uint), uint> words)
+        // A word that the proof read: one value, or any value from "word" to "max".
+        JsonArray Guards(Dictionary<(uint, uint), uint> words, Dictionary<(uint, uint), Range> ranges)
         {
             var guards = new JsonArray();
-            foreach (var (key, word) in words.OrderBy(v => v.Key.Item1).ThenBy(v => v.Key.Item2))
+            foreach (var (key, span) in words.Select(v => (v.Key, new Range(v.Value, v.Value))).Concat(ranges.Select(v => (v.Key, v.Value))).OrderBy(v => v.Item1.Item1).ThenBy(v => v.Item1.Item2))
             {
                 var (p, off) = key; int reg = regs[p];
                 if (reg < 0) continue; // c1 is part of the source-identity capsule
                 if (off % 4 != 0) throw new InvalidOperationException("unaligned uniform guard");
-                guards.Add((JsonNode)new JsonObject { ["reg"] = reg, ["arg_id"] = aids[p], ["offset"] = off, ["word"] = word });
+                var guard = new JsonObject { ["reg"] = reg, ["arg_id"] = aids[p], ["offset"] = off, ["word"] = span.Lo };
+                if (span.Hi != span.Lo) guard["max"] = span.Hi;
+                guards.Add((JsonNode)guard);
             }
             return guards;
         }
@@ -687,9 +743,10 @@ static class RawWriteProof
                     Inst lv = Def(pl);
                     if (lv.Op != Op.OpVariable || lv.A[0] != (uint)StorageClass.Function || Root(pl) != pl) { why = "low argument at call " + call.Id; return null; }
                     Value high = LocalLoad(ph, new(), call), low = LocalLoad(pl, new(), call);
+                    if (high.R is { Length: 0 } || low.R is { Length: 0 }) continue; // never runs
                     ulong[] hv = Values(high, 64);
-                    if (hv == null || hv.Length == 0) { why = "high not a small set at call " + call.Id; return null; }
-                    if (low.R == null || low.R.Length == 0) { why = "low unsupported at call " + call.Id; return null; }
+                    if (hv == null) { why = "high not a small set at call " + call.Id; return null; }
+                    if (low.R == null) { why = "low unsupported at call " + call.Id; return null; }
                     foreach (ulong h in hv) foreach (Range r in low.R)
                         spans.Add(((h << 32) + r.Lo, (h << 32) + r.Hi + 4)); // a 4-byte word may carry into the next stripe
                 }
@@ -709,6 +766,51 @@ static class RawWriteProof
             return merged;
         }
     }
+    // An exact guard makes the proof fit one frame only when the word is an item count or a fade weight in a reused
+    // register. Prove again with such words loose: any value for a large word (a float), 0..max for a small one.
+    // The proof with loose words stands when its byte ranges stay narrow; the words of an address never pass that test.
+    // What a shader's words turned out to be is kept, so that its next proof (new buffers, a new place) takes one run.
+    static readonly Dictionary<string, (HashSet<(int, int, uint)> Loose, HashSet<(int, int, uint)> Exact)> learned = new();
+    static JsonObject Prove(JsonObject request)
+    {
+        static (int, int, uint) Key(JsonNode g) => ((int)g["reg"], (int)g["arg_id"], (uint)g["offset"]);
+        static double Size(JsonObject p) => p["byte_intervals"] is JsonArray a ? a.Sum(r => (double)((ulong)r[1] - (ulong)r[0])) : double.PositiveInfinity;
+        static Range Span(uint word)
+        {
+            if (word > ushort.MaxValue) return new(0, Mask);
+            ulong hi = 1024; while (hi <= word) hi *= 2;
+            return new(0, hi - 1);
+        }
+        const double limit = 1 << 28; // bytes in all ranges; one unbounded low word alone makes 4 GiB
+        var loose = new Dictionary<(int, int, uint), Range>(); JsonObject proof = null;
+        bool Try(IEnumerable<(int, int, uint)> words)
+        {
+            var trial = new Dictionary<(int, int, uint), Range>(loose); JsonObject wide;
+            foreach (var key in words) if (Analyzer.Word(request, key) is { } word) trial[key] = Span(word);
+            try { wide = new Analyzer(request, trial).Run(); } catch (InvalidOperationException) { return false; }
+            if (Size(wide) > limit || wide["guards"].AsArray().Count == 0 || wide["byte_guards"].AsArray().Count == 0) return false;
+            loose = trial; proof = wide; return true;
+        }
+        string shader = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.ASCII.GetBytes((string)request["spirv"])));
+        if (!learned.TryGetValue(shader, out var known) || known.Loose.Count != 0 && !Try(known.Loose)) known = (new(), new());
+        proof ??= new Analyzer(request, loose).Run();
+        if (Size(proof) > limit) return proof;
+        for (int round = 0; round < 4; round++)
+        {
+            var open = proof["guards"].AsArray().Concat(proof["byte_guards"].AsArray()).Where(g => g["max"] == null).Select(Key).Distinct().Where(k => !known.Exact.Contains(k)).ToArray();
+            if (open.Length == 0) break;
+            foreach (var buffer in open.GroupBy(k => (k.Item1, k.Item2)))
+            {
+                var small = buffer.Where(k => Analyzer.Word(request, k) <= ushort.MaxValue).ToArray();
+                if (Try(buffer)) { known.Loose.UnionWith(buffer); continue; }
+                if (small.Length != 0 && !Try(small)) { known.Exact.UnionWith(buffer); continue; } // an address table
+                known.Loose.UnionWith(small);
+                foreach (var word in buffer.Except(small)) (Try(new[] { word }) ? known.Loose : known.Exact).Add(word);
+            }
+        }
+        learned[shader] = known;
+        return proof;
+    }
     static JsonArray JsonTriplet(uint[] a) => new(a.Select(v => (JsonNode)JsonValue.Create(v)).ToArray());
     static JsonArray JsonRanges(Value d) => new(d.R.Select(r => (JsonNode)new JsonArray(JsonValue.Create(r.Lo), JsonValue.Create(r.Hi))).ToArray());
     public static string Handle(string json)
@@ -716,7 +818,8 @@ static class RawWriteProof
         try
         {
             if (json == null || json.Length > 4_194_304) throw new InvalidOperationException("proof request too large");
-            return new Analyzer(JsonNode.Parse(json).AsObject()).Run().ToJsonString();
+            JsonObject request = JsonNode.Parse(json).AsObject();
+            lock (learned) return Prove(request).ToJsonString();
         }
         catch (Exception e) when (e is not OutOfMemoryException && e is not StackOverflowException)
         { return new JsonObject { ["ok"] = false, ["error"] = e.GetBaseException().Message }.ToJsonString(); }
