@@ -49,6 +49,8 @@ BIG_FILES = {
                                                     '(unification 2026-12-10)',
     'games/oot/assets/romfs-v131072.tsv.gz': "Ocarina of Time's RomFS index: path, size and a 16-digit hash per file, "
                                              'no file content (romfs_pin)',
+    'games/oot/prebuilt/macos-arm64/oot_write_proof.dylib': "the write proofs of Ocarina of Time's compute shaders, built from "
+                                                             'games/oot/tools/write_proof (its .sha256)',
     'games/cp77/third_party/d2r_gfx/gfx/nvn/nvn_mtl.m': "source: Cyberpunk 2077's copy of the Metal back end",
 }
 
