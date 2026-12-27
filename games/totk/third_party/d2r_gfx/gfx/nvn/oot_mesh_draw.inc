@@ -215,10 +215,13 @@ static const oot_mesh *mw_set(NvShader *ts, NvShader *ms, NvShader *fs) {
     }
     if (ok && ts) { id<MTLLibrary> cull = mw_library(sh_src(ts), "cull", &task); m->cull = cull ? mw_kernel(cull, @"main0", task) : nil; ok = m->cull && mw_sizes(cull, &w, 1) && w == m->words; }
     if (!ok) MLOG("[mesh] task %.16s mesh %.16s fragment %.16s: no compute form (%s), Metal's mesh stages draw it", ts ? ts->key : "-", ms->key, fs ? fs->key : "-", !kernels || !vertex ? "no library" : ts && !m->cull ? "no task kernel" : "refused");
-    for (int i = 0; i < 3; i++) if (k[i]) CFRetain(k[i]);   // the key's shaders stay
     pthread_mutex_lock(&g_mw_sets_lock);
-    if (!(had = nvn_hm_get(&g_mw_sets, k))) { had = ok ? m : &none; nvn_hm_put(&g_mw_sets, k, (void *)had); }
+    if (!(had = nvn_hm_get(&g_mw_sets, k))) {
+        had = ok ? m : &none; nvn_hm_put(&g_mw_sets, k, (void *)had);
+        for (int i = 0; i < 3; i++) if (k[i]) CFRetain(k[i]);   // the key's shaders stay
+    }
     pthread_mutex_unlock(&g_mw_sets_lock);
+    if (m && had != m) { m->cull = m->mesh = nil; m->vertex = m->fragment = nil; m->name = nil; free(m); }   // refused, or another thread was first
     return had == &none ? NULL : had;
 }
 /* The render pipeline of a set for a filled key, on any thread, through the pipeline archive. */

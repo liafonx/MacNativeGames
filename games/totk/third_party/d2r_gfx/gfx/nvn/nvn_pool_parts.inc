@@ -70,6 +70,10 @@ static void pool_part_make(const pidx_ent *pool, uintptr_t lo, uintptr_t hi) {  
         MLOG("[pool-part] #%u: %llu KiB at +%#llx of the %llu MiB pool %#llx (%d parts, %d buffers)", made, (unsigned long long)((b - a) >> 10), (unsigned long long)(a - p->base),
              (unsigned long long)((p->hi - p->lo) >> 20), (unsigned long long)p->lo, g_parts.n, g_npart_bufs);
 }
+static void pool_part_whole(pidx_ent *p, int origin) {   // all of a pool that has been in parts
+    pool_res(p, origin);
+    atomic_store_explicit(&g_pool_drop_gen, atomic_fetch_add_explicit(&g_pool_gen, 1, memory_order_release) + 1, memory_order_release);   // the raw table has only its parts
+}
 /* The pool that holds [addr, addr + len], and in *part what a lookup answers with: the pool itself, or the part of a large
    one. In the residency set on return. NULL: in no pool. */
 static pidx_ent *pool_find_resident(uintptr_t addr, uint64_t len, int origin, const pidx_ent **part) {
@@ -83,6 +87,7 @@ static pidx_ent *pool_find_resident(uintptr_t addr, uint64_t len, int origin, co
             if (len > 1) { pool_part_make(p, addr, addr + (uintptr_t)len); continue; }
             static int said; if (said++ < 8) MLOG("【红】[pool-part] pointer %#llx (+%#llx) lies in no part of its %llu MiB pool: the whole pool enters the residency set", (unsigned long long)addr,
                                                    (unsigned long long)(addr - p->lo), (unsigned long long)((p->hi - p->lo) >> 20));
+            pool_part_whole(p, origin);
         }
         pool_res(p, origin);
         return p;
@@ -101,7 +106,7 @@ void mtl_pool_addressed_whole(const void *mem, uint64_t size) {
     if (!mem || !size || !mtl_pool_part_min()) return;
     pthread_mutex_lock(&g_mu);
     pidx_ent *p = pool_query((uintptr_t)mem, size);
-    if (p && pool_in_parts(p)) pool_res(p, 2);
+    if (p && pool_in_parts(p)) pool_part_whole(p, 2);
     pthread_mutex_unlock(&g_mu);
 }
 static void pool_parts_drop(const void *pool) {   // the pool is gone (mtl_pool_del)

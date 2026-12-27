@@ -4044,6 +4044,9 @@ static inline uint64_t gpu_crec_begin(uint64_t f) {
 #endif
 }
 static inline void gpu_crec_commit(uint64_t seq) {
+#ifdef GAME_OOT
+    up_jobs_wait();
+#endif
 #if GPU_COST_RECORDS
     unsigned r = seq % CRING; if (seq && atomic_load(&g_crec[r].seq) == seq) atomic_store(&g_crec[r].commit, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
 #else
