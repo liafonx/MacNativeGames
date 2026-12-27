@@ -971,7 +971,8 @@ def shader_steps(work,tree,logs,run,device=False,shared=None,mode='full'):
         *(['--list',shared] if shared.is_file() else []),*(['--only',only] if only else [])],'prepare-shader-seed')
     if not device:
         subset=shader_subset(tree,shared) if mode=='full' else None   # OOT_SHADER_SUBSET (test builds); a title seed holds only its shaders
-        run([py,GAME/'scripts/build_shader_libs.py','--cache',seed,
+        recorded=pipeline_cache(tree/'build/compute-pipelines','')/'variants' if mode=='full' else None   # what the last pipeline archive compiled itself
+        run([py,GAME/'scripts/build_shader_libs.py','--cache',seed,*(['--variants',recorded] if recorded and recorded.is_dir() else []),
             '--out',libraries,'--jobs',str(shader_jobs()),*(['--only',subset] if subset else [])],'compile-shader-libraries')
 
 def shader_jobs():

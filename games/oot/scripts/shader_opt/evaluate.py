@@ -1,11 +1,10 @@
 """Value of a small integer or bool expression of a shader text for given operands.
 
-A value is (type, 32-bit pattern or bool). The rewrite uses this to test a branch condition against every value that a
-table entry can hold; an expression with any operation outside the table below raises Bad, and the caller then keeps
-the branch as it is. Integer arithmetic wraps at 32 bits as the shader does, and float values are only compared, so the
-result is the value the shader computes."""
+A value is (type, 32-bit pattern or bool). mesh.py computes the address expressions of a mesh shader with it. An expression
+with any operation outside the table below, such as a memory read, raises Bad. Integer arithmetic wraps at 32 bits as the
+shader does, and float values are only compared, so the result is the value the shader computes."""
 import re, struct
-TOK = re.compile(r'\s*(as_type<\w+>|\(\*spvDescriptorSet0\.fp_c1\)\._m0|0[xX][0-9a-fA-F]+[uU]?|\d+\.\d*(?:[eE][-+]?\d+)?|\d+[uU]?|\$\d+|[A-Za-z_]\w*(?:::\w+)?|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^~!<>?:()\[\],])')
+TOK = re.compile(r'\s*(as_type<\w+>|0[xX][0-9a-fA-F]+[uU]?|\d+\.\d*(?:[eE][-+]?\d+)?|\d+[uU]?|\$\d+|[A-Za-z_]\w*(?:::\w+)?|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^~!<>?:()\[\],])')
 class Bad(Exception): """The expression has a form that this evaluator does not know."""
 M = 0xffffffff
 def s32(x): return x - (1 << 32) if x & 0x80000000 else x
@@ -13,7 +12,7 @@ def fl(x): return struct.unpack('<f', struct.pack('<I', x))[0]
 def fb(x): return struct.unpack('<I', struct.pack('<f', x))[0]
 class P:
     """Recursive-descent parser that evaluates while it parses; $n in the text stands for operand n."""
-    def __init__(s, t, ops, c1): s.k = []; t = t.strip(); s.ops = ops; s.c1 = c1; s.i = 0; s.tok(t)
+    def __init__(s, t, ops): s.k = []; t = t.strip(); s.ops = ops; s.i = 0; s.tok(t)
     def tok(s, t):
         i = 0
         while i < len(t):
@@ -75,9 +74,6 @@ class P:
         if t[0].isdigit():
             if '.' in t: return ('float', fb(float(t)))
             return ('uint', int(t[:-1], 0) & M) if t[-1] in 'uU' else ('int', int(t, 0) & M)
-        if t == '(*spvDescriptorSet0.fp_c1)._m0':
-            s.eat('['); a = s.tern(); s.eat(']'); s.eat('['); b = s.tern(); s.eat(']'); o = int(a[1]) * 16 + int(b[1]) * 4
-            return ('float', int.from_bytes(s.c1[o:o + 4].ljust(4, b'\0'), 'little'))
         if s.pk() == '(':
             s.nx(); A = [s.tern()]
             while s.pk() == ',': s.nx(); A.append(s.tern())
@@ -94,8 +90,8 @@ class P:
             if t == 'isnan' and A[0][0] == 'float': x = fl(A[0][1]); return ('bool', x != x)
             if t == 'float' and A[0][0] in ('int', 'uint'): return ('float', fb(float(s32(A[0][1]) if A[0][0] == 'int' else A[0][1])))
         raise Bad(t)
-def ev(t, ops, c1=b''):
-    """Value of text t with operands ops; c1 is the bytes of constant buffer 1 that the text may read."""
-    p = P(t, ops, c1); v = p.tern()
+def ev(t, ops):
+    """Value of text t with operands ops."""
+    p = P(t, ops); v = p.tern()
     if p.i != len(p.k): raise Bad('rest')
     return v

@@ -3,7 +3,6 @@ from .blocks import NAME, Un, ast, assigned, close, drop_break, hasb
 from . import blocks, entries, linear
 from .flow import Flow, WID, INF
 from .bdd import BDD, Big
-from . import evaluate as tev
 NUM = re.compile(r'\(?-?(?:0[xX][0-9a-fA-F]+|\d+\.?\d*(?:[eE][+-]?\d+)?)[uUfFhH]*\)?$')
 PIN = re.compile(r'\.(?:sample|gather|sample_compare|gather_compare|calculate_clamped_lod|calculate_unclamped_lod)\(|\bdf?d[xy]\(|\bfwidth\(|\bdfd[xy]\(|quad_|simd_|get_num_samples')
 OP_COST = 150   # what a repeated operation costs in the choice of hoist(), in thousandths of a register
@@ -14,6 +13,7 @@ class Reg:
     """A region: the root, an arm of a branch or a loop body; each value stands in one region."""
     __slots__ = ('kind', 'par', 'dep', 'ld', 'own', 'id')
     def __init__(s, kind, par, own, i): s.kind = kind; s.par = par; s.own = own; s.id = i; s.dep = par.dep + 1 if par else 0; s.ld = (par.ld if par else 0) + (kind == 'body')
+    def __hash__(s): return s.id   # not the address: a set has the same order in every run, and so has the text
 class If:
     """A branch on condition c, with the merge values (phis) of its arms."""
     __slots__ = ('c', 'par', 'th', 'el', 'phis', 'pos', 'brk', 'tt', 'te', 'eff', 'used')
@@ -23,16 +23,16 @@ class Loop:
 class Node:
     """A value of the graph: const, op, pin (an operation that must stay in its region, as a texture read with implicit derivatives), phi, lphi, xphi, eff (return, discard) or undef."""
     __slots__ = ('k', 'ty', 't', 'a', 'r', 'pos', 'id', 'reg')
+    def __hash__(s): return s.id
 class MC:
     """The rewrite of one shader text. build() reads the text into a graph of values (each assigned once) and a tree of regions,
     needs() removes what no path reads, and text() places each value, orders each region and writes the text. Operations and
     their inputs stay as they are, so every output is bit-identical; only linear.py changes them, for a text with relaxed math.
     A memory read runs only where the shader runs it (ok()): elsewhere its address can lie outside the mapped memory, and
     such a read costs the GPU a page walk in every pixel."""
-    def __init__(S, t, facts=None, c1=b'', sums=False, narrow=False):
-        """Reads text t and rewrites the graph until it is stable. facts and c1 are known scene values that let a test on a table entry be decided;
-        sums = the order of sums and products after a loop may change (linear.py); narrow = also trade operations for registers (sink(), groups())."""
-        S.narrow = narrow; S.c1 = c1; S.facts = facts or {}      # (list of the cluster table, bytes an entry, byte offset, shift, mask) -> the values that entries of this scene hold there
+    def __init__(S, t, sums=False, narrow=False):
+        """Reads text t and rewrites the graph until it is stable. sums = the order of sums and products after a loop may change (linear.py); narrow = also trade operations for registers (sink(), groups())."""
+        S.narrow = narrow
         for m in list(re.finditer(r'\nint (_\w+)\(thread const int& (_\w+), thread const int& (_\w+), thread const int& (_\w+), thread int& (_\w+), thread uint& gl_SubgroupInvocationID\)\n\{\n(.*?)\n\}', t, re.S)):
             b = m[6]; nn = {}
             for i, x in enumerate((m[2], m[3], m[4], m[5])): b = re.sub(rf'\b{x}\b', f'P{i}', b)
@@ -100,12 +100,6 @@ class MC:
             k = int(m[2].strip('()')); v = S.val(a[0])
             if a[0].k == 'lphi' and (a[0].r.key, a[0].t) in S.nz and k == 0 and m[1] in ('!=', '=='): return S.const('bool', 'true' if m[1] == '!=' else 'false')
             if v is not None and not isinstance(v, bool): x = eval(f'{v} {m[1]} ({k})'); return S.const('bool', str(x).lower()) if isinstance(x, bool) else S.const(ty, str(x))
-        q = re.fullmatch(r'(.*\$0.*) (!=|==) (\(?-?\d+\)?)', t) if S.facts and len(a) == 1 else None
-        if q and a[0].k == 'op' and (fd := S.field(q[1], a)) and fd in S.facts:
-            k = int(q[3].strip('()')); al = sorted(S.facts[fd])
-            if k not in al or len(al) == 1: return S.const('bool', 'true' if (k not in al) == (q[2] == '!=') else 'false')
-            if q[2] == '==': return S.mk('bool', '!$0', [S.mk('bool', f'{q[1]} != {k}', a, reg)], reg)
-            if len(al) == 2 and k == al[1]: return S.mk('bool', '!$0', [S.mk('bool', f'{q[1]} != {al[0]}', a, reg)], reg)
         if len(a) == 1 and a[0].k == 'phi' and t in ('!$0', '$0 != 0', '$0 == 0', '$0 & 1', 'int($0)') and S.constphi(a[0]):
             return S.over(a[0], lambda n: S.mk(ty, t, [n], reg), ty)
         if t.startswith(('true ? ', 'false ? ')):
@@ -126,111 +120,6 @@ class MC:
         if n is None: n = S.cse[k] = S.node('pin' if pin else 'op', ty, t, a, reg)
         if not pin and S.READ.search(t): S.org.setdefault(n.id, set()).add(reg)
         return n
-    def field(S, t, a, base=None):
-        """(buffer, bytes an entry, byte offset, shift, mask) when text t over the operands a is a whole word or a bit field of an entry of a storage buffer"""
-        sh = 0; mask = -1; off = 0; buf = None; w = 0
-        def paren(t):
-            while t[:1] == '(' and t[-1:] == ')':
-                d = 0
-                for i, c in enumerate(t):
-                    d += (c == '(') - (c == ')')
-                    if d == 0: break
-                if i < len(t) - 1: break
-                t = t[1:-1].strip()
-            return t
-        def whole(t, f):
-            """argument of f(...) when the call spans the whole text"""
-            if not t.startswith(f + '(') or not t.endswith(')'): return None
-            return t[len(f) + 1:-1] if paren(t[len(f):]) != t[len(f):] else None
-        for _ in range(60):
-            t = paren(t.strip()); m = re.fullmatch(r'\$(\d+)', t)
-            if m:
-                n = a[int(m[1])]
-                if n.k != 'op': return None
-                t = n.t; a = n.a; continue
-            for f in ('as_type<int>', 'as_type<uint>', 'as_type<float>', 'int', 'uint'):
-                x = whole(t, f)
-                if x is not None: t = x; break
-            else:
-                m = re.fullmatch(r'(.*) >> uint\((\d+)\)', t) or re.fullmatch(r'(.*) >> (\d+)', t)
-                if m and buf is None and mask == -1 or m and buf is not None and m[2] == '2' and not w:
-                    t = m[1]
-                    if buf is None: sh += int(m[2])
-                    else: w = 1
-                    continue
-                if buf is None:
-                    m = re.fullmatch(r'(.*) & (\d+)', t)
-                    if m and mask == -1: t = m[1]; mask = int(m[2]); continue
-                    m = re.fullmatch(r'extract_bits\((.*), (\d+)u, (\d+)u\)', t)
-                    if m and mask == -1: t = m[1]; sh += int(m[2]); mask = (1 << int(m[3])) - 1; continue
-                    m = re.fullmatch(r'\(\*spvDescriptorSet0\.fp_(s\d)\)\._m0\[(.*)\]', t)
-                    if m: buf = m[1]; t = m[2]; w = 0; continue
-                    return None
-                m = re.fullmatch(r'(.*) \+ (\d+)', t)
-                if m and w: off += int(m[2]); t = m[1]; continue
-                m = re.fullmatch(r'(.*) \* (\d+)', t)
-                if not (m and w): return None
-                if base is not None: base.append((buf, m[1], tuple(x.id for x in a)))
-                return (S.cat(m[1], a), int(m[2]), off, sh, mask)
-        return None
-    def cat(S, t, a):
-        """list of the cluster table that an entry number comes from: 0 = lamps, 1 = the second list, None = unknown.
-        The number is word[first of the list + base + turn] of the table, and "first of the list" is word 1 (lamps) or 3 of the cluster"""
-        LD = re.compile(r'\(\*spvDescriptorSet0\.fp_(s\d)\)\._m0\[')
-        def down(t, a, n=0):
-            """nodes with a load that an address expression adds up, through casts, shifts and sums"""
-            if LD.search(t): return [(t, a)]
-            r = []
-            if n < 12:
-                for x in {int(m) for m in re.findall(r'\$(\d+)', t)}:
-                    if a[x].k == 'op': r += down(a[x].t, a[x].a, n + 1)
-            return r
-        L = down(t, a)
-        if len(L) != 1: return None
-        t1, a1 = L[0]; q = LD.search(t1); t2 = t1[q.end():t1.rindex(']')]; L = down(t2, a1)
-        if len(L) != 1: return None
-        t3, a3 = L[0]; q3 = LD.search(t3)
-        if q3[1] != q[1]: return None
-        t = t3[q3.end():t3.rindex(']')]; a = a3
-        for _ in range(12):      # byte offset of that word in its cluster
-            m = re.search(r'\+ (\d+)', t)
-            if m: return {4: 0, 12: 1}.get(int(m[1]))
-            x = {int(m) for m in re.findall(r'\$(\d+)', t)}
-            if len(x) != 1 or a[min(x)].k != 'op': return None
-            n = a[min(x)]; t = n.t; a = n.a
-        return None
-    def tval(S, n, env, memo):
-        """value of node n when it depends on one entry field with a known set of values only; env = {field of that entry: value}, filled with the field on first sight"""
-        r = memo.get(n.id)
-        if r is not None: return r
-        if n.k == 'const':
-            t = n.t.strip('()')
-            r = ('bool', t == 'true') if t in ('true', 'false') else tev.ev(n.t, [], S.c1)
-            if n.ty == 'float' and r[0] != 'float': raise tev.Bad('const')
-            r = (n.ty, r[1])
-        elif n.k == 'op':
-            b = []; fd = S.field(n.t, n.a, b)
-            if fd in S.facts:
-                k = (fd, b[0]); env.setdefault('key', k)
-                if env['key'] != k: raise tev.Bad('second field')
-                v = env['v'] & 0xffffffff; r = (n.ty, v)
-            elif 'spvDescriptorSet0' in n.t.replace('(*spvDescriptorSet0.fp_c1)', ''): raise tev.Bad('load')
-            else:
-                r = tev.ev(n.t, [S.tval(x, env, memo) for x in n.a], S.c1)
-                if r[0] != n.ty: r = (n.ty, r[1])
-        else: raise tev.Bad(n.k)
-        memo[n.id] = r; return r
-    def tbf(S, n):
-        """bool node over one field with a known set of values: a chain of tests for each value"""
-        al = None; out = []; env = {}
-        try:
-            env = {'v': 0}; S.tval(n, env, {}); k = env.get('key')
-            if k is None: return None
-            al = sorted(S.facts[k[0]]); out = [S.tval(n, {'v': v}, {})[1] for v in al]
-        except (tev.Bad, IndexError, ValueError, OverflowError): return None
-        r = 1 if out[-1] else 0
-        for v, x in list(zip(al, out))[-2::-1]: r = S.B.ite(S.B.var(S.av.setdefault(('is', k, v), len(S.av))), 1 if x else 0, r)
-        return r
     def constphi(S, n): return n.k == 'const' or n is S.undef or n.k == 'phi' and S.constphi(n.a[0]) and S.constphi(n.a[1])
     def over(S, n, f, ty): return S.phi(n.r, S.over(n.a[0], f, ty), S.over(n.a[1], f, ty), ty) if n.k == 'phi' else n if n is S.undef else f(n)
     def phi(S, q, a, b, ty):
@@ -400,7 +289,6 @@ class MC:
         r = S.bm.get(n.id)
         if r is not None: return r
         B = S.B; atom = lambda k: B.var(S.av.setdefault(k, len(S.av)))
-        if S.facts and n.k == 'op' and (r := S.tbf(n)) is not None: S.bm[n.id] = r; return r
         if n.k == 'const': r = 1 if n.t == 'true' else 0 if n.t == 'false' else atom(n.id)
         elif n.k == 'phi': r = B.ite(S.bf(n.r.c), S.bf(n.a[0]), S.bf(n.a[1]))
         elif n.k == 'op' and re.fullmatch(r'(?:true|false|\$\d+|[()!&| ])+', n.t) and all(x.ty == 'bool' or x is S.undef for x in n.a):
@@ -495,11 +383,6 @@ class MC:
                 elif n.k == 'xphi' and need[n.id]:
                     for i, (r, _) in enumerate(n.r.exits):
                         if n.a[i] is not S.undef and not pc(r): n.a[i] = S.undef; rep[n.id] = n
-            for q in S.ifs:      # a condition that its path decides
-                if S.facts and q.used and q.c.k != 'const' and pc(q.par):
-                    P = pc(q.par); c = S.bf(q.c)
-                    if not B.And(P, B.Not(c)): q.c = S.const('bool', 'true'); rep['c', id(q)] = q
-                    elif not B.And(P, c): q.c = S.const('bool', 'false'); rep['c', id(q)] = q
         except (Big, RecursionError): return False
         ch = S.simplify(order, bool(rep)); return S.inline() or ch
     def inline(S):
@@ -826,7 +709,7 @@ class MC:
                 if isinstance(o, If):
                     ph = [p for p in o.phis if p.id in S.live]; rd |= {x for p in ph for x in p.a if x.k not in ('const', 'undef')} | ({o.c} if o.c.k != 'const' else set()); out = set(ph)
                 else:
-                    lp = [p for p in o.lph.values() if p.id in S.live]; rd |= {p.a[1] for p in lp if p.a[1].k not in ('const', 'undef')}; wr |= set(lp); xp = [p for p in o.xph if p.id in S.live]; rd |= {x for p in xp for x in p.a if x.k not in ('const', 'undef')}; out = set(xp); S.inr[k] = rd - wr; rd |= {p.a[0] for p in lp if p.a[0].k not in ('const', 'undef')}
+                    lp = [p for p in o.lph.values() if p.id in S.live]; wr |= set(lp); out = {p for p in o.xph if p.id in S.live}; S.inr[k] = rd - wr; rd |= {p.a[0] for p in lp if p.a[0].k not in ('const', 'undef')}   # endv has what the next turn and the exits take
                 r = (rd - wr, out)
             S.uses[k] = r; return r
         S.U = U
@@ -956,8 +839,7 @@ class MC:
                     if S.pst: out.append(f'{pad}uint {k} = 0u;')
                     out.extend([pad + 'do', pad + '{'])
                     if S.pst: out.append(f'{pad}    if (++{k} == 4099u) {{ ' + ' '.join(f'{z} = {x.ty}(0);' for x, z in S.pst) + ' }')
-                    lo = {x for p in lp for x in p.a[1:] if x.k not in ('const', 'undef')} | {x for p in xp for x in p.a if x.k not in ('const', 'undef')} | S.inr[id(o)] | (after[i] - set(xp))
-                    region(o.body, lo, ind + 1); S.end(o.body, out, pad + '    ', name); out.append(pad + '} while (true);'); S.nmap = keep; S.pst = S.pst[:len(S.pst) - len(ren)]
+                    region(o.body, S.inr[id(o)] | (after[i] - set(xp)), ind + 1); S.end(o.body, out, pad + '    ', name); out.append(pad + '} while (true);'); S.nmap = keep; S.pst = S.pst[:len(S.pst) - len(ren)]
                     for x, z in ren: S.nmap[x.id] = z
         region(S.root, set(), 1)
         return '\n'.join(S.L[:S.F + 2] + ['    ' + S.head] + out + S.L[S.E:])
@@ -973,9 +855,9 @@ class MC:
                 for p in lp:
                     v = name(p.a[1])
                     if p.a[1].k == 'lphi' and p.a[1].r is l: S.fresh += 1; out.append(f'{pad}{p.ty} y{S.fresh} = {v};'); v = f'y{S.fresh}'
-                    tmp.append(f'{pad}{name(p)} = {v};')
+                    tmp.append(f'{pad}q{p.id} = {v};')   # the variable itself: name(p) can be its copy that crossed an inner loop
                 out.extend(tmp)
-def rewrite(t, facts=None, c1=b'', sums=False, narrow=False):
+def rewrite(t, sums=False, narrow=False):
     """Text t with fewer values alive; the result depends on the arguments only."""
     blocks.BRK[0] = 0
-    return MC(t, facts, c1, sums, narrow).text()
+    return MC(t, sums, narrow).text()

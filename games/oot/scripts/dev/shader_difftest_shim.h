@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstring>
 #include <cmath>
-#include <array>
 #include <type_traits>
 #include <limits>
 
@@ -85,6 +84,12 @@ template <class V> static inline V mt_max(V a, V b) { return mtd::map2(a, b, [](
 template <class V, class S, class = mtd::vs_t<V, S>> static inline V mt_min(V a, S b) { return mt_min(a, mtd::cvt<V>(b)); }
 template <class V, class S, class = mtd::vs_t<V, S>> static inline V mt_max(V a, S b) { return mt_max(a, mtd::cvt<V>(b)); }
 template <class V> static inline V mt_clamp(V x, V lo, V hi) { return mt_min(mt_max(x, lo), hi); }
+using ulong = uint64_t;
+template <class V> static inline bool all(V a) { for (int i = 0; i < mtd::nel<V>(); i++) if (!a[i]) return false; return true; }
+template <class V> static inline bool any(V a) { return !all(a == V{}); }
+static inline uint clz(uint x) { return x ? (uint)__builtin_clz(x) : 32u; }
+static inline int clz(int x) { return (int)clz((uint)x); }
+static inline float fwidth(float x) { return fabs(sin(x)) * 0.01f + 0.001f; }   // a sample has no neighbours: any smooth function of x
 template <class V, class S, class = mtd::vs_t<V, S>> static inline V mt_clamp(V x, S lo, S hi) { return mt_clamp(x, mtd::cvt<V>(lo), mtd::cvt<V>(hi)); }
 template <class V> static inline V mt_fma(V a, V b, V c) { return mtd::map3(a, b, c, [](auto x, auto y, auto z) { return __builtin_fmaf(x, y, z); }); }
 template <class V> static inline auto mt_isnan(V a) { return a != a; }
@@ -200,7 +205,8 @@ template <class T> static inline depth2d<T> spvDepthCast(texture2d<T> t) { depth
 template <class T> static inline depth2d_array<T> spvDepthCast(texture2d_array<T> t) { depth2d_array<T> d; d.id = t.id; return d; }
 template <class T> static inline depthcube<T> spvDepthCast(texturecube<T> t) { depthcube<T> d; d.id = t.id; return d; }
 template <class T> static inline depthcube_array<T> spvDepthCast(texturecube_array<T> t) { depthcube_array<T> d; d.id = t.id; return d; }
-template <class T, size_t N> using array = std::array<T, N>;
+/* an index from a random constant stays in the array, as the clamp of a real scene would keep it */
+template <class T, size_t N> struct array { T e[N]; T& operator[](size_t i) { return e[i % N]; } const T& operator[](size_t i) const { return e[i % N]; } };
 
 // arrays in buffer structs: the index wraps, so a data-dependent or negative index stays inside the table. Each read with a
 // computed index is logged with the index as the text computed it.
@@ -220,5 +226,12 @@ template <class T, size_t N> struct spvUnsafeArray {
 // run state
 struct GaveUp {};
 extern bool g_discard, g_gave_up; extern int g_gave_loop;
+/* one step of the last bit up or down, or none, at random */
+extern uint64_t g_noise; extern bool g_over;
+template <class V> static inline V mt_noise(V v) {
+    auto one = [](float x) { if (!(__builtin_fabsf(x) <= 1e18f)) g_over = true; g_noise = g_noise * 6364136223846793005ull + 1442695040888963407ull; int d = (int)(g_noise >> 33 & 3) - 1; return d == 2 || x == 0.0f || !(x - x == 0.0f) ? x : __builtin_bit_cast(float, __builtin_bit_cast(int, x) + d); };
+    if constexpr (mtd::is_vec<V>::value) { if constexpr (mtd::isflt<mtd::elem_t<V>>()) for (int i = 0; i < mtd::nel<V>(); i++) v[i] = one(v[i]); return v; }
+    else if constexpr (std::is_same_v<V, float>) return one(v); else return v;
+}
 static inline void discard_fragment() { g_discard = true; }
 [[noreturn]] static inline void mt_gu(int id) { g_gave_up = true; g_gave_loop = id; throw GaveUp{}; }

@@ -137,7 +137,7 @@ class OptimizedTextTests(unittest.TestCase):
     def sha(self, name):
         return libraries.digest(self.cache/f'{name}_b.metal')
 
-    def build(self, **env):
+    def build(self, *more, **env):
         def run(command, **kw):
             text = Path(command[-1]).read_text()
             self.compiled.append(text)
@@ -146,7 +146,7 @@ class OptimizedTextTests(unittest.TestCase):
             Path(command[command.index('-o') + 1]).write_text('LIB ' + text)
             return types.SimpleNamespace(returncode=0, stdout='', stderr='')
         self.compiled.clear()
-        argv = ['build_shader_libs.py', '--cache', str(self.cache), '--out', str(self.out), '--jobs', '1']
+        argv = ['build_shader_libs.py', '--cache', str(self.cache), '--out', str(self.out), '--jobs', '1', *more]
         with mock.patch.object(sys, 'argv', argv), mock.patch.dict(os.environ, env), \
              mock.patch.object(libraries, 'metal_compiler', return_value=('unused', 'fixture', {})), \
              mock.patch.object(libraries, 'GameSlot', return_value=contextlib.nullcontext()), \
@@ -208,6 +208,71 @@ class OptimizedTextTests(unittest.TestCase):
         self.assertNotIn(self.sha('one') + '.metallib', manifest['optimized'])
         self.build()
         self.assertEqual(self.compiled, [])   # the next run keeps the original's library
+
+    def cut(self, count, broken=''):
+        """The optimizer cuts the text with 1.5 into parts; the compiler refuses the part that ends with `broken`."""
+        self.broken = lambda text: bool(broken) and text.endswith(broken)
+        return mock.patch.object(libraries.shader_opt, 'parts', side_effect=lambda text, relaxed: [f'{text}// part {k}' for k in range(1, count + 1)] if '1.5' in text else [])
+
+    def part(self, k, count):
+        return self.out/f'{libraries.shader_opt.part_name(self.sha("one"), k, count)}.metallib'
+
+    def test_the_parts_of_a_long_shader_get_libraries_of_their_own(self):
+        with self.cut(2):
+            manifest = self.build()
+            self.assertEqual(self.library('one'), 'LIB ' + self.optimized('one'))   # the whole shader stays
+            for k in (1, 2):
+                self.assertEqual(self.part(k, 2).read_text(), 'LIB ' + self.optimized('one') + f'// part {k}')
+                self.assertIn(self.part(k, 2).name, manifest['files'])
+            self.assertEqual(sorted(p.stem for p in self.out.glob('*.metallib')), sorted([*manifest['parts'], *map(self.sha, self.texts)]))
+            self.build()
+            self.assertEqual(self.compiled, [])
+
+    def test_a_mesh_shader_gets_the_libraries_of_its_ordinary_draw(self):
+        def stages(text, result=None):
+            return {'mesh': (result or text) + '// kernel', 'vertex': (result or text) + '// vertex'} if '1.5' in text else {}
+        self.broken = lambda text: text.endswith('// vertex')
+        with mock.patch.object(libraries.shader_opt, 'stages', side_effect=stages):
+            manifest = self.build()
+            names = [libraries.shader_opt.stage_name(self.sha('one'), stage) for stage in ('mesh', 'vertex')]
+            self.assertEqual((self.out/f'{names[0]}.metallib').read_text(), 'LIB ' + self.optimized('one') + '// kernel')
+            self.assertFalse((self.out/f'{names[1]}.metallib').exists())   # then the renderer keeps Metal's mesh stage
+            self.assertTrue(manifest['complete'])
+            self.assertEqual(manifest['parts'], sorted(names))
+            self.assertFalse({*names} & {*manifest['relaxed_math']})
+
+    def test_without_all_its_parts_the_whole_shader_draws(self):
+        with self.cut(2, broken='// part 2'):
+            manifest = self.build()
+        self.assertTrue(manifest['complete'])
+        self.assertFalse(self.part(2, 2).exists())
+        self.assertTrue((self.out/f'{self.sha("one")}.metallib').is_file())
+
+    def test_parts_of_an_earlier_optimizer_go_away(self):
+        with self.cut(3):
+            self.build()
+        with self.cut(2), mock.patch.object(libraries.shader_opt, 'RULE', 'a' * 16):
+            manifest = self.build()
+        self.assertFalse(any(self.part(k, 3).exists() for k in (1, 2, 3)))
+        self.assertEqual(manifest['parts'], sorted(self.part(k, 2).stem for k in (1, 2)))
+        self.assertTrue(set(manifest['parts']) <= {name[:-9] for name in manifest['files']})
+        self.assertEqual(self.build(OOT_SHADER_OPT='0')['parts'], [])
+        self.assertFalse(self.part(1, 2).exists())
+
+    def test_texts_that_the_game_recorded_get_libraries_too(self):
+        folder = self.root/'variants'
+        folder.mkdir()
+        text = lamp('4.5')
+        name = hashlib.sha256(text.encode()).hexdigest()
+        (folder/f'{name}.metal').write_text(text)
+        (folder/f'{"c" * 64}.metal').write_text(text)   # not the text of its name
+        manifest = self.build('--variants', str(folder))
+        self.assertEqual(manifest['variants'], [name])
+        self.assertIn('4.5', (self.out/f'{name}.metallib').read_text())
+        self.assertIn(f'{name}.metallib', manifest['optimized'])
+        self.assertFalse((self.out/f'{"c" * 64}.metallib').exists())
+        self.build('--variants', str(folder))
+        self.assertEqual(self.compiled, [])
 
     def test_another_rule_compiles_only_the_texts_that_changed(self):
         self.build()

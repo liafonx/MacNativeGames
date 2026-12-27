@@ -1,4 +1,5 @@
-"""Rewrites the text of a translated pixel shader so that fewer values are alive at once.
+"""Rewrites the text of a translated pixel shader so that fewer values are alive at once, and that of a mesh shader so that it
+needs no stage memory (mesh.py).
 
 Many values alive at once cost GPU time on the Mac: a shader that needs more registers runs on fewer pixels at a time.
 optimize() moves each value to the innermost place that needs it, drops values that no path reads, writes out the first turn
@@ -10,12 +11,18 @@ import hashlib
 import re
 import sys
 from pathlib import Path
-from . import march, prepare, rewrite as _rewrite
+from . import fission, march, mesh, meshdraw, prepare, rewrite as _rewrite
 
 DEPTH = 200000     # the rewrite recurses once for each statement of a path
 LEAST_WORK = 150   # a shorter pixel shader without a lamp loop gains nothing
+LEAST_PARTS = 3    # two draws repeat more of the shader than their fewer registers win back (measured)
+MOST_PARTS = 4     # that the renderer draws one shader in (OOT_PARTS_MOST in nvn_mtl.m)
+STAGES = 'cull', 'mesh', 'vertex'   # the libraries that draw a task and a mesh shader without Metal's stages for them (meshdraw.py)
 MOST_LEFT = 0.97   # without a lamp loop, a rewrite that leaves more of the operations than this can be slower than the original
+_WATER = '-0.00999999977648'   # a reflection march: the longest shaders, where fewer registers are worth more operations
+_WATERS = re.compile(re.escape(_WATER) + r'|\b0\.(?:046496473252773284912109375|14893616735935211181640625)\b')   # water with or without it
 _LAMPS = re.compile(r'as_type<int>\(_\d+\) \+ \(-100\)')
+_MESH = re.compile(r'^\[\[mesh\]\] void main0', re.M)
 _FRAGMENT = re.compile(r'^(?:\[\[ early_fragment_tests \]\] )?fragment', re.M)
 _VALUE = re.compile(r' = ([^\n]*;)')
 _COPY = re.compile(r'(?:-?\w+(?:\.\w+)?|\(-?\w+\));')
@@ -39,13 +46,15 @@ def work(text):
 
 
 def wanted(text):
-    """A pixel shader with a lamp loop, or a long one."""
+    """A mesh shader with stage memory, a pixel shader with a lamp loop, or a long one."""
+    if _MESH.search(text):
+        return 'dm_stage_body(' in text
     return bool(_FRAGMENT.search(text)) and (bool(_LAMPS.search(text)) or work(text) >= LEAST_WORK)
 
 
 def gains(text, result):
-    """Is result, the rewritten text, worth its place? A lamp loop always gains."""
-    return bool(_LAMPS.search(text)) or work(result) <= MOST_LEFT * work(text)
+    """Is result, the rewritten text, worth its place? A mesh shader and a lamp loop always gain."""
+    return bool(_MESH.search(text)) or bool(_LAMPS.search(text)) or work(result) <= MOST_LEFT * work(text)
 
 
 def optimize(text, relaxed=False):
@@ -53,7 +62,9 @@ def optimize(text, relaxed=False):
     if sys.getrecursionlimit() < DEPTH:
         sys.setrecursionlimit(DEPTH)
     try:
-        water = '-0.00999999977648' in text   # a reflection march: the longest shaders, where fewer registers are worth more operations
+        if _MESH.search(text):
+            return mesh.rewrite(text)
+        water = _WATER in text
         if water:
             try:
                 text = march.rewrite(text)
@@ -66,7 +77,39 @@ def optimize(text, relaxed=False):
             except march.NoMarch:
                 pass
         return text
-    except _rewrite.Un as e:
+    except (_rewrite.Un, mesh.NoMesh) as e:
         raise Refused(str(e)) from None
     except Exception as e:
         raise Refused(f'{type(e).__name__}: {e}') from None
+
+
+def parts(text, relaxed):
+    """The optimized text of a water shader cut into draws (fission.py), or [] for a text that stays whole."""
+    if not relaxed or not _WATERS.search(text):
+        return []
+    try:
+        texts = fission.parts(text)
+    except fission.NoParts:
+        return []
+    return texts if LEAST_PARTS <= len(texts) <= MOST_PARTS else []
+
+
+def part_name(digest, part, count):
+    """What the library of a part (1 to count) is called; digest: SHA-256 of the translator's text (oot_parts.inc)."""
+    return hashlib.sha256(f'{digest}.part{part}of{count}'.encode()).hexdigest()
+
+
+def stages(text, result=None):
+    """The texts that draw a task or mesh shader without Metal's object and mesh stages, by their names in STAGES; {} for any
+    other text and for a shader that keeps those stages. result: the optimized text, None without one."""
+    try:
+        if '[[mesh]]' in text:
+            return {'mesh': meshdraw.kernel(result or text), 'vertex': meshdraw.vertex(result or text)}
+        return {'cull': meshdraw.cull(text)} if '[[object]]' in text else {}
+    except meshdraw.NoDraw:
+        return {}
+
+
+def stage_name(digest, stage):
+    """What the library of one of STAGES is called; digest: SHA-256 of the translator's text (oot_mesh_draw.inc)."""
+    return hashlib.sha256(f'{digest}.{stage}'.encode()).hexdigest()

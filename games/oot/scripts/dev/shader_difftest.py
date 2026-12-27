@@ -2,6 +2,7 @@
 """shader_difftest.py: offline differential test of two MSL pixel shader texts (SPIRV-Cross style) on the CPU.
 
   single:  python3 games/oot/scripts/dev/shader_difftest.py <orig.metal> <new.metal> [--n N] [--tol R] [--seed S] [--ignore-nonfinite] [--calm] [--texq B] [--trace] [--keep]
+  parts:   python3 games/oot/scripts/dev/shader_difftest.py --parts <optimized.metal> ... [-j 3] [--n N]   (each text against the draws that shader_opt/fission.py cuts it into)
   batch:   python3 games/oot/scripts/dev/shader_difftest.py --set <folder of <sha256 of original bytes>.metal> --originals <folder of the original texts> [-j 3] [--n N] [--tol R] [--only k1,k2] [--ignore-nonfinite]
 
 Both texts become C++ in namespaces A and B (shader_difftest_shim.h), run on N random pixels with identical random inputs; every output
@@ -9,11 +10,13 @@ component is compared bit for bit (NaN == NaN, +0 == -0; with --tol R also |a-b|
 NaN/inf on one side only is a difference unless --ignore-nonfinite (it is then only counted).
 A buffer read of the new text that the original does not do for the same pixel fails the test too: its index can be wrong
 there, and the GPU spends a page walk in every pixel on an address that is not mapped.
-A loop that turns more than 40 times ends the sample (counted, not compared); a discarded pixel is not compared, the discard flags must agree.
+A loop that turns more than 40 times (DT_LOOPS) ends the sample (counted, not compared); a discarded pixel is compared too (its helpers go on), and the discard flags must agree.
 Coverage counts the blocks of text A that ran in compared samples (DT_GUARDS=1 also prints the enclosing conditions of large missed blocks).
 Sample i uses seed S+i, so `--seed S --n 1` replays it; --trace (with --n 1) lists the variables that end with different values and
 the out expression of both texts with the values behind it. --texq B drops the lowest B mantissa bits of texture coordinates before
-they are hashed (use it when a rewrite regroups coordinate arithmetic). Compile and run use nice -n 19; -j is limited to 3.
+they are hashed (use it when a rewrite regroups coordinate arithmetic). --noise K runs the original K more times for each differing
+sample, with its sums and products moved by the last bit at random: a difference that this noise reaches to a tenth counts as rounding;
+a sample in which the original itself has a number above 1e18, infinity or NaN is counted apart. Compile and run use nice -n 19; -j is limited to 3.
 Exit code: 0 all equal, 1 differences, 2 error."""
 import argparse, hashlib, json, os, re, subprocess, sys, tempfile, shutil, time, concurrent.futures as cf
 from pathlib import Path
@@ -21,7 +24,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DT = Path(tempfile.gettempdir()) / 'oot-shader-difftest'   # compiled test programs
 CXX = ['nice', '-n', '19', 'clang++', '-std=c++17', '-O1', '-ffp-contract=off', '-fno-fast-math', '-fwrapv', '-w']
-GUARD = 40
+GUARD = int(os.environ.get('DT_LOOPS', 40))
 
 
 class Un(Exception):
@@ -29,6 +32,14 @@ class Un(Exception):
 
 
 # ---------------------------------------------------------------- text analysis and conversion
+_SUM = re.compile(r'^(\s+(?:float[234]? )?\w+(?:\.\w+)? = )(?!as_type<|[^;]*\bas_type<float)([^;?]*(?: [-+*/] |\bfma\(|sqrt\(|\bdot\(|\bpow\()[^;?]*);$', re.M)
+
+
+def noisy(cpp):
+    """The C++ of a text whose every sum, product and root is one step of the last bit too high, right or too low, at random"""
+    return _SUM.sub(lambda m: f'{m[1]}mt_noise({m[2]});', cpp)
+
+
 def items_of(L):
     """top-level items of a text as (start, end) line ranges (end exclusive); blank lines between items are skipped"""
     out = []; d = 0; s = None
@@ -53,7 +64,7 @@ def head_of(L, a, b):
 
 
 DROP = re.compile(r'\b(spvSubgroupShuffle|spvDepthCast|spvFAdd|spvUnsafeArray)\b')
-ATTR = re.compile(r'\s*\[\[(?: ?early_fragment_tests|id|buffer|stage_in|position|color|user|front_facing|thread_index_in_simdgroup|sample_mask|depth|texture|sampler|clang::\w+)\b[^\]]*\]\]')
+ATTR = re.compile(r'\s*\[\[(?: ?early_fragment_tests|id|buffer|stage_in|position|point_coord|color|user|front_facing|thread_index_in_simdgroup|sample_mask|depth|texture|sampler|clang::\w+)\b[^\]]*\]\]')
 FLT = re.compile(r'(?<![\w.])(\d+\.\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)(?![\w.])')
 HLT = re.compile(r'(?<![\w.])(\d+\.\d*)h(?![\w.])')
 REN = re.compile(r'(?<![\w.:])(fma|min|max|abs|clamp|floor|trunc|rint|ceil|sqrt|rsqrt|exp2|log2|sin|cos|isnan|select)\s*\(')
@@ -164,6 +175,7 @@ def parse_info(text):
     for p in m[1].split(','):
         p = ATTR.sub('', p).strip()
         mm = re.match(r'(.*?)\s*([&*]?)\s*(\w+)$', p)
+        if not mm: raise Un(f'main0 parameter {p}')
         ps.append((mm[1].replace('constant', '').replace('thread', '').strip(), mm[3]))
     I['params'] = ps
     # structs of the descriptor
@@ -243,6 +255,7 @@ def glue(ns, text, info, inames, onames):
         elif ty.startswith('spvPool') or (nm in info['structs'] and info['structs'][nm].startswith('spvPool')):
             pt = info['structs'][nm]; k = len(pools); pools.append(pt)
             inits.append(f'static {pt} pool{k}; pool{k}.n = 0u; pool{k}.e[0].id = {idnum(nm)}u; g_ds.{nm} = &pool{k};')
+        elif re.match(r'array<(?:texture|depth|sampler)', ty): inits.append(f'for (uint i = 0u; i < 32u; i++) g_ds.{nm}[i].id = {idnum(nm)}u + i;')
         elif ty.startswith(('texture', 'depth')): inits.append(f'g_ds.{nm}.id = {idnum(nm)}u;')
         elif ty == 'sampler': inits.append(f'g_ds.{nm}.id = {idnum(nm)}u;')
         else: raise Un(f'descriptor member {ty} {nm}')
@@ -256,11 +269,15 @@ def glue(ns, text, info, inames, onames):
         if nm == 'in': args.append('in')
         elif nm == 'spvDescriptorSet0': args.append('g_ds')
         elif nm in ('gl_FragCoord', 'gl_SubgroupInvocationID', 'gl_FrontFacing', 'dm_blend'): args.append(nm)
+        elif nm == 'totk_fb_pos': args.append('gl_FragCoord')
+        elif nm == 'gl_PointCoord': args.append('float2{I.point[0], I.point[1]}')
+        elif re.fullmatch(r'totk_fb_in[0-7]', nm): args.append('float4{%s}' % ', '.join(f'I.tile[{nm[-1]}][{q}]' for q in range(4)))   # the colour in the tile
         else: raise Un('main0 parameter ' + nm)
     outs = []
     for ty, nm, att in info['main0_out']:
-        if ty != 'float4': raise Un('output type ' + ty)
         k = onames[nm]
+        if ty == 'float': outs.append(f'o[{4 * k}] = r.{nm};'); continue
+        if ty != 'float4': raise Un('output type ' + ty)
         outs.append(f'{{ float4 v = r.{nm}; o[{4 * k}] = v.x; o[{4 * k + 1}] = v.y; o[{4 * k + 2}] = v.z; o[{4 * k + 3}] = v.w; }}')
     g.append('''static void run(const Inputs& I, float* o) {
     %s%s
@@ -304,7 +321,8 @@ static void one(float4& x) { x.x = 1.0f; }
 static void one(float& x) { x = 1.0f; }
 template <class T, size_t N> static void one(wa<T, N>& x) { one(x.a[0]); }
 
-struct Cfg { int n = 20000; uint64_t seed = 1; double tol = 0; int texq = 0; int ignorenf = 0; int calm = 0; };
+struct Cfg { int n = 20000; uint64_t seed = 1; double tol = 0; int texq = 0; int ignorenf = 0; int calm = 0; int noise = 0; };
+enum { NOISE = 4096 };
 // constant entries: LITS = {buffer, index}; DYNB = buffers filled whole; INTS = {buffer, index, component mask}; INTIN = {input, component}
 struct CE { int b, i; };
 struct IE { int b, i, c; };
@@ -319,25 +337,25 @@ static bool read_too(const std::vector<MtRead>& reads, MtRead x) {
     x.index -= int64_t(1) << 30;
     return x.index >= 0 && x.index < 28 && std::binary_search(reads.begin(), reads.end(), x);
 }
-std::vector<MtRead>* g_reads; int g_texq = 0; bool g_discard = false, g_gave_up = false; int g_gave_loop = 0; static long gaveLoopA[16], gaveLoopB[16];
+std::vector<MtRead>* g_reads; uint64_t g_noise = 0; bool g_over = false; int g_texq = 0; bool g_discard = false, g_gave_up = false; int g_gave_loop = 0; static long gaveLoopA[16], gaveLoopB[16];
 uint8_t g_cov[@NCOV@ + 2];
 #ifdef MT_TRACE
 float g_trA[@NTR@ + 1][4]; uint32_t g_trAw[@NTR@ + 1]; float g_trB[@NTR@ + 1][4]; uint32_t g_trBw[@NTR@ + 1]; int g_trwhich = 0;
 #endif
 
 int main(int argc, char** argv) {
-    Cfg c; if (argc > 1) c.n = atoi(argv[1]); if (argc > 2) c.seed = strtoull(argv[2], 0, 10); if (argc > 3) c.tol = atof(argv[3]); if (argc > 4) c.texq = atoi(argv[4]); if (argc > 5) c.ignorenf = atoi(argv[5]); if (argc > 6) c.calm = atoi(argv[6]); g_calm = c.calm;
+    Cfg c; if (argc > 1) c.n = atoi(argv[1]); if (argc > 2) c.seed = strtoull(argv[2], 0, 10); if (argc > 3) c.tol = atof(argv[3]); if (argc > 4) c.texq = atoi(argv[4]); if (argc > 5) c.ignorenf = atoi(argv[5]); if (argc > 6) c.calm = atoi(argv[6]); g_calm = c.calm; if (argc > 7) c.noise = std::min(atoi(argv[7]), (int)NOISE);
     g_texq = c.texq;
     static uint8_t cbmem[@NCB@][4096 * 16] __attribute__((aligned(16)));
     static uint32_t sbmem[@NSB@][65536];
     static uint8_t supmem[@SUPSZ@] __attribute__((aligned(16)));
     for (int i = 0; i < 32; i++) { G_CB[i] = i < @NCB@ ? cbmem[i] : nullptr; G_SB[i] = i < @NSB@ ? (uint8_t*)sbmem[i] : nullptr; }
     G_SUP = supmem;
-    A::init(); B::init();
+    A::init(); B::init(); C::init();
     long nfd = 0; long compared = 0, gaveA = 0, gaveB = 0, disc = 0, bad = 0, discMismatch = 0; double maxabs = 0, maxrel = 0, maxpure = 0; long firstBad = -1; uint64_t firstSeed = 0; int firstComp = -1; float fa = 0, fb = 0;
     static uint32_t covAll[@NCOV@ + 2]; static uint8_t covAny[@NCOV@ + 2]; long nanboth = 0;
     uint64_t tkey = ~0ull, dkey = ~0ull;
-    std::vector<MtRead> readsA, readsB; long extraReads = 0; uint64_t extraSeed = 0; char extraKind = '-'; int extraTable = -1; long long extraIndex = 0;
+    std::vector<MtRead> readsA, readsB, readsC; long byNoise = 0, overflow = 0, extraReads = 0; uint64_t extraSeed = 0; char extraKind = '-'; int extraTable = -1; long long extraIndex = 0;
     double worstRel = -1; long worstIdx = -1; uint64_t worstSeed = 0;
     for (int s = 0; s < c.n; s++) {
         uint64_t sd = c.seed + (uint64_t)s; Rng r(sd * 0x2545F4914F6CDD1DULL + 12345);
@@ -353,6 +371,8 @@ int main(int argc, char** argv) {
         for (int k = 0; k < NINTIN; k++) { uint32_t v = rint_(r); memcpy(&I.in[INTIN[k].b][INTIN[k].i], &v, 4); }
         I.frag[0] = (float)r.below(3456) + 0.5f; I.frag[1] = (float)r.below(1944) + 0.5f; I.frag[2] = r.u01(); I.frag[3] = 0.001f + r.u01() * 0.999f;
         I.lane = r.below(32); I.front = r.below(2); I.dm = r.below(4);
+        for (int k = 0; k < 8; k++) for (int q = 0; q < 4; q++) I.tile[k][q] = r.u01() * 2.0f;
+        I.point[0] = r.u01(); I.point[1] = r.u01();
         float oa[@NOUT@ * 4], ob[@NOUT@ * 4];
         memset(g_cov, 0, sizeof g_cov);
         bool ga = false, gb = false, da = false, db = false;
@@ -380,8 +400,12 @@ int main(int argc, char** argv) {
             break;
         }
         for (int k = 0; k < @NCOV@ + 2; k++) covAny[k] |= covNow[k];
+        static float on[NOISE][@NOUT@ * 4]; static bool dn[NOISE]; int runs = 0; bool noisy = false, over = false; g_over = false;
+        auto noise = [&](int i) { for (; runs <= i; runs++) { g_discard = false; g_gave_up = false; g_noise = sd * 977 + runs; g_reads = &readsC; readsC.clear();
+            try { C::run(I, on[runs]); } catch (GaveUp&) { for (float& v : on[runs]) v = NAN; } dn[runs] = g_discard; } };
+        if (da != db && c.noise) { for (int i = 0; i < c.noise && !noisy; i++) { noise(i); noisy = dn[i] == db; } if (noisy) { byNoise++; continue; } }
         if (da != db) { discMismatch++; if (firstBad < 0) { firstBad = s; firstSeed = sd; firstComp = -2; } bad++; continue; }
-        if (da) { disc++; continue; }
+        if (da) disc++;
         compared++;
         for (int k = 0; k < @NCOV@ + 2; k++) covAll[k] += covNow[k];
         bool sbad = false; double srel = 0;
@@ -391,12 +415,19 @@ int main(int argc, char** argv) {
             if (a != a && b != b) { nanboth++; continue; }
             if (a == 0.0f && b == 0.0f) continue;
             double ab, rel, pure;
+            if (c.noise) {   // the original's own noise moves this number as far, or a tenth of it
+                bool own = false;
+                for (int i = 0; i < c.noise && !own; i++) { noise(i); own = std::isfinite(on[i][k]) ? std::isfinite(a) && std::isfinite(b) ? fabs((double)on[i][k] - a) * 10.0 >= fabs((double)b - a) : std::isfinite(b) : !std::isfinite(a) || !std::isfinite(b); }
+                if (own) { noisy = true; continue; }
+                if (g_over || !std::isfinite(a) && !std::isfinite(b)) { over = true; continue; }   // an overflow inside the original: another order of its products can miss it
+            }
             if (!(std::isfinite(a) && std::isfinite(b))) { nfd++; if (c.ignorenf) continue; ab = INFINITY; rel = INFINITY; pure = INFINITY; sbad = true; if (firstBad < 0) { firstBad = s; firstSeed = sd; firstComp = k; fa = a; fb = b; } continue; }
             ab = fabs((double)a - (double)b); double m = std::max(1.0, std::max(fabs((double)a), fabs((double)b))); rel = ab / m; double m2 = std::max(fabs((double)a), fabs((double)b)); pure = m2 > 0 ? ab / m2 : 0;
             if (c.tol > 0 && rel <= c.tol) { if (rel > maxrel) maxrel = rel; if (ab > maxabs) maxabs = ab; if (pure > maxpure) maxpure = pure; continue; }
             sbad = true; if (ab > maxabs) maxabs = ab; if (rel > maxrel) maxrel = rel; if (pure > maxpure) maxpure = pure; if (rel > srel) srel = rel;
             if (firstBad < 0) { firstBad = s; firstSeed = sd; firstComp = k; fa = a; fb = b; }
         }
+        if (over && !sbad) overflow++; else if (noisy && !sbad) byNoise++;
         if (sbad) { bad++; if (srel > worstRel) { worstRel = srel; worstIdx = s; worstSeed = sd; } }
 #ifdef MT_TRACE
         if (sbad && c.n == 1) {
@@ -404,8 +435,8 @@ int main(int argc, char** argv) {
         }
 #endif
     }
-    printf("{\"n\":%d,\"compared\":%ld,\"gaveA\":%ld,\"gaveB\":%ld,\"discarded\":%ld,\"bad\":%ld,\"discMismatch\":%ld,\"nanboth\":%ld,\"nonfinite\":%ld,\"maxabs\":%.9g,\"maxrel\":%.9g,\"maxrelpure\":%.9g,\"firstBad\":%ld,\"firstSeed\":%llu,\"firstComp\":%d,\"fa\":%.9g,\"fb\":%.9g,\"fabits\":%u,\"fbbits\":%u,\"worstSeed\":%llu,\"extraReads\":%ld,\"extraSeed\":%llu,\"extraAt\":\"%c%d[%lld]\",\"cov\":[",
-           c.n, compared, gaveA, gaveB, disc, bad, discMismatch, nanboth, nfd, maxabs, maxrel, maxpure, firstBad, (unsigned long long)firstSeed, firstComp, fa, fb, fbits(fa), fbits(fb), (unsigned long long)worstSeed, extraReads, (unsigned long long)extraSeed, extraKind, extraTable, extraIndex);
+    printf("{\"byNoise\":%ld,\"overflow\":%ld,\"n\":%d,\"compared\":%ld,\"gaveA\":%ld,\"gaveB\":%ld,\"discarded\":%ld,\"bad\":%ld,\"discMismatch\":%ld,\"nanboth\":%ld,\"nonfinite\":%ld,\"maxabs\":%.9g,\"maxrel\":%.9g,\"maxrelpure\":%.9g,\"firstBad\":%ld,\"firstSeed\":%llu,\"firstComp\":%d,\"fa\":%.9g,\"fb\":%.9g,\"fabits\":%u,\"fbbits\":%u,\"worstSeed\":%llu,\"extraReads\":%ld,\"extraSeed\":%llu,\"extraAt\":\"%c%d[%lld]\",\"cov\":[",
+           byNoise, overflow, c.n, compared, gaveA, gaveB, disc, bad, discMismatch, nanboth, nfd, maxabs, maxrel, maxpure, firstBad, (unsigned long long)firstSeed, firstComp, fa, fb, fbits(fa), fbits(fb), (unsigned long long)worstSeed, extraReads, (unsigned long long)extraSeed, extraKind, extraTable, extraIndex);
     bool first = true; for (int k = 1; k <= @NCOV@; k++) { printf("%s%u", first ? "" : ",", covAll[k]); first = false; }
     printf("],\"covany\":[");
     first = true; for (int k = 1; k <= @NCOV@; k++) if (covAny[k]) { printf("%s%d", first ? "" : ",", k); first = false; }
@@ -428,7 +459,7 @@ HEAD = r'''#include <cstdio>
 #include "%s"
 #define MT_COV(k) (g_cov[k] = 1)
 extern uint8_t g_cov[];
-struct Inputs { float in[@NIN@ + 1][4]; float frag[4]; uint lane; bool front; uint dm; };
+struct Inputs { float in[@NIN@ + 1][4]; float frag[4]; uint lane; bool front; uint dm; float tile[8][4]; float point[2]; };
 static uint8_t* G_CB[32]; static uint8_t* G_SB[32]; static uint8_t* G_SUP;
 #ifdef MT_TRACE
 extern float g_trA[][4]; extern uint32_t g_trAw[]; extern float g_trB[][4]; extern uint32_t g_trBw[]; extern int g_trwhich;
@@ -512,14 +543,14 @@ def build_cpp(ta, tb, trace):
                  '@NOUT@': str(max(1, len(onames))), '@FILLSUP@': supfill, '@NTR@': str(max(1, len(tr or {})))}.items():
         h = h.replace(k, v)
     hd = head.replace('@NIN@', str(nin))
-    cpp = hd + '\n' + glue('A', ca, ia, inames, onames) + glue('B', cb, ib, inames, onames) + h
+    cpp = hd + '\n' + glue('A', ca, ia, inames, onames) + glue('B', cb, ib, inames, onames) + glue('C', noisy(prep(ta)[0]), ia, inames, onames) + h
     # INTIN entry: {input index, component}: stored in CE.b / CE.i
     meta.update(trace=tr, nin=nin, nlit=len(nlit), ndyn=len(dyn), nint=len(lit_ints) + len(in_ints), nloops=meta['loops'])
     return cpp, meta
 
 
 # ---------------------------------------------------------------- run
-def run_pair(ta, tb, n=20000, tol=0.0, seed=1, texq=0, trace=False, ignorenf=False, calm=False, work=None, keep=False, tag='x'):
+def run_pair(ta, tb, n=20000, tol=0.0, seed=1, texq=0, trace=False, ignorenf=False, calm=False, work=None, keep=False, tag='x', noise=0):
     work = Path(work or DT); work.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
     try: cpp, meta = build_cpp(ta, tb, trace)
@@ -533,7 +564,7 @@ def run_pair(ta, tb, n=20000, tol=0.0, seed=1, texq=0, trace=False, ignorenf=Fal
         if p.returncode != 0:
             err = [l for l in p.stderr.split('\n') if 'error' in l][:6]
             return dict(ok=False, error='compile: ' + ' | '.join(err), cpp=str(d / 'p.cpp'))
-        q = subprocess.run(['nice', '-n', '19', str(d / 'p'), str(n), str(seed), repr(tol), str(texq), str(int(ignorenf)), str(int(calm))], capture_output=True, text=True)
+        q = subprocess.run(['nice', '-n', '19', str(d / 'p'), str(n), str(seed), repr(tol), str(texq), str(int(ignorenf)), str(int(calm)), str(noise)], capture_output=True, text=True)
         t2 = time.time()
         if q.returncode != 0:
             return dict(ok=False, error='run: exit %d %s' % (q.returncode, q.stderr[-200:]), cpp=str(d / 'p.cpp'))
@@ -651,6 +682,39 @@ def trace_report(r, ta, tb, comp):
 
 
 # ---------------------------------------------------------------- batch
+def joined(texts):
+    """The parts of a shader (shader_opt/fission.py) as one text: each part in front of the last is a function, and its result
+    stands for the numbers in the tile. They stay floats here, so the result must be that of the whole shader bit for bit."""
+    entry = re.compile(r'^\[\[early_fragment_tests\]\] fragment (\w+) main0\(([^\n]*)\)$', re.M)
+    own = lambda text: re.sub(r', dm_px_t dm_in \[\[imageblock_data\]\]', '', text)
+    m = entry.search(texts[-1]); inputs = own(m[2])
+    names = ', '.join(re.sub(r'\s*\[\[.*', '', p).split()[-1].lstrip('&*') for p in re.split(r',\s*(?![^\[]*\]\])', inputs))
+    head = texts[-1][:m.start()].replace('half h', 'float h')
+    call, functions = '', []
+    for k, text in enumerate(texts[:-1], 1):
+        e = entry.search(text)
+        functions.append(f'static inline __attribute__((always_inline))\ndm_px_out dm_part{k}({inputs}' + (', dm_px_t dm_in' if k > 1 else '') + ')' + re.sub(r'= half\(clamp\((\w+), [^()]*\)\);', r'= \1;', text[e.end():]))
+        call = f'dm_part{k}({names}{", " + call + ".px" if call else ""})'
+    body = texts[-1][m.end():].replace('{', '{\n    dm_px_t dm_in = ' + call + '.px;', 1)
+    return head + '\n'.join(functions) + f'\nfragment main0_out main0({inputs})' + body
+
+
+def test_parts(a):
+    sys.path.insert(0, str(HERE.parent))
+    import shader_opt
+
+    def one(f):
+        text = Path(f).read_text(); texts = shader_opt.parts(text, True)
+        return f, texts and run_pair(text, joined(texts), a.n, a.tol, a.seed, a.texq, ignorenf=a.ignore_nonfinite, calm=a.calm, work=DT, keep=a.keep, tag='parts')
+    worst = 0
+    with cf.ThreadPoolExecutor(min(a.j, 3)) as ex:
+        for f, r in ex.map(one, a.files):
+            v = verdict(r, a.tol) if r else 'WHOLE'
+            worst = max(worst, {'PASS': 0, 'WHOLE': 0, 'FAIL': 1}.get(v, 2))
+            print(v, Path(f).stem[:16], '' if not r else r.get('error', '')[:300] if not r['ok'] else f"compared {r['compared']} bad {r['bad']} maxrel {r['maxrel']:.3g} extra reads {r['extraReads']} blocks {r['blocks_ran']}/{r['blocks']}", flush=True)
+    sys.exit(worst)
+
+
 def originals(folder):
     """sha256 of the bytes -> the files of `folder` that hold them"""
     m = {}
@@ -661,12 +725,15 @@ def originals(folder):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('files', nargs='*'); ap.add_argument('--set'); ap.add_argument('--originals', help='folder of the original texts (with --set)'); ap.add_argument('-j', type=int, default=3)
+    ap.add_argument('files', nargs='*'); ap.add_argument('--parts', action='store_true'); ap.add_argument('--set'); ap.add_argument('--originals', help='folder of the original texts (with --set)'); ap.add_argument('-j', type=int, default=3)
     ap.add_argument('--n', type=int, default=20000); ap.add_argument('--tol', type=float, default=0.0)
     ap.add_argument('--seed', type=int, default=1); ap.add_argument('--texq', type=int, default=0)
+    ap.add_argument('--noise', type=int, default=0, help='runs of the original with rounding noise for each differing sample (for a text with relaxed math)')
     ap.add_argument('--ignore-nonfinite', action='store_true'); ap.add_argument('--calm', action='store_true', help='no values up to 1000 (less cancellation when a rewrite regroups sums)'); ap.add_argument('--only'); ap.add_argument('--trace', action='store_true'); ap.add_argument('--keep', action='store_true')
     a = ap.parse_args()
     DT.mkdir(exist_ok=True)
+    if a.parts:
+        test_parts(a)
     if a.set:
         if not a.originals: ap.error('--set needs --originals')
         orig = originals(a.originals); jobs = []
@@ -681,13 +748,13 @@ def main():
         def one(j):
             o, p = j
             ta = o.read_text(); tb = p.read_text()
-            r = run_pair(ta, tb, a.n, a.tol, a.seed, a.texq, ignorenf=a.ignore_nonfinite, calm=a.calm, work=DT, tag=o.name[:8])
+            r = run_pair(ta, tb, a.n, a.tol, a.seed, a.texq, ignorenf=a.ignore_nonfinite, calm=a.calm, work=DT, tag=o.name[:8], noise=a.noise)
             return o, p, r
         with cf.ThreadPoolExecutor(min(a.j, 3)) as ex:
             for o, p, r in ex.map(one, jobs):
                 v = verdict(r, a.tol)
                 extra = (f" seed {r['firstSeed']} maxrel {r['maxrel']:.3g}" if r['bad'] else '') + (f" extra reads {r['extraReads']} at {r['extraAt']}" if r['extraReads'] else '') if v == 'FAIL' else (' ' + r.get('error', '')[:120] if v == 'ERROR' else '')
-                if r['ok']: extra += f" compared {r['compared']} gaveup {r['gaveA']} blocks {r['blocks_ran']}/{r['blocks']}" + (f" nonfinite {r['nonfinite']}" if r['nonfinite'] else '')
+                if r['ok']: extra += f" compared {r['compared']} gaveup {r['gaveA']} blocks {r['blocks_ran']}/{r['blocks']}" + (f" nonfinite {r['nonfinite']}" if r['nonfinite'] else '') + (f" by rounding {r['byNoise']}" if r['byNoise'] else '') + (f" with overflow {r['overflow']}" if r['overflow'] else '')
                 print(f'{v:7s} {o.name[:16]} {extra}', flush=True)
                 results.append((o, p, r, v))
         cnt = {}
@@ -707,7 +774,7 @@ def main():
         return
     if len(a.files) != 2: ap.error('give <orig.metal> <new.metal> or --set')
     ta = Path(a.files[0]).read_text(); tb = Path(a.files[1]).read_text()
-    r = run_pair(ta, tb, a.n, a.tol, a.seed, a.texq, a.trace, a.ignore_nonfinite, a.calm, work=DT, keep=a.keep)
+    r = run_pair(ta, tb, a.n, a.tol, a.seed, a.texq, a.trace, a.ignore_nonfinite, a.calm, work=DT, keep=a.keep, noise=a.noise)
     if not r['ok']:
         print('ERROR', r['error']); print(r.get('cpp', '')); sys.exit(2)
     print(verdict(r, a.tol)); print(explain(r, ta, tb, a.tol))
