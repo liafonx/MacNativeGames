@@ -56,6 +56,7 @@ static int oot_parts_key(const pso_key *k, NvShader *fs) {
     for (int i = 1; i < 8; i++) if (k->cfmt[i]) return 0;
     return fs && fs->parts && k->cfmt[0] == MTLPixelFormatRG11B10Float && k->dfmt && k->samples <= 1 && !k->blend_en && !k->fsfn && !k->a2c;
 }
+static void oot_parts_free(oot_parts *p) { for (int i = 0; p && i < p->n; i++) if (p->ps[i]) CFRelease(p->ps[i]); free(p); }
 static oot_parts *oot_parts_build(const pso_key *k, NvShader *vs, NvShader *fs) {
     oot_parts *p = calloc(1, sizeof *p); if (!p) return NULL;
     p->n = (int)fs->parts.count;
@@ -65,8 +66,7 @@ static oot_parts *oot_parts_build(const pso_key *k, NvShader *vs, NvShader *fs) 
         id<MTLRenderPipelineState> ps = pso_new(d, pso_archive_key(k, vs, fs, 0, [NSString stringWithFormat:@"part%dof%d", i + 1, p->n]), &e);
         if (!ps || ps.imageblockSampleLength > OOT_PARTS_BYTES) {
             MLOG("【红】[parts] %s part %d of %d: %s", fs->key, i + 1, p->n, ps ? "more bytes than the tile gives" : e.localizedDescription.UTF8String);
-            while (i) CFRelease(p->ps[--i]);
-            free(p); return NULL;
+            oot_parts_free(p); return NULL;
         }
         p->ps[i] = CFBridgingRetain(ps);
     }

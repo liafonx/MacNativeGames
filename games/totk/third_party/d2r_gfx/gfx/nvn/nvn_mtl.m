@@ -14467,6 +14467,9 @@ static void fill_row(NSString *line, NSMutableDictionary<NSString *, NvShader *>
         pso_key k = sk.k; k.vs = (__bridge void *)vs; k.fs = (__bridge void *)fs; k.fsfn = NULL;
         NSError *er = nil; ps = pso_new(pso_desc(&k, vs, fs, nil, sk.merged), pso_archive_key(&k, vs, fs, sk.merged, nil), &er);
         if (ps) atomic_fetch_add(&fc->nr, 1); else { fill_fail(fc, line, "render pipeline not made", er); return; }
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+        if (!sk.merged && oot_parts_key(&k, fs)) oot_parts_free(oot_parts_build(&k, vs, fs));   // the pipelines of a shader drawn in parts, too
+#endif
     } else if ([c[0] isEqualToString:@"C"] && c.count >= 2 && [c[1] length]) {
         const char *ck = c[1].UTF8String;
         pthread_mutex_lock(&g_par_mu); BOOL have = [g_par_have containsObject:[@"c" stringByAppendingString:par_hash(ck, strlen(ck))]]; pthread_mutex_unlock(&g_par_mu);
