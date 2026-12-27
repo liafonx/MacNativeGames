@@ -31,7 +31,7 @@ runs.
 - Water in parts: only opaque draws that keep the nearest depth or draw at equal depth, without discard. A pixel holds at
   most 32 bytes in the tile.
 - Mesh shaders: every task and mesh group runs once, because some write memory. All kernels of a pass run before the pass.
-  A shader with outputs for each triangle keeps Metal's mesh stages.
+  A shader that has outputs for each triangle, or that draws points, keeps Metal's mesh stages.
 - Barriers: a pass ends with a barrier before later fragment work. Compute, copies and vertex reads of GPU results wait by a
   barrier at their own start. Metal barriers and fences do not reach across two queues: use the second queue's own points.
 - Frame wait: memory that the last submission still reads is marked page by page, so a CPU write waits. A submission that the
@@ -48,7 +48,7 @@ runs.
 - `frames.tsv`: `@gpu_cost_ms` is the GPU time of a frame, `@presented_ms` the time between two pictures on the screen,
   `@drs_level` the 3D size in percent. Judge a locked frame rate by `@presented_ms`.
 - `@gpu_cost_ms` above `@gpu_ms` (the sum of the command buffers) for many frames: the driver is in the slow state above. The log
-  has an `[async-queue]` line for each switch.
+  has an `[async-queue]` line when the second queue starts to rest and when it may work again.
 - Compare two settings in one run, in turns, at the same place. A frame that also makes pipelines or loads textures does not count.
 
 ## Limits of this GPU

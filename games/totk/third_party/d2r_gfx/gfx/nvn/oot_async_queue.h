@@ -89,7 +89,7 @@ static inline uint64_t aq_commit(aq_state *s, uint64_t id, uint64_t fence) {
    frame, and every frame, or one in three to five, takes 45 to 140 ms. It ends as soon as all work runs on one queue. So
    - the second queue works only while the frames need most of the time that the frame lock gives them. The first such frame
      brings it in, before the 3D gets smaller (aq_holds_size);
-   - in the slow state it rests, twice as long each time when the state comes back soon. The sign is a frame that costs more
+   - in the slow state it rests, twice as long when the state comes back within AQ_REST_HELD frames of use. The sign is a frame that costs more
      than all its command buffers' GPU times together (gpu_cost.h: the cost has what the driver does between two of them), or
      nearly as much and far more than there is time for: at most one frame in 100 at 97 places, 99 in 100 in the slow state. */
 enum { AQ_REST = 5400, AQ_REST_MAX = 43200, AQ_REST_HELD = 9000, AQ_FRESH = 4 };   // frames
