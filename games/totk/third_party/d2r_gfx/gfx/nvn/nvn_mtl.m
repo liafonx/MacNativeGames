@@ -2585,7 +2585,27 @@ static inline void enc_r_draw(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p
 static inline void enc_r_draw_instanced(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger v, NSUInteger n, NSUInteger i, NSUInteger b) { if (rs_using(e)) rs_put((nvn_encode_packet){.op=RS_INSTANCED,.u={p,v,n,i,b}},1); else [e drawPrimitives:p vertexStart:v vertexCount:n instanceCount:i baseInstance:b]; }
 static inline void enc_r_draw_indirect(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, uint64_t ind) { if (rs_using(e)) rs_put((nvn_encode_packet){.op=RS_INDIRECT,.u={p,ind}},1); else [e drawPrimitives:p indirectBuffer:ind]; }
 static inline void enc_r_draw_indexed_indirect(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, MTLIndexType t, uint64_t gpu, NSUInteger len, uint64_t ind) { if (rs_using(e)) rs_put((nvn_encode_packet){.op=RS_INDEXED_INDIRECT,.u={p,t,gpu,len,ind}},1); else [e drawIndexedPrimitives:p indexType:t indexBuffer:gpu indexBufferLength:len indirectBuffer:ind]; }
-static inline void enc_r_draw_indexed(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger n, MTLIndexType t, uint64_t gpu, NSUInteger len, NSUInteger i, NSInteger bv, NSUInteger bi) { if (rs_using(e)) rs_put((nvn_encode_packet){.op=RS_INDEXED,.u={p,n,t,gpu,len,i,(uint64_t)bv,bi}},1); else [e drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:gpu indexBufferLength:len instanceCount:i baseVertex:bv baseInstance:bi]; }
+static inline void enc_r_draw_indexed_one(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger n, MTLIndexType t, uint64_t gpu, NSUInteger len, NSUInteger i, NSInteger bv, NSUInteger bi) { if (rs_using(e)) rs_put((nvn_encode_packet){.op=RS_INDEXED,.u={p,n,t,gpu,len,i,(uint64_t)bv,bi}},1); else [e drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:gpu indexBufferLength:len instanceCount:i baseVertex:bv baseInstance:bi]; }
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+#define OOT_PARTS_MOST 4
+#define OOT_PARTS_BYTES 32   // of a pixel in the tile, with the colour; the pass gives them, and more would make the tiles smaller
+typedef struct { int n; const void *ps[OOT_PARTS_MOST]; } oot_parts;   // the pipelines of a shader drawn in parts (oot_parts.inc)
+static const oot_parts *g_draw_parts; static int g_parts_pass, g_parts_on = -1, g_enc_vis; static uint64_t g_parts_draws;   // of the draw at hand; the open pass has the bytes
+static NSArray<id<MTLFunction>> *oot_parts_load(NSData *text); static int oot_parts_pass(MTL4RenderPassDescriptor *pd);
+static int oot_parts_on(void) { if (g_parts_on < 0) { const char *e = getenv("OOT_PARTS"); g_parts_on = !(e && *e == '0'); } return g_parts_on; }
+static inline void enc_r_draw_indexed(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger n, MTLIndexType t, uint64_t gpu, NSUInteger len, NSUInteger i, NSInteger bv, NSUInteger bi) {
+    const oot_parts *s = g_draw_parts;
+    for (int k = 0; s && k < s->n; k++) {
+        enc_r_pso(e, (__bridge id<MTLRenderPipelineState>)s->ps[k]);
+        if (k + 1 == s->n) { g_parts_draws++; break; }
+        enc_r_draw_indexed_one(e, p, n, t, gpu, len, i, bv, bi);
+        if (!k && g_enc_vis) { enc_r_visibility(e, MTLVisibilityResultModeDisabled, 0); g_enc_vis = 0; }   // the samples of the draw count once
+    }
+    enc_r_draw_indexed_one(e, p, n, t, gpu, len, i, bv, bi);
+}
+#else
+#define enc_r_draw_indexed enc_r_draw_indexed_one
+#endif
 static inline void enc_r_store(id<MTL4RenderCommandEncoder> e, int depth, MTLStoreAction action, NSUInteger index) { if (rs_using(e)) rs_put((nvn_encode_packet){.op=RS_STORE,.u={(uint64_t)depth,action,index}},0); else if (depth == 1) [e setDepthStoreAction:action]; else if (depth == 2) [e setStencilStoreAction:action]; else [e setColorStoreAction:action atIndex:index]; }
 static inline id<MTL4ComputeCommandEncoder> enc_c_begin(MTLComputePassDescriptor *d) { atomic_store_explicit(&g_oot_bar_last, 0, memory_order_relaxed); (void)d; blit_close(); rs_sync(); pt_mark(g_cb, 'C', nil); id<MTL4ComputeCommandEncoder> e = [g_cb computeCommandEncoder]; if (bar_start_on()) [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:bar_vis()]; if (bar_start_on() && bar_end_on()) vread_clear(); [e setArgumentTable:g_ct]; return e; }
 static inline id<MTLComputeCommandEncoder> enc_c_begin_concurrent(id<MTLCommandBuffer> cb) { return [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; }
@@ -5222,6 +5242,9 @@ void dm_gfx_set_flag(const char *name, int v) {
     }
     if (!strcmp(name, "dead_stats")) { dead_stat_print(atomic_load(&g_cur_frame)); return; }
     if (!strcmp(name, "dead_dummy")) { atomic_store(&g_dead_dummy, v); MLOG("[flag] dead_dummy = %d (1 bindings, 2 pool tables with a proved demand set, 4 whole pool tables; 4 is the default)", v); return; }
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+    if (!strcmp(name, "oot_parts")) { g_parts_on = v; MLOG("[flag] oot_parts = %d (%llu draws in parts so far)", v, (unsigned long long)g_parts_draws); return; }
+#endif
 #ifdef GAME_OOT
     if (!strcmp(name, "net_bypass")) { extern void netbp_set_flag(int); netbp_set_flag(v); return; }
     if (!strcmp(name, "net_copy")) { extern void netbp_copy_set_flag(int); netbp_copy_set_flag(v); return; }   // OOT: the network at the canvas size replaced by a copy   // OOT: oot_net_bypass.inc
@@ -8938,6 +8961,9 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex(int clear_only) {
     if (taa_pass(pd) == 2) g_mfx.want_cam = 1;   // TOTK_TAA: the G-buffer pass found; its first draw gives the camera
 #endif
     { id<MTLTexture> lit = taa_lit_pass(pd), sc = lit ? pd.colorAttachments[0].texture : nil; if (lit && sc) { id<MTL4ComputeCommandEncoder> b = blit(); enc_b_copy_texture(b, sc, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(sc.width, sc.height, 1), lit, 0, 0, MTLOriginMake(0, 0, 0)); blit_close(); } }   // TOTK_TAA: the scene before the passes that blend into it (transparents into the mask)
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+    g_parts_pass = oot_parts_pass(pd); if (g_parts_pass) pd.imageblockSampleLength = OOT_PARTS_BYTES;
+#endif
     if (mfx_enabled()) mfx_pass_setup(pd);   // TOTK: MetalFX scene / UI attachments, G-buffer depth
     else if (!g_vr_cam_taken && vr_wants_camera() && g_vr_camtake) {   // VR head look: this frame's camera, from the G-buffer pass's first draw (as MetalFX finds it)
 #ifdef GAME_OOT
@@ -9124,6 +9150,9 @@ static void pool_memo_index(NvPoolMemo *m) {   // rebuild the uhash -> way index
 }
 static uint64_t g_pmemo_hit, g_pmemo_none, g_pmemo_uread, g_pmemo_udiff, g_pmemo_wdiff, g_pmemo_whole_diff, g_pmemo_split, g_pmemo_evict, g_pmemo_fill;   // [descriptor-demand-memo]
 @interface NvShader : NSObject { @public id<MTLFunction> fn, hdr_fn, ofn;   /* ofn: a mesh shader's own object function (mesh_stage.object, MeshStage.cs ObjectEntry): its workgroups in blocks of 1024 */   /* hdr_fn (PR #1129): the HDR twin of fn, used only by HDR pipelines (PSO_HDR) */ nvn_refl rf;
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+    NSArray<id<MTLFunction>> *parts;   // a pixel shader drawn in parts (oot_parts.inc)
+#endif
     int frmw;   /* #2070: fn is the lowered build of this compute shader (nvn_float_rmw.h, frmw_use_lowered) */
     int has_bz;   /* its MSL has the blend-zero guard and reads the word at fragment buffer BLEND_ZERO_BUFFER (nvn_blend_zero.h, bz_bind) */
     /* geometry as compute (nvn_geometry_rt.inc): a vertex variant's capture entry (geo_fn, main0_gs); a geometry kernel's output
@@ -9994,6 +10023,9 @@ static NvShader *shader_load_mode(NSString *pc, int stage, int archive_compute) 
     int rt = totk_rt_exists(rt_src);
     NSString *lp = [NSString stringWithFormat:@"%@/%@.metallib", g_msl_dir, pc];
     id<MTLLibrary> lib = nil;
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+    NSArray<id<MTLFunction>> *parts = nil;
+#endif
     if (rt) {
 #if !TARGET_OS_IPHONE
         /* TOTK_SHADER_DEVICE_LIBS=1 (Mac, tools): load the seed's prebuilt .metallib files the way iOS does, e.g. the iOS
@@ -10009,6 +10041,9 @@ static NvShader *shader_load_mode(NSString *pc, int stage, int archive_compute) 
         if (!lib) { NSData *raw = totk_rt_read(rt_src);
 #if !TARGET_OS_IPHONE
                     if (raw && (lib = shader_lib_prebuilt(raw))) atomic_fetch_add(&g_rt_prebuilt, 1);
+#if defined(GAME_OOT)
+                    if (lib && stage == 1) parts = oot_parts_load(raw);
+#endif
 #endif
                     NSString *src = raw && !lib ? [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding] : nil;
                     if (src) { lib = totk_game_msl_library(src, &e); atomic_fetch_add(&g_rt_compiled, 1); } }
@@ -10021,6 +10056,9 @@ static NvShader *shader_load_mode(NSString *pc, int stage, int archive_compute) 
     if (![j[@"chain"] isEqual:@DMSH_CHAIN]) { MLOG("【红】着色器 %s 的翻译链版本 %s 与本宿主期望的 %s 不符", pc.UTF8String, [[j[@"chain"] description] UTF8String], DMSH_CHAIN); return nil; }
     if(archive_compute)return compute_archive_shader(lib,j,pc);
     NvShader *o = [NvShader new];
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+    o->parts = parts;
+#endif
     char err[160];
     if([j[@"raw_write_proof"] isKindOfClass:NSDictionary.class])o->raw_write_capsule=j[@"raw_write_proof"];
     if (nvn_refl_from_json(j, &o->rf, err, sizeof err)) { MLOG("【红】着色器 %s 反射转换失败：%s", pc.UTF8String, err); return nil; }
@@ -13958,6 +13996,9 @@ static int warm_tileread(NSArray<NSString *> *c, NSMutableDictionary<NSString *,
     return 1;
 }
 /* One pipeline row of the warm lists (R, B, T, C), on any warm-up thread. */
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+#include "oot_parts.inc"
+#endif
 static void warm_build_row(NSString *line, NSMutableDictionary<NSString *, NvShader *> *dict) {
     NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
     if ([c[0] isEqualToString:@"R"] && c.count >= 2) {
@@ -13976,6 +14017,9 @@ static void warm_build_row(NSString *line, NSMutableDictionary<NSString *, NvSha
         id ps = pso_new(pso_desc(&k, vs, fs, fsfn, sk.merged), pso_archive_key(&k, vs, fs, sk.merged, nil), &e);
         atomic_fetch_add(&g_warm_pipeline_ns, bp_now() - ps_started); atomic_fetch_add(&g_warm_pipeline_count, 1);
         if (!ps) { MLOG("【红】后台建渲染管线失败：%s", e.localizedDescription.UTF8String); return; }
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+        if (!sk.merged && oot_parts_key(&k, fs)) { oot_parts *parts = oot_parts_build(&k, vs, fs); if (parts) oot_parts_set(ps, parts); }
+#endif
         WarmItem *item = [WarmItem new]; item->kind = 1; item->vs_key = vkey; item->fs_key = fkey; item->vs = vs; item->fs = fs; item->fsfn = fsfn; item->pso = k; item->object = ps;
         warm_enqueue(item); __atomic_fetch_add(&g_warm_rps, 1, __ATOMIC_RELAXED);
     } else if ([c[0] isEqualToString:@"B"] && c.count >= 4) {
@@ -20807,7 +20851,11 @@ static void skv_done(skv_item *l, int n, uint32_t frame) {   /* submission compl
     for (int j = 0; j < n; j++) { skv_ent *e = &g_skv[l[j].idx]; if (e->last_frame != frame) { e->last_frame = frame; if (e->nonzero_frame == frame) { if (e->streak >= SKV_STREAK) { g_skv_revived++; e->stable_after = frame + SKV_HOLD; } e->streak = 0; } else if (e->streak < 1000) e->streak++; } CFRelease(l[j].buf); }
     free(l);
 }
-static void draw(const p_draw *dw, const p_draw_idx *di) { g_vr_ui_ray_draw=0;g_draw_depth++; draw_inner(dw, di);g_vr_ui_ray_draw=0; if (g_draw_depth == 1) nan_draw_probe(dw, di); g_draw_depth--; }
+static void draw(const p_draw *dw, const p_draw_idx *di) { g_vr_ui_ray_draw=0;g_draw_depth++; draw_inner(dw, di);g_vr_ui_ray_draw=0;
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+    g_draw_parts = NULL;
+#endif
+    if (g_draw_depth == 1) nan_draw_probe(dw, di); g_draw_depth--; }
 // TOTK: an update makes the argument buffers of the stages whose bound uniform ranges overlap it stale.
 static void upd_dirty_stages(uint64_t lo, uint64_t hi) {
     for (int st = 0; st < 6; st++) for (int r = 0; r < 16; r++) {
@@ -22540,6 +22588,9 @@ frz_plain:;
     if (!ps && g_pso_deferred) { draw_skipped(); return; }   // async shaders: the pipeline is compiling in the background
     if (!ps) { g_draw_skip[9]++; static int failed_n; if (failed_n++ < 3) MLOG("[pipeline-draw] rt-depth=%p serial=%llu fmt=%#x pass-depth=%u dt=%u dw=%u fs-depth=%d", R.rt.depth, (unsigned long long)(R.rt.depth ? R.rt.depth->serial : 0), R.rt.depth ? R.rt.depth->d.format : 0, g_pass.dfmt, S.ds.dt, S.ds.dw, pr->sh[1] ? pr->sh[1]->writes_depth : 0); return; }
     if (ps != g_enc_pso) { enc_r_pso(en, ps); g_enc_pso = ps; }
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+    g_draw_parts = g_mtk.on ? NULL : oot_parts_of(pr, ps); if (g_draw_parts) g_enc_pso = nil;   // it leaves the pipeline of the last part
+#endif
     static id<MTLDepthStencilState> cur_ds; static uint64_t cur_ds_pass;
     if (g_dss_dirty || cur_ds_pass != g_pass.serial) { cur_ds = dss_get(g_pass.hd, g_pass.hs); cur_ds_pass = g_pass.serial; g_dss_dirty = 0; }
     /* TOTK diagnostic TOTK_GPU_SKIP_VC=<n>: skip every draw whose vertex count is n and whose colour mask is 0 (isolates a single depth-only draw). */
