@@ -55,6 +55,13 @@ static inline uint64_t aq_up_to(const aq_state *s, int side, uint64_t fence, uin
 }
 /* The submission being encoded waits for a sync, which stands for all submissions up to `fence`. */
 static inline void aq_sync(aq_state *s, uint64_t fence, uint64_t done) { aq_need(s, s->side, aq_up_to(s, !s->side, fence, done)); }
+/* A command buffer outside the submissions goes to `side` and reads memory that submission `writer` writes: the point of the
+   other queue to wait for, or 0. The needs of `side` stay for the next submission: one of them can be a point of the
+   submission being encoded, which itself waits for this command buffer. */
+static inline uint64_t aq_reads(aq_state *s, int side, uint64_t writer, uint64_t committed, uint64_t done) {
+    uint64_t p = aq_up_to(s, !side, writer < committed ? writer : committed, done);
+    return p > s->waited[side] ? s->waited[side] = p : 0;
+}
 /* The last submission up to which all have completed; `reached`: the point that each queue has signalled. */
 static inline uint64_t aq_done_at(const aq_state *s, const uint64_t reached[2], uint64_t committed, uint64_t done) {
     while (done < committed && reached[s->ran[(done + 1) % AQ_RING]] >= aq_point(done + 1)) done++;

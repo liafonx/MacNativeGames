@@ -6612,6 +6612,9 @@ static int up_lost_take(id tex) {   // 这张贴图的上传被丢过：从记�
     if (!tex) return 0; os_unfair_lock_lock(&g_up_lost_lk); int hit = [g_up_lost containsObject:tex]; if (hit) { [g_up_lost removeObject:tex]; atomic_store(&g_up_lost_n, (int)g_up_lost.allObjects.count); atomic_fetch_add(&g_up_lost_redo, 1); } os_unfair_lock_unlock(&g_up_lost_lk); return hit;
 }
 static void up_diag(void);
+#ifdef GAME_OOT
+static uint64_t g_up_writer;   // the last submission that writes guest memory which the open batch reads
+#endif
 static void up_flush(void) {
     up_owner_check("up_flush");
     if (!g_up_cb) return;
@@ -6683,6 +6686,9 @@ static void up_flush(void) {
     res_commit();
     cb_submit_label(cb, atomic_load(&g_cur_frame), "upload", 0, 0);
     [cb endCommandBuffer];
+#ifdef GAME_OOT
+    aq_upload_reads(g_up_writer); g_up_writer = 0;
+#endif
     q4_commit(cb, o);
 #ifdef GAME_OOT
     aq_uploaded();
@@ -7292,6 +7298,9 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, reup_key *key
         id<MTLBuffer> source=[g_dev newBufferWithBytesNoCopy:(void *)a length:end-a options:MTLResourceStorageModeShared deallocator:nil];
         if(!source)source=pool_buffer_make(a,end,t->mem,t->L.size);
         res_add(source);[g_up_keep addObject:source];g_up_source_bytes+=source.length;mb=(__bridge void *)source;mo=(uintptr_t)t->mem-a;
+#ifdef GAME_OOT
+        { p_bind_buf u = {0}; u.addr = (uint64_t)(uintptr_t)t->mem; u.size = t->L.size; g_up_writer = MAX(g_up_writer, pool_range_write_fence(&u)); }
+#endif
         if (race_on() || rdf_on() || fw_on()) { static char lbl[64][48]; static unsigned li; char *l = lbl[li++ & 63]; snprintf(l, 48, "upload ser=%llu %ux%u fmt=%#x", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format); gpu_read_input((uint64_t)(uintptr_t)t->mem, t->L.size, l, 't'); }
         upt_mark(4);
         size_t off = 0; int enc_ok = g_up_ce != nil, nb0 = g_nup_blits, nd0 = g_nup_decs, nt0 = g_nup_tcas, nx0 = g_nup_tcxs;

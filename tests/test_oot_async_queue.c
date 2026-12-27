@@ -41,7 +41,7 @@ static void random_run(int with_order) {
     enum { GUESTS = 5, EVENTS = 12, SUBS = 3000 };
     struct { uint64_t fence; where at; } event[EVENTS] = {{0}};
     where last[GUESTS] = {{0}}, upload = {0}, replaced[2] = {{0}}; int has_last[GUESTS] = {0}, has_upload = 0, has_replaced[2] = {0};
-    uint64_t fence = 0, second = 0, missed = 0; static where ran[SUBS + 1];
+    uint64_t fence = 0, second = 0, missed = 0, unread = 0; static where ran[SUBS + 1];
     for (int i = 0; i < SUBS; i++) {
         int g = (int)rnd(GUESTS); uint64_t id = 0x1000 + (uint64_t)g;
         int side = aq_begin(&s, id, rnd(200) != 0); where first = {0}, at = {0}; int have_first = 0; second += side == AQ_SECOND;
@@ -58,7 +58,10 @@ static void random_run(int with_order) {
         int made = rnd(6) == 0;   // a texture replaced by a copy in this submission
         if (made) aq_need(&s, !side, aq_point(fence + 1));
         if (rnd(4) == 0) {   // an upload batch: always on the main queue, before the submission's own command buffer
+            uint64_t writer = rnd(2) ? done + 1 + rnd((unsigned)(fence - done) + 1) : 0;   // it reads what an earlier submission or this one writes
+            uint64_t r = with_order && writer ? aq_reads(&s, AQ_MAIN, writer, fence, done) : 0; if (r) wait_point(AQ_MAIN, r);
             upload = (where){AQ_MAIN, commit(AQ_MAIN)}; has_upload = 1;
+            if (writer && writer <= fence && !follows(upload, ran[writer])) unread++;
             uint64_t p = aq_part(&s, AQ_MAIN, fence); signal_point(AQ_MAIN, p); if (with_order) aq_need(&s, AQ_SECOND, p);
         }
         at = take_and_commit(&s, side); if (!have_first) first = at;
@@ -72,7 +75,7 @@ static void random_run(int with_order) {
         if (rnd(2)) { int e = (int)rnd(EVENTS); event[e].fence = fence; event[e].at = at; }
     }
     assert(second > SUBS / 4);   // the second queue was used
-    if (with_order) assert(!missed); else assert(missed);   // without the waits the test must see missed orders
+    if (with_order) assert(!missed && !unread); else assert(missed && unread);   // without the waits the test must see missed orders
 }
 
 static void sides(void) {

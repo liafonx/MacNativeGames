@@ -60,6 +60,10 @@ static void aq_guest_wait(uint64_t fence) {
     if (!aq_second() && g_aq_encoded) { rp_end_from(__FILE__, __LINE__); upd_flush(); blit_close(); mtl_sub_split_done(nil); g_aq_n[2]++; }
     aq_need(&g_aq, g_aq.side, p);
 }
+static void aq_upload_reads(uint64_t writer) {   // before that commit: submission `writer` writes memory that the batch reads
+    uint64_t p = nogpu() ? 0 : aq_reads(&g_aq, AQ_MAIN, writer, g_fence, __atomic_load_n(&g_done, __ATOMIC_ACQUIRE));
+    if (p) { [g_q4 waitForEvent:g_aq_event[AQ_SECOND] value:p]; g_aq_n[1]++; }
+}
 static void aq_uploaded(void) {   // up_flush committed a batch on the main queue
     if (nogpu()) return;
     uint64_t p = aq_part(&g_aq, AQ_MAIN, g_fence); [g_q4 signalEvent:g_aq_event[AQ_MAIN] value:p]; aq_need(&g_aq, AQ_SECOND, p); g_aq_n[3]++;
