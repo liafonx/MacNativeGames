@@ -35,6 +35,7 @@ C_TESTS = \
 	botw_fog \
 	oot_bow_state \
 	oot_async_queue \
+	oot_drs \
 	oot_frame_wait \
 	oot_texture_heap \
 	trigger_ready \

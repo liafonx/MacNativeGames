@@ -561,8 +561,13 @@ static void log_layout(const tex_builder_t *b, const nvn_texlayout *L) {
             b->d.width, b->d.height, b->d.depth, b->d.levels, b->d.format, b->d.target, b->layout[0], b->layout[1], b->layout[2],
             b->layout[3], b->layout[4], b->layout[5], b->layout[6], b->layout[7], L->tileH, L->size);
 }
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+#include "oot_full_target.h"
+#else
+#define storage_desc(d) (*(d))
+#endif
 NVN(nvnTextureBuilderGetStorageSize, size_t, const NVNtextureBuilder *b) {
-    nvn_texlayout L; nvn_tex_layout(&((const tex_builder_t *)b)->d, &L);
+    nvn_texlayout L; nvn_texdesc asked = storage_desc(&((const tex_builder_t *)b)->d); nvn_tex_layout(&asked, &L);
     if (!L.bpb) LOG("【红】TextureBuilderGetStorageSize 未知格式 %#x", ((const tex_builder_t *)b)->d.format);
     log_layout((const tex_builder_t *)b, &L);
     { static int sizelog = -1; if (sizelog < 0) sizelog = getenv("DM_NVN_SIZELOG") != NULL;
@@ -573,7 +578,7 @@ NVN(nvnTextureBuilderGetStorageSize, size_t, const NVNtextureBuilder *b) {
     return L.size;
 }
 NVN(nvnTextureBuilderGetStorageAlignment, size_t, const NVNtextureBuilder *b) {
-    nvn_texlayout L; nvn_tex_layout(&((const tex_builder_t *)b)->d, &L); return L.align;
+    nvn_texlayout L; nvn_texdesc asked = storage_desc(&((const tex_builder_t *)b)->d); nvn_tex_layout(&asked, &L); return L.align;
 }
 #define TX(t) ((tex_t *)(t))
 #define CTX(t) ((const tex_t *)(t))
@@ -3968,8 +3973,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     uint64_t f = g_frame, ps, dr; mtl_stats(&ps, &dr);
     trow(f, "@present_guest_ticks", o->interval);
     trow(f, "@present_effective_ticks", present_ticks(o));
-#ifdef GAME_TOTK2
-    if (frame_rec()) trow(f, "@drs_level", dm_drs_level());   // 0 = the first level below full size; -1 = not known (no level hook: TOTK_DRS_STEPS=0)
+#if defined(GAME_TOTK2) || defined(GAME_OOT)
+    if (frame_rec()) trow(f, "@drs_level", dm_drs_level());   // TOTK NS2: 0 = the first level below full size, -1 = not known (no level hook: TOTK_DRS_STEPS=0); Ocarina of Time: the 3D's size in percent, -1 = fixed
 #endif
 #if defined(GAME_OOT) && !TARGET_OS_IPHONE
     if (frame_rec() && dm_step_ratio) trow(f, "@step_ratio", dm_step_ratio());   // the game logic's step in 1/60 s

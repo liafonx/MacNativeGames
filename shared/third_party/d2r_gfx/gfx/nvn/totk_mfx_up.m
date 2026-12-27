@@ -20,9 +20,14 @@
 #include <string.h>
 #include "totk_mfx_up.h"
 
+#if defined(GAME_OOT)
+enum { MFXUP_CACHE = 5 };   // the 3D picture has four sizes below the canvas (games/oot/runtime/oot_drs.h), the movies one
+#else
+enum { MFXUP_CACHE = 3 };
+#endif
 #define ULOG(...) do { fprintf(stderr, "[dm] [nvn-mtl] [mfx-up] " __VA_ARGS__); fputc('\n', stderr); } while (0)
 
-enum { MFXUP_OLD = 8, MFXUP_OLD_AFTER = 8, MFXUP_CACHE = 3, MFXUP_BAD = 4, MFXUP_RETRY_MS = 10000 };   // replaced objects kept for this many later encodes (the GPU is done with them by then)
+enum { MFXUP_OLD = 8, MFXUP_OLD_AFTER = 8, MFXUP_BAD = 4, MFXUP_RETRY_MS = 10000 };   // replaced objects kept for this many later encodes (the GPU is done with them by then)
 /* One scaler configuration. Building a scaler takes about 70 ms (2026-10-17), so a new one is built on a background queue
    while the caller keeps its fallback (the game's own upscale, the bilinear present) for those frames, and the last few
    are kept: switching back (key 3, a window going in and out of full screen) is instant. */

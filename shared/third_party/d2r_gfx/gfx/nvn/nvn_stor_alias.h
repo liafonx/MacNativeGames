@@ -83,6 +83,9 @@ static _Atomic uint64_t g_alias_uncompressed;   // region textures created witho
 #else
 #define STOR_ALIAS_DEFAULT 0
 #endif
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+#include "oot_full_target.h"
+#endif
 static int stor_alias_mode(void) { static int m = -1; if (m < 0) { const char *e = getenv("OOT_STOR_ALIAS"); m = e ? atoi(e) : STOR_ALIAS_DEFAULT; } return m; }
 static int stor_alias_on(void) { return stor_alias_mode() != 0; }
 
@@ -255,6 +258,10 @@ static id<MTLTexture> stor_alias_texture(const tex_t *t, MTLTextureDescriptor *d
     id<MTLTexture> mt = nil; uint64_t before = g_alias_heaps_made;
     MTLSizeAndAlign sa = [g_dev heapTextureSizeAndAlignWithDescriptor:d];
     if (!sa.size) return nil;
+    uint64_t room = t->L.size;   // the bytes from its address that are its own
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+    { nvn_texdesc asked = storage_desc(&t->d); if (asked.width != t->d.width) { nvn_texlayout L; nvn_tex_layout(&asked, &L); room = L.size; } }
+#endif
     uint64_t trace_size = 0, trace_align = 0; int trace_region = 0, exact_why = 3;
     if (stor_alias_mode() != 2) {
         /* Keep lossless compression when the compressed texture already fits its guest range; drop it only when its
@@ -262,7 +269,7 @@ static id<MTLTexture> stor_alias_texture(const tex_t *t, MTLTextureDescriptor *d
         MTLTextureDescriptor *u = d; MTLSizeAndAlign su = sa;
         static int plain = -1;   // OOT_ALIAS_UNCOMPRESSED=1 (diagnostic): no region texture keeps lossless compression
         if (plain < 0) { const char *e = getenv("OOT_ALIAS_UNCOMPRESSED"); plain = e && atoi(e) != 0; }
-        if (su.size > t->L.size || plain) { u = [d copy]; u.allowGPUOptimizedContents = NO; su = [g_dev heapTextureSizeAndAlignWithDescriptor:u]; }
+        if (su.size > room || plain) { u = [d copy]; u.allowGPUOptimizedContents = NO; su = [g_dev heapTextureSizeAndAlignWithDescriptor:u]; }
         /* A guest address that is not a multiple of Metal's placement alignment (2026-11-24: 2,048 bytes for the larger
            targets, the game places at 512): the texture starts at the next multiple when it still ends inside its own
            guest range. It then lies in a part of that range, so textures whose guest ranges are apart stay apart, and
@@ -272,9 +279,9 @@ static id<MTLTexture> stor_alias_texture(const tex_t *t, MTLTextureDescriptor *d
            ranges whose union is about 170 MiB. OOT_ALIAS_PAD=0: the exact-address path for them, as before. */
         static int pad_on = -1; if (pad_on < 0) { const char *e = getenv("OOT_ALIAS_PAD"); pad_on = !(e && !atoi(e)); }
         uint64_t rlo = k.mem, pad = su.align && rlo % su.align ? su.align - rlo % su.align : 0;
-        int why = !su.size || su.size > t->L.size ? 0 : pad && !pad_on ? 3 : pad && su.size + pad > t->L.size ? 1 : 2;
-        if (pad && pad_on && su.size && su.size + pad <= t->L.size) rlo += pad; else pad = 0;
-        if (su.size && su.size <= t->L.size && su.align && rlo % su.align == 0) {
+        int why = !su.size || su.size > room ? 0 : pad && !pad_on ? 3 : pad && su.size + pad > room ? 1 : 2;
+        if (pad && pad_on && su.size && su.size + pad <= room) rlo += pad; else pad = 0;
+        if (su.size && su.size <= room && su.align && rlo % su.align == 0) {
             trace_size = su.size; trace_align = su.align;
             pthread_mutex_lock(&g_alias_mu);
             g_alias_want_base = UINT64_MAX; mt = stor_alias_region_locked(u, k, rlo, su.size, su.align);
@@ -283,7 +290,7 @@ static id<MTLTexture> stor_alias_texture(const tex_t *t, MTLTextureDescriptor *d
                    textures need less): start where the offset from that base is aligned instead, if that still ends
                    inside the guest range. The plan sees the same regions, so it answers with the same base. */
                 uint64_t delta = (g_alias_want_base % su.align + su.align - k.mem % su.align) % su.align;
-                if (su.size + delta <= t->L.size) { rlo = k.mem + delta; pad = delta; mt = stor_alias_region_locked(u, k, rlo, su.size, su.align); if (mt) g_alias_rebased++; }
+                if (su.size + delta <= room) { rlo = k.mem + delta; pad = delta; mt = stor_alias_region_locked(u, k, rlo, su.size, su.align); if (mt) g_alias_rebased++; }
             }
             if (mt && pad) g_alias_padded++; else if (pad) g_alias_pad_failed++;
             pthread_mutex_unlock(&g_alias_mu);
