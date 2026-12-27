@@ -51,6 +51,7 @@ static int usnap_skipped(uint64_t size, int compute) { int k = g_usnap_skip;
     return k == 1 ? size >= 8192 : k == 2 ? size < 8192 : k == 3 ? compute : k == 4 ? !compute : 0; }
 static _Atomic int g_exact_usnap_stripes_ext;   // flag exact_usnap_stripes (nvn_raw_write_domain.inc)
 static _Atomic int g_mesh_empty_export = -1;
+static _Atomic int g_mesh_draw = -1;   // oot_mesh_draw.inc: mesh draws as compute work and ordinary draws (-1 = OOT_MESH_DRAW)
 static _Atomic int g_mesh_pack = -1;   // nvn_mesh_pack.inc: packed mesh varyings (-1 = OOT_MESH_PACK_VARYINGS, default on)
 static _Atomic int g_mesh_translation = -1;
 static _Atomic int g_mesh_reuse_check;
@@ -2477,6 +2478,11 @@ static inline void es_begin(id e);   // render state cache, defined with the sta
 /* TOTK: the shared copy / dispatch encoder (g_blit) may still be open after a dispatch: any other encoder on g_cb closes it
    first (a Metal command buffer encodes one encoder at a time). */
 static inline void blit_close(void) { if (g_blit) { m4_end(g_blit); g_blit = nil; } }
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+#define NVN_MESH_DRAW   // oot_mesh_draw.inc
+static void mw_open(id<MTL4CommandBuffer> cb, int bar), mw_close(void), mw_ring_full(void), mw_work(const uint64_t *u), mw_pass(MTL4RenderPassDescriptor *pd), mw_frame(void);
+static uint64_t g_mw_task_args, g_mw_mesh_args; static int g_mw_capture;   // bind_args notes where the argument blocks of the stages 3 and 4 are
+#endif
 #include "nvn_render_stream.h"
 #include "nvn_mesh_profile.inc"
 /* A render encoder begins with start-barrier mode m (pre-raster reads, above): a game pass notes whether its draws
@@ -2501,7 +2507,11 @@ static inline id<MTL4RenderCommandEncoder> enc_r_begin(MTL4RenderPassDescriptor 
     aq_encoder('R');   // the encode stage opens a pass without pt_mark
 #endif
     if (!g_oot_bar_beginning) atomic_store_explicit(&g_oot_bar_last, 0, memory_order_relaxed);
-    if (rs_stream_pass()) { int m = bar_start_mode(); vread_begin(m); id e = rs_pass_begin(d, g_vt, g_ft, g_cb, m, (uint64_t)bar_vis()); es_begin(e); return e; }   // TOTK: encode stage (nvn_render_stream.h)
+    if (rs_stream_pass()) { int m = bar_start_mode(); vread_begin(m);
+#ifdef NVN_MESH_DRAW
+        mw_open(g_cb, m);
+#endif
+        id e = rs_pass_begin(d, g_vt, g_ft, g_cb, m, (uint64_t)bar_vis()); es_begin(e); return e; }   // TOTK: encode stage (nvn_render_stream.h)
     rs_sync();   // a pass encoded by A itself (stream off, or a diagnostic frame): B must have finished the previous pass on this command buffer
     pt_mark(g_cb, 'R', d); id<MTL4RenderCommandEncoder> e = [g_cb renderCommandEncoderWithDescriptor:d]; es_begin(e);
     { int m = bar_start_mode(); vread_begin(m);
@@ -2512,7 +2522,11 @@ static inline id<MTL4RenderCommandEncoder> enc_r_begin(MTL4RenderPassDescriptor 
 static inline void enc_r_end(id e) {
     g_oot_bar_prev_writes=g_oot_bar_writes;
     if (g_oot_bar_pass && e == g_oot_bar_encoder) {
+#ifdef NVN_MESH_DRAW
+        if (rs_using(e)) rs_pass_end(e, 4, (uint64_t)MTL4VisibilityOptionDevice);
+#else
         if (rs_using(e)) rs_pass_end(e, 3, (uint64_t)MTL4VisibilityOptionDevice);
+#endif
         else { [(id<MTL4CommandEncoder>)e barrierAfterStages:MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment
             beforeQueueStages:MTLStageFragment | MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
         [e endEncoding]; }
@@ -3906,6 +3920,9 @@ void mtl_set_frame(uint64_t f) {
     atomic_store(&g_hdr_frame_enabled,hdr);
     g_hdr_frame_peak=totk_hdr_uniform_snapshot(&g_hdr_frame_uniform,front_hdr_headroom?front_hdr_headroom():1,hdr);
     atomic_store(&g_cur_frame,f);if(g_ub_n)ub_frame(f);
+#ifdef NVN_MESH_DRAW
+    mw_frame();
+#endif
 }
 // GPU 计时登记：提交前 gpu_tag_begin(帧)，完成时 gpu_tag_done(帧, GPU 起, GPU 止)（CACurrentMediaTime 基准秒）。
 // 旧队列命令缓冲走 gpu_tag_f；Metal 4 主提交在 mtl_sub_commit 的 feedback 里回填（换 Metal 4 时调用点全丢，「计时」行的 GPU 一栏成了空）
@@ -5165,6 +5182,10 @@ void dm_gfx_set_flag(const char *name, int v) {
     if (!strcmp(name,"descriptor_profile")) { descriptor_profile_set(v!=0); return; }
     if (!strcmp(name,"pool_validate_once")) { atomic_store(&g_pool_validate_once,v!=0); MLOG("[flag] pool_validate_once = %d",v!=0); return; }
     if (!strcmp(name,"mesh_empty_export")) { atomic_store(&g_mesh_empty_export,v!=0); MLOG("[flag] mesh_empty_export = %d",v!=0); return; }
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+    if (!strcmp(name, "oot_mesh_draw")) { atomic_store(&g_mesh_draw, v != 0); MLOG("[flag] oot_mesh_draw = %d", v != 0); return; }
+    { extern _Atomic int g_mw_log; if (!strcmp(name, "oot_mesh_log")) { atomic_store(&g_mw_log, v); return; } }
+#endif
     if (!strcmp(name,"mesh_pack")) { atomic_store(&g_mesh_pack,v!=0); MLOG("[flag] mesh_pack = %d",v!=0); return; }   // packed mesh varyings (new pipelines only)
     if (!strcmp(name,"mesh_translation")) { atomic_store(&g_mesh_translation,v>=0&&v<=2?v:0); MLOG("[flag] mesh_translation = %d",v); return; }
     if (!strcmp(name,"pool_issue_once")) { extern void nvn_pool_issue_once_set(int); nvn_pool_issue_once_set(v); MLOG("[flag] pool_issue_once = %d",v!=0); return; }
@@ -8994,6 +9015,9 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex(int clear_only) {
     }
 #endif
     if (g_eye_pass) eye_note_pass(pd);   // stereo replay: this eye's picture
+#ifdef NVN_MESH_DRAW
+    mw_pass(pd);
+#endif
     g_enc = oot_bar_render_begin(pd);
     args_dirty_all();
     g_stat_pass++;
@@ -12828,11 +12852,8 @@ static id<MTLRenderPipelineState> pso_new(MTLRenderPipelineDescriptor *d, NSStri
     return ps;
 }
 static _Atomic uint64_t g_compute_bundle_hits,g_compute_device_hits,g_compute_misses;
-static id<MTLComputePipelineState> cs_new_(NvShader *cs, MTLComputePipelineDescriptor *d, NSError **e) {
-    NSString *key = cs_archive_key(cs);
-    // A constrained threadgroup is a different Metal descriptor and archive key.
-    if(key&&d.maxTotalThreadsPerThreadgroup)key=[key stringByAppendingFormat:@"-tg%lu",(unsigned long)d.maxTotalThreadsPerThreadgroup];
-    d.label = [NSString stringWithFormat:@"pipeline=%@ cs=%s", key ?: @"unarchived", cs->key[0] ? cs->key : cs->builtin ?: "builtin compute"];
+static id<MTLComputePipelineState> cs_new_keyed(NSString *key, NSString *what, MTLComputePipelineDescriptor *d, NSError **e) {   // through the pipeline archive
+    d.label = [NSString stringWithFormat:@"pipeline=%@ %@", key ?: @"unarchived", what];
     id<MTLComputePipelineState> ps = nil;
 #ifdef PSO4_BUILT
     if (par4_on()) {
@@ -12869,6 +12890,12 @@ static id<MTLComputePipelineState> cs_new_(NvShader *cs, MTLComputePipelineDescr
 #endif
     }
     return ps;
+}
+static id<MTLComputePipelineState> cs_new_(NvShader *cs, MTLComputePipelineDescriptor *d, NSError **e) {
+    NSString *key = cs_archive_key(cs);
+    // A constrained threadgroup is a different Metal descriptor and archive key.
+    if(key&&d.maxTotalThreadsPerThreadgroup)key=[key stringByAppendingFormat:@"-tg%lu",(unsigned long)d.maxTotalThreadsPerThreadgroup];
+    return cs_new_keyed(key, [NSString stringWithFormat:@"cs=%s", cs->key[0] ? cs->key : cs->builtin ?: "builtin compute"], d, e);
 }
 /* A compute pipeline that takes the shader's own thread group size. Metal compiles a kernel for some number of threads a group
    (maxTotalThreadsPerThreadgroup, lower when it needs many registers), and a dispatch with more threads a group is invalid.
@@ -15494,6 +15521,10 @@ static inline void args_sync_dirty(void) {
     }
 }
 static void bind_args(id<MTLCommandEncoder> en, int nvn_stage, int metal_vertex, id<MTLBuffer> ab, uint64_t gpu, size_t off, NSUInteger ai) {
+#ifdef NVN_MESH_DRAW
+    if (g_mw_capture && nvn_stage == 3) { g_mw_task_args = gpu; return; }   // the task stage is a kernel in front of the pass
+    if (g_mw_capture && nvn_stage == 4) g_mw_mesh_args = gpu;               // the mesh stage too, and the vertex function reads the same block
+#endif
     if (nvn_stage == 5 || nvn_stage == 2) enc_c_args((id<MTLComputeCommandEncoder>)en, gpu, ai);   // a geometry stage only ever runs as a compute kernel (nvn_geometry_rt.inc)
     else if (nvn_stage == 3) { if (rs_using(en)) rs_put((nvn_encode_packet){.op=RS_OBJECT_ADDRESS,.u={ai,gpu}},0); else [g_ot setAddress:gpu atIndex:ai]; }
     else enc_r_args((id<MTLRenderCommandEncoder>)en, metal_vertex ? MTLRenderStageVertex : MTLRenderStageFragment, gpu, ai);
