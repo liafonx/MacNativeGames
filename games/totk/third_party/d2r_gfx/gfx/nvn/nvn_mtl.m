@@ -7154,12 +7154,53 @@ static unsigned mip_drop_of(const tex_t *t) {
     return 1;
 #endif
 }
+#ifdef GAME_OOT
+/* A texture goes up without the GPU: it lies in shared storage and the CPU writes it. An upload batch cuts the frame, and its
+   encoders need driver stack memory (up to 200 MB), which the driver gives back after a moment without use. To get it again
+   stopped the GPU for 5 to 170 ms, in one of ten frames with an upload while other programs hold memory (M1 Pro, 16 GB); a
+   texture of 16 MB takes the CPU 14 ms. Shared storage draws as fast as private storage. The texture is new or no longer read by
+   the GPU (reup_take), so no work in flight sees the write. The batch stays for what goes beyond UP_DIRECT_FRAME in one frame
+   (an arrival), for memory that the GPU has still to write, and for a large render target, which private storage compresses.
+   OOT_DIRECT_UPLOAD=0: the batch for all. */
+enum { UP_DIRECT_FRAME = 48 << 20, UP_DIRECT_TARGET = 1 << 20 };
+static uint64_t pool_range_write_fence(const p_bind_buf *u);
+static int up_direct(const tex_t *t, const MTLTextureDescriptor *d) {
+    static int on = -1; static uint64_t frame, used; if (on < 0) { const char *e = getenv("OOT_DIRECT_UPLOAD"); on = !(e && !strcmp(e, "0")); }
+    if (!on || (d.usage & MTLTextureUsageRenderTarget && t->L.size > UP_DIRECT_TARGET)) return 0;
+    uint64_t f = atomic_load(&g_cur_frame); if (f != frame) { frame = f; used = 0; }
+    p_bind_buf u = {0}; u.addr = (uint64_t)(uintptr_t)t->mem; u.size = t->L.size;
+    if (used + t->L.size > UP_DIRECT_FRAME || pool_range_write_fence(&u)) return 0;
+    used += t->L.size; return 1;
+}
+/* All levels and layers of `t` into `mt`; 0: the game took the memory away meanwhile. */
+static int up_direct_write(const tex_t *t, id<MTLTexture> mt, unsigned layers, int bw, int bh, int bpb) {
+    uint8_t *const bytes = malloc(t->L.size); if (!bytes) MDIE("direct upload memory");   // no level is larger than the texture's guest memory
+    sigjmp_buf jb, *prev = runtime_fault_guard;
+    if (sigsetjmp(jb, 1)) { runtime_fault_guard = prev; free(bytes); return 0; }
+    for (unsigned l = 0; l < mt.mipmapLevelCount; l++) {
+        uint32_t w = MAX(t->d.width >> l, 1u), h = MAX(t->d.height >> l, 1u), z = t->d.target == 2 ? MAX(t->d.depth >> l, 1u) : 1;
+        size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, rows = (h + bh - 1) / bh;
+        for (unsigned y = 0; y < layers; y++) {
+            runtime_fault_guard = &jb; int bad = 0;
+            if (nvn_tex_is_linear(&t->d)) { size_t stride = nvn_tex_linear_stride(&t->d); for (size_t r = 0; r < rows; r++) memcpy(bytes + r * pitch, t->mem + r * stride, pitch); }
+            else bad = nvn_deswizzle(&t->d, l, y, t->mem, bytes, pitch);
+            runtime_fault_guard = prev;
+            if (bad) { RED_ONCE(9, "解排布失败 格式 %#x 目标 %d", t->d.format, t->d.target); free(bytes); return 1; }
+            [mt replaceRegion:MTLRegionMake3D(0, 0, 0, w, h, z) mipmapLevel:l slice:y withBytes:bytes bytesPerRow:pitch bytesPerImage:t->d.target == 2 ? pitch * rows : 0];
+        }
+    }
+    free(bytes); return 1;
+}
+#endif
 static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, reup_key *key, NvPkg *pk) {
     MTLTextureDescriptor *d = tex_desc(t, t->has_layout);   // TOTK: default-layout mirrored textures keep render-target usage
     if (!d) return nil;
     unsigned drop = mip_drop_of(t);   // TOTK (iPhone): the copy starts at the game's level `drop` (see mip_drop_of)
     if (drop) { g_mip_dropped++; if (g_mip_dropped == 1 || g_mip_dropped % 200 == 0) MLOG("大贴图副本少传最高一级：累计 %llu 张，省 %llu MB，恢复完整 %llu 张（例 %ux%u 格式 %#x %u 级）", (unsigned long long)g_mip_dropped, (unsigned long long)(g_mip_dropped_bytes >> 20), (unsigned long long)g_mip_whole, t->d.width, t->d.height, t->d.format, t->d.levels); }
     if (drop) { d.width = MAX(d.width >> drop, 1u); d.height = MAX(d.height >> drop, 1u); d.mipmapLevelCount -= drop; }
+#ifdef GAME_OOT
+    const int direct = !drop && up_direct(t, d); if (direct) d.storageMode = MTLStorageModeShared;
+#endif
     *key = reup_key_of(d);
     id<MTLTexture> mt = reup_take(key);
     if (!mt) {
@@ -7195,6 +7236,10 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, reup_key *key
         else total += lb;
     }
     g_bp_up_bytes += total;
+#ifdef GAME_OOT
+    if (direct && !unp && !tca && !tck) { upt_mark(3); if (up_direct_write(t, mt, layers, bw, bh, bpb)) { upt_mark(5); return mt; }
+        reup_retire(mt, key); ++g_pkg_upload_faults; RED_ONCE(43, "贴图上传读到一半内存被收回（ser=%llu %ux%u 格式 %#x）：这次不传，留用旧贴图", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format); return nil; }
+#endif
     { static int fs = -1; static uint64_t by[256], n[256], gpuby[256], last; if (fs < 0) fs = getenv("DM_TEX_FMT_STATS") != NULL;   // TOTK: bytes uploaded per NVN format (first uploads + re-uploads)
       static uint64_t b4, b3, b3t;   // BC1 block kinds: four-colour, three-colour without / with transparent texels
       if (fs && (t->d.format == 0x41 || t->d.format == 0x42 || t->d.format == 0x45 || t->d.format == 0x46)) {
