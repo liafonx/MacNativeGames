@@ -158,6 +158,27 @@ int nvn_swizzle_region(const nvn_texdesc *d, unsigned level, unsigned layer, uin
 int nvn_deswizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, void *dst, size_t dst_pitch) {
     return move(d, level, layer, (uint8_t *)src, (uint8_t *)dst, dst_pitch, 1);
 }
+#ifdef GAME_OOT
+int nvn_deswizzle_rows(const nvn_texdesc *d, unsigned level, unsigned layer, uint32_t z, uint32_t y0, uint32_t n, const void *src, void *dst, size_t dst_pitch) {
+    uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
+    if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb)) return -1;
+    if (z >= slices || y0 > rows || n > rows - y0 || dst_pitch < row_bytes) return -1;
+    const uint8_t *bl = (const uint8_t *)src + base; const size_t block = 512ull << (th + td); size_t piece[4];
+    /* The offset of a byte is a part of x plus a part of (y, z): one step from GOB to GOB and four pieces in each of its rows. */
+    for (uint32_t k = 0; k < 4; k++) piece[k] = nvn_bl_offset_order(16 * k, 0, 0, row_bytes, rows, th, td, d->gob_switch2);
+    for (uint32_t g = 0; g < n; g += 8) {
+        const uint32_t m = n - g < 8 ? n - g : 8; const uint8_t *in[8]; uint8_t *out = (uint8_t *)dst + g * dst_pitch;
+        for (uint32_t y = 0; y < m; y++) in[y] = bl + nvn_bl_offset_order(0, y0 + g + y, z, row_bytes, rows, th, td, d->gob_switch2);
+        for (uint32_t x = 0; x < row_bytes; x += 64)
+            for (uint32_t y = 0; y < m; y++) {
+                const uint8_t *s = in[y] + x / 64 * block; uint8_t *o = out + y * dst_pitch + x;
+                if (row_bytes - x >= 64) for (uint32_t k = 0; k < 4; k++) memcpy(o + 16 * k, s + piece[k], 16);
+                else for (uint32_t k = 0, left = row_bytes - x; left; k++) { uint32_t c = left < 16 ? left : 16; memcpy(o + 16 * k, s + piece[k], c); left -= c; }
+            }
+    }
+    return 0;
+}
+#endif
 int nvn_swizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, size_t src_pitch, void *dst) {
     return move(d, level, layer, (uint8_t *)dst, (uint8_t *)src, src_pitch, 0);
 }

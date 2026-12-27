@@ -7164,11 +7164,11 @@ static unsigned mip_drop_of(const tex_t *t) {
 /* A texture goes up without the GPU: it lies in shared storage and the CPU writes it. An upload batch cuts the frame, and its
    encoders need driver stack memory (up to 200 MB), which the driver gives back after a moment without use. To get it again
    stopped the GPU for 5 to 170 ms, in one of ten frames with an upload while other programs hold memory (M1 Pro, 16 GB); a
-   texture of 16 MB takes the CPU 14 ms. Shared storage draws as fast as private storage. The texture is new or no longer read by
+   texture of 16 MB takes the CPU 6 to 12 ms. Shared storage draws as fast as private storage. The texture is new or no longer read by
    the GPU (reup_take), so no work in flight sees the write. The batch stays for what goes beyond UP_DIRECT_FRAME in one frame
    (an arrival), for memory that the GPU has still to write, and for a large render target, which private storage compresses.
    OOT_DIRECT_UPLOAD=0: the batch for all. */
-enum { UP_DIRECT_FRAME = 48 << 20, UP_DIRECT_TARGET = 1 << 20 };
+enum { UP_DIRECT_FRAME = 48 << 20, UP_DIRECT_TARGET = 1 << 20, UP_DIRECT_STRIP = 256 << 10 };
 static uint64_t pool_range_write_fence(const p_bind_buf *u);
 static int up_direct(const tex_t *t, const MTLTextureDescriptor *d) {
     static int on = -1; static uint64_t frame, used; if (on < 0) { const char *e = getenv("OOT_DIRECT_UPLOAD"); on = !(e && !strcmp(e, "0")); }
@@ -7178,24 +7178,28 @@ static int up_direct(const tex_t *t, const MTLTextureDescriptor *d) {
     if (used + t->L.size > UP_DIRECT_FRAME || pool_range_write_fence(&u)) return 0;
     used += t->L.size; return 1;
 }
-/* All levels and layers of `t` into `mt`; 0: the game took the memory away meanwhile. */
+/* All levels and layers of `t` into `mt`, in strips of rows that stay in the CPU's cache (2.6 times as fast as whole levels);
+   0: the game took the memory away meanwhile. */
 static int up_direct_write(const tex_t *t, id<MTLTexture> mt, unsigned layers, int bw, int bh, int bpb) {
-    uint8_t *const bytes = malloc(t->L.size); if (!bytes) MDIE("direct upload memory");   // no level is larger than the texture's guest memory
+    static _Thread_local uint8_t *strip; static _Thread_local size_t room;
+    const int linear = nvn_tex_is_linear(&t->d); const size_t stride = linear ? nvn_tex_linear_stride(&t->d) : 0;
     sigjmp_buf jb, *prev = runtime_fault_guard;
-    if (sigsetjmp(jb, 1)) { runtime_fault_guard = prev; free(bytes); return 0; }
+    if (sigsetjmp(jb, 1)) { runtime_fault_guard = prev; return 0; }
     for (unsigned l = 0; l < mt.mipmapLevelCount; l++) {
-        uint32_t w = MAX(t->d.width >> l, 1u), h = MAX(t->d.height >> l, 1u), z = t->d.target == 2 ? MAX(t->d.depth >> l, 1u) : 1;
-        size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, rows = (h + bh - 1) / bh;
-        for (unsigned y = 0; y < layers; y++) {
-            runtime_fault_guard = &jb; int bad = 0;
-            if (nvn_tex_is_linear(&t->d)) { size_t stride = nvn_tex_linear_stride(&t->d); for (size_t r = 0; r < rows; r++) memcpy(bytes + r * pitch, t->mem + r * stride, pitch); }
-            else bad = nvn_deswizzle(&t->d, l, y, t->mem, bytes, pitch);
+        const uint32_t w = MAX(t->d.width >> l, 1u), h = MAX(t->d.height >> l, 1u), depth = t->d.target == 2 ? MAX(t->d.depth >> l, 1u) : 1, rows = (h + bh - 1) / bh;
+        const size_t pitch = (size_t)((w + bw - 1) / bw) * bpb; const uint32_t step = MAX((uint32_t)(UP_DIRECT_STRIP / pitch), 8u) & ~7u;
+        if (step * pitch > room) { free(strip); strip = malloc(room = step * pitch); if (!strip) MDIE("direct upload memory"); }
+        for (unsigned y = 0; y < layers; y++) for (uint32_t z = 0; z < depth; z++) for (uint32_t r = 0; r < rows; r += step) {
+            const uint32_t n = MIN(step, rows - r); int bad = 0;
+            runtime_fault_guard = &jb;
+            if (linear) for (uint32_t k = 0; k < n; k++) memcpy(strip + k * pitch, t->mem + (r + k) * stride, pitch);
+            else bad = nvn_deswizzle_rows(&t->d, l, y, z, r, n, t->mem, strip, pitch);
             runtime_fault_guard = prev;
-            if (bad) { RED_ONCE(9, "解排布失败 格式 %#x 目标 %d", t->d.format, t->d.target); free(bytes); return 1; }
-            [mt replaceRegion:MTLRegionMake3D(0, 0, 0, w, h, z) mipmapLevel:l slice:y withBytes:bytes bytesPerRow:pitch bytesPerImage:t->d.target == 2 ? pitch * rows : 0];
+            if (bad) { RED_ONCE(9, "解排布失败 格式 %#x 目标 %d", t->d.format, t->d.target); return 1; }
+            [mt replaceRegion:MTLRegionMake3D(0, r * bh, z, w, MIN(n * bh, h - r * bh), 1) mipmapLevel:l slice:y withBytes:strip bytesPerRow:pitch bytesPerImage:t->d.target == 2 ? n * pitch : 0];
         }
     }
-    free(bytes); return 1;
+    return 1;
 }
 #endif
 static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, reup_key *key, NvPkg *pk) {
