@@ -34,21 +34,22 @@ static void aq_init(MTL4CommandQueueDescriptor *d) {
     [g_aq_queue addResidencySet:g_res];
     for (int i = 0; i < 2; i++) g_aq_event[i] = [g_dev newSharedEvent];
 }
-/* Once a frame: the newest finished one tells whether the second queue may go on (aq_watch_frame). */
+/* Once a frame: the newest finished one tells whether the second queue is to be used (aq_watch_frame). */
 static _Atomic int g_aq_slow;   // the newest frames carry the sign of the slow state
 int mtl_aq_slow(void) { return atomic_load(&g_aq_slow); }
-static int aq_healthy(void) {
-    static aq_watch w; static uint64_t frame, seen, subs; static int ok = 1; uint64_t f = atomic_load(&g_cur_frame), n = 0;
+int nvn_fps_lock(void);   // hle_nvn.c
+static int aq_wanted(void) {
+    static aq_watch w; static uint64_t frame, seen, subs; static int ok; uint64_t f = atomic_load(&g_cur_frame), n = 0;
     if (f == frame) return ok;
     frame = f; double cost = mtl_gpu_cost_ms_newest(&n), sum = mtl_gpu_ms(n); if (!(cost > 0) || n == seen) return ok;
-    int was = ok; ok = aq_watch_frame(&w, cost, sum, g_aq_subs != subs); seen = n; subs = g_aq_subs; atomic_store(&g_aq_slow, w.slow > 0);
-    if (was && !ok) MLOG("[async-queue] the driver fetches its memory again for every commit (a frame costs %.1f ms with %.1f ms of GPU work): one queue for %d frames", cost, sum, w.length);
-    if (!was && ok) MLOG("[async-queue] the second queue is on again");
+    int lock = nvn_fps_lock(), rest = w.rest; ok = aq_watch_frame(&w, cost, sum, g_aq_subs != subs, 1000.0 / (lock > 0 ? lock : 60)); seen = n; subs = g_aq_subs; atomic_store(&g_aq_slow, w.slow > 0);
+    if (!rest && w.rest) MLOG("[async-queue] the driver fetches its memory again for every commit (a frame costs %.1f ms with %.1f ms of GPU work): one queue for %d frames", cost, sum, w.length);
+    if (rest && !w.rest) MLOG("[async-queue] the second queue may be used again");
     return ok;
 }
 static void aq_sub_begin(void) {
     /* One replay for each eye is one submission of the game, and the two diagnostics count command buffers of one queue. */
-    int second = aq_begin(&g_aq, g_qwait_queue, aq_on() && aq_healthy() && !nogpu() && !vr_wants_camera() && !mtl_stereo_replay() && !race_on() && !rdf_on());
+    int second = aq_begin(&g_aq, g_qwait_queue, aq_on() && aq_wanted() && !nogpu() && !vr_wants_camera() && !mtl_stereo_replay() && !race_on() && !rdf_on());
     g_aq_n[0] += (uint64_t)second; g_aq_subs += (uint64_t)second;
     aq_sync(&g_aq, atomic_load(&g_aq_sync), __atomic_load_n(&g_done, __ATOMIC_ACQUIRE));
     static uint64_t from; uint64_t f = atomic_load(&g_cur_frame);
