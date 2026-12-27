@@ -35,16 +35,22 @@ static void aq_init(MTL4CommandQueueDescriptor *d) {
     for (int i = 0; i < 2; i++) g_aq_event[i] = [g_dev newSharedEvent];
 }
 /* Once a frame: the newest finished one tells whether the second queue is to be used (aq_watch_frame). */
-static _Atomic int g_aq_slow;   // the newest frames carry the sign of the slow state
-int mtl_aq_slow(void) { return atomic_load(&g_aq_slow); }
+static aq_watch g_aq_watch; static os_unfair_lock g_aq_watch_lock = OS_UNFAIR_LOCK_INIT;   // the replay writes it, the present reads it
 int nvn_fps_lock(void);   // hle_nvn.c
+static double aq_target(void) { int lock = nvn_fps_lock(); return 1000.0 / (lock > 0 ? lock : 60); }
+int mtl_aq_holds_size(double cost, uint64_t frame) {   // hle_nvn.c, before the 3D's size takes the cost of a finished frame
+    if (!aq_on()) return 0;
+    os_unfair_lock_lock(&g_aq_watch_lock); int holds = aq_holds_size(&g_aq_watch, cost, mtl_gpu_ms(frame), aq_target()); os_unfair_lock_unlock(&g_aq_watch_lock);
+    return holds;
+}
 static int aq_wanted(void) {
-    static aq_watch w; static uint64_t frame, seen, subs; static int ok; uint64_t f = atomic_load(&g_cur_frame), n = 0;
+    static uint64_t frame, seen, subs; static int ok; uint64_t f = atomic_load(&g_cur_frame), n = 0;
     if (f == frame) return ok;
     frame = f; double cost = mtl_gpu_cost_ms_newest(&n), sum = mtl_gpu_ms(n); if (!(cost > 0) || n == seen) return ok;
-    int lock = nvn_fps_lock(), rest = w.rest; ok = aq_watch_frame(&w, cost, sum, g_aq_subs != subs, 1000.0 / (lock > 0 ? lock : 60)); seen = n; subs = g_aq_subs; atomic_store(&g_aq_slow, w.slow > 0);
-    if (!rest && w.rest) MLOG("[async-queue] the driver fetches its memory again for every commit (a frame costs %.1f ms with %.1f ms of GPU work): one queue for %d frames", cost, sum, w.length);
-    if (rest && !w.rest) MLOG("[async-queue] the second queue may be used again");
+    os_unfair_lock_lock(&g_aq_watch_lock); int before = g_aq_watch.rest; ok = aq_watch_frame(&g_aq_watch, cost, sum, g_aq_subs != subs, aq_target()); int rest = g_aq_watch.rest; os_unfair_lock_unlock(&g_aq_watch_lock);
+    seen = n; subs = g_aq_subs;
+    if (rest > before) MLOG("[async-queue] the driver fetches its memory again for every commit (a frame costs %.1f ms with %.1f ms of GPU work): one queue for %d frames", cost, sum, rest);
+    if (before && !rest) MLOG("[async-queue] the second queue may be used again");
     return ok;
 }
 static void aq_sub_begin(void) {

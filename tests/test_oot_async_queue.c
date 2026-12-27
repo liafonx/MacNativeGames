@@ -122,26 +122,39 @@ static void prefix(void) {
     for (int i = 0; i < AQ_RING; i++) assert(!p.complete[i]);
 }
 
-/* When the second queue works: only while a frame needs most of its time. When it rests: after a run of frames whose cost
-   reaches their work, longer each time it comes back soon. */
-#define FRAME 28.0   /* the time for a frame: one of 29 ms needs the second queue, one of 20 ms does not */
-static int slow_until_rest(aq_watch *w) { int n = 1; while (aq_watch_frame(w, 52, 31, 1, FRAME)) n++; return n; }
-static int rest_of(aq_watch *w) { int n = 1; while (!aq_watch_frame(w, 52, 31, 0, FRAME)) n++; return n; }
-static void until(aq_watch *w, double cost, double sum, int wanted) { int n = 0; while (aq_watch_frame(w, cost, sum, !wanted, FRAME) != wanted) assert(++n < 60); }
+/* When the second queue works: from the first frame that needs most of its time until the costs' peak has sunk. When it
+   rests: when more than one frame in seven or so carries the sign of the driver's slow state, longer each time it comes back
+   soon. The 3D's size follows no cost that the second queue lowers first, and none of a slow frame. */
+#define FRAME 28.0   /* the time for a frame: one of 27 ms needs the second queue, one of 20 ms does not */
+static int slow_until_rest(aq_watch *w, int every) {   // one frame in `every` is slow
+    int n = 0;
+    for (int slow; ; ) { slow = n++ % every == 0; if (!aq_watch_frame(w, slow ? 52 : 26, 33, 1, FRAME)) return n; assert(n < 200); }
+}
+static int rest_of(aq_watch *w) { int n = 1; while (!aq_watch_frame(w, 27, 27, 0, FRAME)) n++; return n; }
+
 static void watch(void) {
+    assert(!aq_slow_frame(30, 33, FRAME) && !aq_slow_frame(33, 33, FRAME) && !aq_slow_frame(9, 5, FRAME));
+    assert(aq_slow_frame(38, 33, FRAME) && aq_slow_frame(75, 78, FRAME));                    // the second: the GPU times grow too
     aq_watch w = {0};
-    for (int i = 0; i < 20000; i++) assert(!aq_watch_frame(&w, 20, 20, 0, FRAME));           // time to spare: one queue
-    until(&w, 29, 29, 1);
+    for (int i = 0; i < 20000; i++) { assert(!aq_holds_size(&w, 20, 20, FRAME)); assert(!aq_watch_frame(&w, 20, 20, 0, FRAME)); }   // time to spare: one queue
+    assert(aq_holds_size(&w, 32, 32, FRAME));                                                // too long: the second queue first, then the size
+    assert(aq_watch_frame(&w, 32, 32, 0, FRAME));
+    for (int i = 0; i < AQ_FRESH; i++) { assert(aq_holds_size(&w, 32, 32, FRAME)); assert(aq_watch_frame(&w, 32, 32, 1, FRAME)); }
+    assert(!aq_holds_size(&w, 32, 37, FRAME));
     for (int i = 0; i < 20000; i++) assert(aq_watch_frame(&w, 24, 29, 1, FRAME));            // what it saves does not send it away
     for (int i = 0; i < 20000; i++) assert(aq_watch_frame(&w, 40, 31, 0, FRAME));            // it had no work
-    for (int i = 0; i < 20000; i++) assert(aq_watch_frame(&w, i % 3 ? 29 : 60, 32, 1, FRAME));   // single long frames
-    for (int length = AQ_REST, k = 0; k < 8; k++, length = length * 2 > AQ_REST_MAX ? AQ_REST_MAX : length * 2) {
-        assert(slow_until_rest(&w) == AQ_SLOW_FRAMES && w.length == length); assert(rest_of(&w) == length);
+    for (int i = 0; i < 20000; i++) { assert(aq_watch_frame(&w, i % 12 ? 26 : 60, 32, 1, FRAME)); assert(aq_holds_size(&w, i % 12 ? 26 : 60, 32, FRAME) == !(i % 12)); }   // single long frames
+    for (int length = AQ_REST, k = 0; k < 6; k++, length = length * 2 > AQ_REST_MAX ? AQ_REST_MAX : length * 2) {
+        assert(slow_until_rest(&w, 1) <= 6 && w.length == length);
+        assert(!aq_holds_size(&w, 40, 33, FRAME));                                           // one queue: the size is what is left
+        assert(rest_of(&w) == length);
     }
-    for (int i = 0; i < AQ_REST_HELD; i++) assert(aq_watch_frame(&w, 29, 32, 1, FRAME));
-    assert(slow_until_rest(&w) == AQ_SLOW_FRAMES && w.length == AQ_REST);                    // it held for a while: a short rest again
-    assert(rest_of(&w) == AQ_REST);
-    until(&w, 20, 23, 0);
+    for (int i = 0; i < AQ_REST_HELD; i++) assert(aq_watch_frame(&w, 26, 32, 1, FRAME));
+    for (int every = 2; every < 6; every++) {                                                // it held for a while: a short rest again
+        assert(slow_until_rest(&w, every) < 60 && w.length == AQ_REST << (every - 2)); assert(rest_of(&w) == w.length);
+    }
+    int n = 0; while (aq_watch_frame(&w, 20, 23, 1, FRAME)) n++;                             // time to spare again
+    assert(n > 30 && n < 120);
     for (int i = 0; i < 20000; i++) assert(!aq_watch_frame(&w, 1.0, 0.6, 0, FRAME));         // a loading screen
 }
 

@@ -3002,10 +3002,10 @@ NVN(nvnCommandBufferFenceSync, void, NVNcommandBuffer *c, NVNsync *s, NVNsyncCon
    at the record but the queue trace */
 #ifdef GAME_OOT   // oot_async_queue.inc
 void mtl_aq_sync_recorded(void);
-int mtl_aq_slow(void);
+int mtl_aq_holds_size(double cost, uint64_t frame);
 #else
 #define mtl_aq_sync_recorded() ((void)0)
-#define mtl_aq_slow() 0
+#define mtl_aq_holds_size(cost, frame) 0
 #endif
 NVN(nvnCommandBufferWaitSync, void, NVNcommandBuffer *c, const NVNsync *s) { mtl_aq_sync_recorded(); qtrace("cb-wait", c, (long)(uintptr_t)s, 0); }
 NVN(nvnQueueWaitSync, NVNboolean, NVNqueue *q, const NVNsync *s) { qtrace("queue-wait", q, (long)(uintptr_t)s, 0); qo_queue_wait_sync(q, (const sync_t *)s); return 1; }
@@ -4092,7 +4092,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     g_acq_wait_ns = g_pq_wait_ns = 0;
     PSTEP(PS_STATS);
 #if GPU_COST_RECORDS   /* the frame's GPU cost: the busy time leaves out the idle between commits of a queued frame (nvn_mtl.m mtl_gpu_cost_ms) */
-    if (dm_drs_gpu_note && !mtl_aq_slow()) { double g = mtl_gpu_cost_ms_newest(NULL); if (g > 0) dm_drs_gpu_note(g); }   // not a cost that a smaller picture cannot lower
+    if (dm_drs_gpu_note) { uint64_t n = 0; double g = mtl_gpu_cost_ms_newest(&n); if (g > 0 && !mtl_aq_holds_size(g, n)) dm_drs_gpu_note(g); }   // not a cost that a smaller picture cannot lower, or that the second queue lowers first
 #else
     if (dm_drs_gpu_note) { double g = mtl_gpu_busy_ms_newest(NULL); if (g > 0) dm_drs_gpu_note(g); }   // the newest finished frame: the 8-frame-late read below lags too much to steer on
 #endif

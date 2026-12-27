@@ -86,28 +86,46 @@ static inline uint64_t aq_commit(aq_state *s, uint64_t id, uint64_t fence) {
 
 /* The second queue saves 1.5 to 2.2 ms a frame, but the driver can fall into a slow state with it when the Mac is short of
    memory: it gives its shader stacks back whenever a queue runs empty and fetches them again at the next commit, 1.2 GB a
-   frame, and a frame takes 50 to 90 ms in place of 33. It ends as soon as all work runs on one queue. So the second queue
-   works only while the frames need most of the time that the frame lock gives them. The sign of the slow state is a frame
-   whose GPU cost (gpu_cost.h: with what the driver does between two command buffers) reaches the sum of its command buffers'
-   GPU times: 0.76 to 0.92 of it while the queues overlap, 0.93 to 2.4 in the slow state. Then the second queue rests, twice
-   as long each time when the state comes back soon. */
-enum { AQ_SLOW_FRAMES = 6, AQ_REST = 1800, AQ_REST_MAX = 28800, AQ_REST_HELD = 1800 };   // frames
+   frame, and every frame, or one in three to five, takes 45 to 140 ms. It ends as soon as all work runs on one queue. So
+   - the second queue works only while the frames need most of the time that the frame lock gives them. The first such frame
+     brings it in, before the 3D gets smaller (aq_holds_size);
+   - in the slow state it rests, twice as long each time when the state comes back soon. The sign is a frame that costs more
+     than all its command buffers' GPU times together (gpu_cost.h: the cost has what the driver does between two of them), or
+     nearly as much and far more than there is time for: at most one frame in 100 at 97 places, 99 in 100 in the slow state. */
+enum { AQ_REST = 5400, AQ_REST_MAX = 43200, AQ_REST_HELD = 9000, AQ_FRESH = 4 };   // frames
 #define AQ_WATCH_LEAST 10.0   /* ms of GPU work; loading screens stay below */
-#define AQ_SLOW_PART 0.95     /* of the sum of the GPU times */
-#define AQ_NEED 0.9           /* of the time for a frame: a mean cost above it brings the second queue in, */
-#define AQ_SPARE 0.8          /* one below this part sends it away */
-typedef struct { int slow, rest, length, held, need; double mean; } aq_watch;
+#define AQ_SLOW_SHARE 0.15    /* of the last 32 frames or so */
+#define AQ_NEED 0.9           /* of the time for a frame: a cost above it brings the second queue in; */
+#define AQ_SPARE 0.8          /* it goes when the costs' peak, which sinks in 2 to 6 seconds, gets below this part. */
+#define AQ_PEAK 1.2           /* A longer frame counts as this much. */
+typedef struct { int rest, length, held, need, used, fresh; double peak, slow; } aq_watch;
+static inline int aq_slow_frame(double cost, double sum, double target) {
+    return sum > AQ_WATCH_LEAST && (cost > 1.1 * sum || (cost > 0.95 * sum && cost > 1.5 * target));
+}
 /* A finished frame: its GPU cost and the sum of its GPU times, whether the second queue had work, and the time for a frame
    (all in ms); 1: the second queue is to be used. */
 static inline int aq_watch_frame(aq_watch *w, double cost, double sum, int used, double target) {
-    w->mean += ((cost < 2 * target ? cost : 2 * target) - w->mean) / 16;
-    if (w->mean > AQ_NEED * target) w->need = 1; else if (w->mean < AQ_SPARE * target) w->need = 0;
-    if (w->rest) return !--w->rest && w->need;
-    if (used && w->held < AQ_REST_HELD) w->held++;
-    if (used && sum > AQ_WATCH_LEAST && cost > AQ_SLOW_PART * sum) w->slow++; else if (w->slow) w->slow--;
-    if (w->slow < AQ_SLOW_FRAMES) return w->need;
-    w->length = !w->length || w->held >= AQ_REST_HELD ? AQ_REST : w->length * 2 > AQ_REST_MAX ? AQ_REST_MAX : w->length * 2;
-    w->rest = w->length; w->slow = w->held = 0; return 0;
+    double c = cost < AQ_PEAK * target ? cost : AQ_PEAK * target; int before = w->need && !w->rest;
+    w->peak = c > w->peak ? c : w->peak + (c - w->peak) / 64; w->used = used;
+    if (w->peak > AQ_NEED * target) w->need = 1; else if (w->peak < AQ_SPARE * target) w->need = 0;
+    if (w->rest) w->rest--;
+    else {
+        if (used && w->held < AQ_REST_HELD) w->held++;
+        w->slow += ((used && aq_slow_frame(cost, sum, target)) - w->slow) / 32;
+        if (w->slow > AQ_SLOW_SHARE) {
+            w->length = !w->length || w->held >= AQ_REST_HELD ? AQ_REST : w->length * 2 > AQ_REST_MAX ? AQ_REST_MAX : w->length * 2;
+            w->rest = w->length; w->slow = 0; w->held = 0;
+        }
+    }
+    int on = w->need && !w->rest;
+    if (on && !before) w->fresh = AQ_FRESH; else if (w->fresh) w->fresh--;
+    return on;
+}
+/* 1: the 3D's size does not follow this frame's cost. The second queue lowers it first (it is about to come in, or its first
+   frames are not finished), or the frame carries the sign of the slow state. */
+static inline int aq_holds_size(const aq_watch *w, double cost, double sum, double target) {
+    if (w->rest) return 0;
+    return w->fresh || (!w->need && cost > AQ_NEED * target) || (w->used && aq_slow_frame(cost, sum, target));
 }
 
 /* Numbers that complete out of order: `done` is the last one up to which all have. */
