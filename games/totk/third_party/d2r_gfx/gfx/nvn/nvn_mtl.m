@@ -7187,7 +7187,7 @@ static unsigned mip_drop_of(const tex_t *t) {
    commit waits for them (up_jobs_wait), because only what is committed after that reads them. The batch stays for what goes
    beyond UP_DIRECT_FRAME in one frame (an arrival), for memory that the GPU has still to write, and for a large render target,
    which private storage compresses. OOT_DIRECT_UPLOAD=0: the batch for all. */
-enum { UP_DIRECT_FRAME = 128 << 20, UP_DIRECT_TARGET = 1 << 20, UP_DIRECT_STRIP = 256 << 10, UP_LANES = 4 };
+enum { UP_DIRECT_FRAME = 256 << 20, UP_DIRECT_TARGET = 1 << 20, UP_DIRECT_STRIP = 256 << 10, UP_LANES = 4 };
 static uint64_t pool_range_write_fence(const p_bind_buf *u);
 static int up_direct(const tex_t *t, const MTLTextureDescriptor *d) {
     static int on = -1; static uint64_t frame, used; if (on < 0) { const char *e = getenv("OOT_DIRECT_UPLOAD"); on = !(e && !strcmp(e, "0")); }
