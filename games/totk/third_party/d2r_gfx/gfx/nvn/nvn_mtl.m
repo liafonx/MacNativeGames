@@ -317,7 +317,13 @@ static void bg_gate(void) {
 }
 static inline void ka_stop_now(void);   // keep-alive spin kernel: leave now, game work is coming (below, keepalive_start)
 static void retire_idle_kick(void);
+#ifdef GAME_OOT
+static void up_jobs_wait(void);   // the textures that other threads still write (up_job)
+#endif
 static void q4_commit_on(id<MTL4CommandQueue> queue, id<MTL4CommandBuffer> cb, TotkCommitOptions *o) {
+#ifdef GAME_OOT
+    up_jobs_wait();
+#endif
     bg_gate();
     gpu_budget_check("提交命令缓冲");
     atomic_fetch_add(&g_q4_inflight, 1);
@@ -5650,6 +5656,9 @@ static int wb_list_ready(wb_ent **list, int nl) {   // the entries are this thre
 }
 static void wb_write_list(wb_ent **list, int nl, int force) {
     if (!nl) return;
+#ifdef GAME_OOT
+    up_jobs_wait();   // a texture drawn before this still comes from what the memory held then
+#endif
     int tl = totk_tl_on(), blit = 0;
     if (tl) { totk_tl(TL_WB_IN, (uint64_t)nl, 0); for (int i = 0; i < nl; i++) blit |= !BOTW_WB_IS_STAGED(list[i]); }
     int ready = wb_ready_nolock_on() && wb_list_ready(list, nl);
@@ -6929,6 +6938,10 @@ static uint64_t g_pkg_gap[8], g_pkg_gap_r[8], g_pkg_gap_bytes;   // copies uploa
    Pages the system paged out are read back on several threads at once (nvn_guest_probe.h, 2026-11-19). */
 #include "nvn_guest_probe.h"
 static int guest_probe(const void *mem, uint64_t size) { return nvn_guest_probe(mem, size); }
+static void pkg_unreadable(const tex_t *t) {
+    uint64_t k = ++g_pkg_upload_unreadable;
+    if (k <= 4 || k % 1000 == 0) MLOG("【红】贴图的内存已不可读，不上传（ser=%llu %ux%u 格式 %#x 存储 %p+%llu，第 %llu 次）", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, (const void *)t->mem, (unsigned long long)t->L.size, (unsigned long long)k);
+}
 /* g_up_tid / g_up_via: the texture ID being resolved on this thread and how it was asked for (1 a bound texture, 2 a
    descriptor pool read by the shader), for the [uptime] line. 2026-11-19 OOT: the slow first uploads in play were pool
    reads of descriptors registered at the save load, first used a minute later; reading their pages ahead at the bind or
@@ -6962,10 +6975,12 @@ static id<MTLTexture> pkg_upload(const tex_t *t, uint64_t *stamp, reup_key *key,
        is refused here, before a Metal texture is made: nil, so a re-upload keeps the texture it had and a first upload binds
        none. Memory taken away during the copy is caught by the guard around the CPU copy in pkg_upload_. */
     id<MTLTexture> r = nil;
-    if (!guest_probe(t->mem, t->L.size)) {
-        uint64_t k = ++g_pkg_upload_unreadable;
-        if (k <= 4 || k % 1000 == 0) MLOG("【红】贴图的内存已不可读，不上传（ser=%llu %ux%u 格式 %#x 存储 %p+%llu，第 %llu 次）", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, (const void *)t->mem, (unsigned long long)t->L.size, (unsigned long long)k);
-    } else { upt_mark(1); r = pkg_upload_(t, stamp, key, pk); }
+#ifdef GAME_OOT   // the ends here; every page in pkg_upload_, or on the thread that writes the texture (up_job)
+    if (t->L.size && !(guest_probe(t->mem, 1) && guest_probe(t->mem + t->L.size - 1, 1))) pkg_unreadable(t);
+#else
+    if (!guest_probe(t->mem, t->L.size)) pkg_unreadable(t);
+#endif
+    else { upt_mark(1); r = pkg_upload_(t, stamp, key, pk); }
 #if defined(TOTK_GAME_V143) || defined(GAME_TOTK2)
     if (r && pk) pk->up_batch = g_up_cur_id;   // the batch begun last holds this texture's blits (a CPU-path texture too)
 #endif
@@ -7163,12 +7178,13 @@ static unsigned mip_drop_of(const tex_t *t) {
 #ifdef GAME_OOT
 /* A texture goes up without the GPU: it lies in shared storage and the CPU writes it. An upload batch cuts the frame, and its
    encoders need driver stack memory (up to 200 MB), which the driver gives back after a moment without use. To get it again
-   stopped the GPU for 5 to 170 ms, in one of ten frames with an upload while other programs hold memory (M1 Pro, 16 GB); a
-   texture of 16 MB takes the CPU 6 to 12 ms. Shared storage draws as fast as private storage. The texture is new or no longer read by
-   the GPU (reup_take), so no work in flight sees the write. The batch stays for what goes beyond UP_DIRECT_FRAME in one frame
-   (an arrival), for memory that the GPU has still to write, and for a large render target, which private storage compresses.
-   OOT_DIRECT_UPLOAD=0: the batch for all. */
-enum { UP_DIRECT_FRAME = 48 << 20, UP_DIRECT_TARGET = 1 << 20, UP_DIRECT_STRIP = 256 << 10 };
+   stopped the GPU for 5 to 170 ms, in one of ten frames with an upload while other programs hold memory (M1 Pro, 16 GB).
+   Shared storage draws as fast as private storage. The texture is new or no longer read by the GPU (reup_take), so no work in
+   flight sees the write. Other threads write the textures (UP_LANES at a time) while the submit thread encodes on; the next
+   commit waits for them (up_jobs_wait), because only what is committed after that reads them. The batch stays for what goes
+   beyond UP_DIRECT_FRAME in one frame (an arrival), for memory that the GPU has still to write, and for a large render target,
+   which private storage compresses. OOT_DIRECT_UPLOAD=0: the batch for all. */
+enum { UP_DIRECT_FRAME = 128 << 20, UP_DIRECT_TARGET = 1 << 20, UP_DIRECT_STRIP = 256 << 10, UP_LANES = 4 };
 static uint64_t pool_range_write_fence(const p_bind_buf *u);
 static int up_direct(const tex_t *t, const MTLTextureDescriptor *d) {
     static int on = -1; static uint64_t frame, used; if (on < 0) { const char *e = getenv("OOT_DIRECT_UPLOAD"); on = !(e && !strcmp(e, "0")); }
@@ -7180,15 +7196,16 @@ static int up_direct(const tex_t *t, const MTLTextureDescriptor *d) {
 }
 /* All levels and layers of `t` into `mt`, in strips of rows that stay in the CPU's cache (2.6 times as fast as whole levels);
    0: the game took the memory away meanwhile. */
-static int up_direct_write(const tex_t *t, id<MTLTexture> mt, unsigned layers, int bw, int bh, int bpb) {
-    static _Thread_local uint8_t *strip; static _Thread_local size_t room;
+static int up_direct_write(const tex_t *t, id<MTLTexture> mt, unsigned layers, int bw, int bh, int bpb, unsigned lane) {
+    static uint8_t *strips[UP_LANES]; static size_t rooms[UP_LANES];
     const int linear = nvn_tex_is_linear(&t->d); const size_t stride = linear ? nvn_tex_linear_stride(&t->d) : 0;
     sigjmp_buf jb, *prev = runtime_fault_guard;
     if (sigsetjmp(jb, 1)) { runtime_fault_guard = prev; return 0; }
     for (unsigned l = 0; l < mt.mipmapLevelCount; l++) {
         const uint32_t w = MAX(t->d.width >> l, 1u), h = MAX(t->d.height >> l, 1u), depth = t->d.target == 2 ? MAX(t->d.depth >> l, 1u) : 1, rows = (h + bh - 1) / bh;
         const size_t pitch = (size_t)((w + bw - 1) / bw) * bpb; const uint32_t step = MAX((uint32_t)(UP_DIRECT_STRIP / pitch), 8u) & ~7u;
-        if (step * pitch > room) { free(strip); strip = malloc(room = step * pitch); if (!strip) MDIE("direct upload memory"); }
+        if (step * pitch > rooms[lane]) { free(strips[lane]); strips[lane] = malloc(rooms[lane] = step * pitch); if (!strips[lane]) MDIE("direct upload memory"); }
+        uint8_t *const strip = strips[lane];
         for (unsigned y = 0; y < layers; y++) for (uint32_t z = 0; z < depth; z++) for (uint32_t r = 0; r < rows; r += step) {
             const uint32_t n = MIN(step, rows - r); int bad = 0;
             runtime_fault_guard = &jb;
@@ -7201,6 +7218,25 @@ static int up_direct_write(const tex_t *t, id<MTLTexture> mt, unsigned layers, i
     }
     return 1;
 }
+static dispatch_group_t g_up_jobs; static _Atomic uint64_t g_up_lane[UP_LANES];   // bytes that wait in each lane
+static void up_job(const tex_t *t, id<MTLTexture> mt, unsigned layers, int bw, int bh, int bpb) {
+    static dispatch_queue_t lanes[UP_LANES]; static dispatch_once_t once;
+    dispatch_once(&once, ^{ g_up_jobs = dispatch_group_create();
+        for (int i = 0; i < UP_LANES; i++) lanes[i] = dispatch_queue_create("dm.nvn.upload", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); });
+    unsigned lane = 0; for (unsigned i = 1; i < UP_LANES; i++) if (atomic_load(&g_up_lane[i]) < atomic_load(&g_up_lane[lane])) lane = i;
+    const tex_t copy = *t; atomic_fetch_add(&g_up_lane[lane], copy.L.size);   // the game may use its texture object again before the write
+    dispatch_group_async(g_up_jobs, lanes[lane], ^{ @autoreleasepool {
+        if (!up_direct_write(&copy, mt, layers, bw, bh, bpb, lane)) pkg_unreadable(&copy);
+        atomic_fetch_sub(&g_up_lane[lane], copy.L.size);
+    } });
+}
+static void up_jobs_wait(void) {
+    uint64_t left = 0; for (int i = 0; i < UP_LANES; i++) left += atomic_load(&g_up_lane[i]);
+    if (!left) return;
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    dispatch_group_wait(g_up_jobs, DISPATCH_TIME_FOREVER);
+    atomic_fetch_add(&g_upload_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0);
+}
 #endif
 static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, reup_key *key, NvPkg *pk) {
     MTLTextureDescriptor *d = tex_desc(t, t->has_layout);   // TOTK: default-layout mirrored textures keep render-target usage
@@ -7210,6 +7246,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, reup_key *key
     if (drop) { d.width = MAX(d.width >> drop, 1u); d.height = MAX(d.height >> drop, 1u); d.mipmapLevelCount -= drop; }
 #ifdef GAME_OOT
     const int direct = !drop && up_direct(t, d); if (direct) d.storageMode = MTLStorageModeShared;
+    else if (!guest_probe(t->mem, t->L.size)) { pkg_unreadable(t); return nil; }
 #endif
     *key = reup_key_of(d);
     id<MTLTexture> mt = reup_take(key);
@@ -7247,8 +7284,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, reup_key *key
     }
     g_bp_up_bytes += total;
 #ifdef GAME_OOT
-    if (direct && !unp && !tca && !tck) { upt_mark(3); if (up_direct_write(t, mt, layers, bw, bh, bpb)) { upt_mark(5); return mt; }
-        reup_retire(mt, key); ++g_pkg_upload_faults; RED_ONCE(43, "贴图上传读到一半内存被收回（ser=%llu %ux%u 格式 %#x）：这次不传，留用旧贴图", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format); return nil; }
+    if (direct && !unp && !tca && !tck) { up_job(t, mt, layers, bw, bh, bpb); return mt; }
 #endif
     { static int fs = -1; static uint64_t by[256], n[256], gpuby[256], last; if (fs < 0) fs = getenv("DM_TEX_FMT_STATS") != NULL;   // TOTK: bytes uploaded per NVN format (first uploads + re-uploads)
       static uint64_t b4, b3, b3t;   // BC1 block kinds: four-colour, three-colour without / with transparent texels
