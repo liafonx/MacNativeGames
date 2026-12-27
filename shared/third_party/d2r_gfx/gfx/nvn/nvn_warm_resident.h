@@ -64,7 +64,11 @@ __attribute__((unused)) static int warm_saver_word(const char *word) {
    render pipelines, so every start built the same ones again. At about 110 KB a pipeline (ALL 12.06 GiB against
    TITLE_KINDS 9.06 GiB for about 27,000) the town's set is about 50 MB. The newest WARM_PLAYED_MAX rows are kept. */
 #define WARM_PLAYED_FILE "pso_played.tsv"
+#ifdef GAME_OOT
+#define WARM_PLAYED_MAX 4000   /* a place draws 650 pipelines (the median of 99): it lacks 30 of them with 4,000 kept, 76 with 3,000 */
+#else
 #define WARM_PLAYED_MAX 3000
+#endif
 /* A row the played list takes: render (R), border (B), tile-read (T) and compute (C) rows; not the shader-library (S)
    rows, which the archive's pipelines do not need. */
 __attribute__((unused)) static BOOL warm_played_kind(const char *line) {
