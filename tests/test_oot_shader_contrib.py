@@ -47,7 +47,10 @@ class Packaging(unittest.TestCase):
         self.assertLess(shader_map, body.index("clone_file(manifest,data/'build/pso_manifest.tsv')"))
         self.assertIn("clone_file(title,data/'build/pso_title.tsv')", body)
         resolve = function(self.source, 'def resolve_lists')
-        self.assertIn("'resolve',seed,shared,manifest,title", resolve)   # shader_list.py resolve order
+        self.assertIn("'resolve',seed,shared,manifest,title,play]", resolve)   # shader_list.py resolve order
+        self.assertIn("clone_file(title.with_name(PLAY_LIST),data/'build'/PLAY_LIST)", body)
+        header = (OOT / 'third_party/d2r_gfx/gfx/nvn/nvn_warm_resident.h').read_text()
+        self.assertIn(re.search(r"^PLAY_LIST='([^']+)'", self.source, re.M)[1], re.search(r'#define WARM_PLAY_FILE (.*)', header)[1])
 
     def test_the_pipeline_archive_takes_the_apps_lists(self):
         # 2026-11-11: a fast update kept the seed's lists of 11-09 (2,957 render rows) for the archive while the App's

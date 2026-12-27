@@ -224,6 +224,8 @@ def remove_device_reminder():
     agent.unlink(missing_ok=True)
     print('removed the old Mac reminder for iPhone / iPad shader contributions: the devices contribute on their own now',flush=True)
 
+PLAY_LIST='pso_play.tsv'   # rows of the other two that the Mac keeps in memory from the first start on (nvn_mtl.m warm_start)
+
 def resolve_lists(tree, folder, logs, shared=None, mode='full'):
     """The App's warm-up lists beside build/shader-map.tsv, build/pso_manifest.tsv and build/pso_title.tsv: the shared
     list's rows of this game, each variant named as the seed serves its bind state (scripts/shader_list.py resolve), as
@@ -232,17 +234,17 @@ def resolve_lists(tree, folder, logs, shared=None, mode='full'):
     (app/launcher.m, totk_shader_contrib.h totk_contrib_prune). With them only in the seed (prepare_ns2_seed.py) every
     pipeline the game drew was written as one the list lacks (2026-11-10: 3,091 rows, 3,040 of them in the list) and the
     title list was never read (user: "要统一").
-    Written once per package into folder and returned as (pso_title.tsv, pso_manifest.tsv): the pipeline archive is built
+    Written once per package into folder, PLAY_LIST beside them, and returned as (pso_title.tsv, pso_manifest.tsv): the pipeline archive is built
     from these same files and the App carries them (package_app). The seed's own copies are of the list the seed was
     translated with; a fast update keeps that seed, so on 2026-11-11 the archive had 2,957 listed render pipelines of the
     11-09 list while the App's lists named 7,516."""
     seed=shader_dirs(tree,mode)[0];shared=Path(shared) if shared else tree/'assets/shader_list.tsv'   # shared: shader_update.py's download
     folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
-    title,manifest=folder/'pso_title.tsv',folder/'pso_manifest.tsv'
-    for path in (title,manifest):path.unlink(missing_ok=True)   # never an older package's file
+    title,manifest,play=folder/'pso_title.tsv',folder/'pso_manifest.tsv',folder/PLAY_LIST
+    for path in (title,manifest,play):path.unlink(missing_ok=True)   # never an older package's file
     log=Path(logs)/'shader-list-resolve.log'
-    adapter.run_to_log([sys.executable,'-I','-B',GAME/'scripts/shader_list.py','resolve',seed,shared,manifest,title],log,'shader-list-resolve',cwd=GAME)
-    for path in (title,manifest):
+    adapter.run_to_log([sys.executable,'-I','-B',GAME/'scripts/shader_list.py','resolve',seed,shared,manifest,title,play],log,'shader-list-resolve',cwd=GAME)
+    for path in (title,manifest,play):
         if not path.is_file():raise ValueError(f'the shader list resolve wrote no {path}; see {log}')
     print(log.read_text().strip(),flush=True)
     return title,manifest
@@ -670,7 +672,7 @@ def package_app(work,tree,out,game_data_mode='app',game_data_folder=None,shared=
     if (tree/'rewritten/oot'/MOD_EDITS).is_file():clone_file(tree/'rewritten/oot'/MOD_EDITS,rewrites/MOD_EDITS)   # the start check of a code mod
     clone_file(tree/'build/shader-map.tsv',data/'build/shader-map.tsv')
     title,manifest=lists   # the archive's lists, beside the shader map, where the runtime and the launcher look (build_app.py resolve_lists)
-    clone_file(title,data/'build/pso_title.tsv');clone_file(manifest,data/'build/pso_manifest.tsv')
+    clone_file(title,data/'build/pso_title.tsv');clone_file(manifest,data/'build/pso_manifest.tsv');clone_file(title.with_name(PLAY_LIST),data/'build'/PLAY_LIST)
     if c1:clone_file(c1,data/'build/c1_bounded.tsv')   # beside the shader map, where nvn_mtl.m c1_bounded_load reads it
     if pools:clone_file(pools,data/'build/pool_sources.tsv')   # beside it too: nvn_mtl.m pool_list_load
     if pipelines:check_archive_lists(data/'build')   # never an App whose archive was built from other lists

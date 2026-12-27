@@ -14807,6 +14807,14 @@ static void warm_start(void) {
             /* what this device built in play before (pso_played_record): kept too, so a place visited again builds none */
             NSString *played = [totk_rt_dir() stringByAppendingPathComponent:@WARM_PLAYED_FILE];
             NSArray<NSString *> *prow = warm_played_rows(played, WARM_PLAYED_MAX);
+#ifdef GAME_OOT
+            NSArray<NSString *> *play = warm_play_fill(prow, [dir stringByAppendingPathComponent:@WARM_PLAY_FILE], WARM_PLAYED_MAX);
+            NSString *both = [totk_rt_dir() stringByAppendingPathComponent:@"pso_resident_play.tsv"];   // made at each start
+            if (play.count > prow.count) {
+                if ([[play componentsJoinedByString:@"\n"] writeToFile:both atomically:YES encoding:NSUTF8StringEncoding error:nil]) { played = both; prow = play; }
+                else MLOG("【红】预热：写不了 %s，App 清单里各地常用的管线不常驻，用到时从存档取", both.UTF8String);
+            }
+#endif
             /* warmed after the title, behind the menu (g_warm_after_title below): the title waits only for the title list and
                the kinds (user 2026-11-18: "好 这样改吧"; the save load waits for the rest before the world, mtl_warm_wait) */
             if (prow.count) g_warm_after_title = played;

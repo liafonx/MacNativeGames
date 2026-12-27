@@ -93,6 +93,17 @@ __attribute__((unused)) static NSArray<NSString *> *warm_played_rows(NSString *p
     return out;
 }
 
+/* `rows` (this device's) and after them the App's play list (the file `path`: what most places of the game draw), each row
+   once, up to `max`: a place seen for the first time finds most of its pipelines made. */
+#define WARM_PLAY_FILE "pso_play.tsv"
+__attribute__((unused)) static NSArray<NSString *> *warm_play_fill(NSArray<NSString *> *rows, NSString *path, NSUInteger max) {
+    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    NSMutableOrderedSet<NSString *> *all = [NSMutableOrderedSet orderedSetWithArray:rows];
+    for (NSString *line in [text componentsSeparatedByString:@"\n"])
+        if (all.count < max && warm_played_kind(line.UTF8String)) [all addObject:line];
+    return all.array;
+}
+
 /* The compute (C), mesh (M) and tile-read (T) rows of `lists`, each once, in list order (TITLE_KINDS keeps them). */
 __attribute__((unused)) static NSArray<NSString *> *warm_kind_rows(NSArray<NSString *> *lists) {
     NSMutableArray<NSString *> *rows = [NSMutableArray array];

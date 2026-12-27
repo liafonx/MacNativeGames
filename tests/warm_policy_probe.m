@@ -126,6 +126,13 @@ int main(int argc, char **argv) { @autoreleasepool {
         expect(rows.count == 2 && [before isEqual:after], "a clean file is not written again");
         expect([warm_played_rows(@"/missing/pso_played.tsv", 10) isEqual:@[]], "no file: nothing kept");
         expect(WARM_PLAYED_MAX == 3000, "the cap: about 330 MB at 110 KB a pipeline");
+        NSString *play = [NSTemporaryDirectory() stringByAppendingPathComponent:@"warm-play.tsv"];
+        [@"# list\nR\ta\nR\tx\nS\tlib_b\t0\nR\ty\nR\tx\n" writeToFile:play atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSArray *device = @[@"R\ta", @"C\tc_b"];
+        expect([warm_play_fill(device, play, 10) isEqual:@[@"R\ta", @"C\tc_b", @"R\tx", @"R\ty"]], "the App's play rows after the device's, each once");
+        expect([warm_play_fill(device, play, 3) isEqual:@[@"R\ta", @"C\tc_b", @"R\tx"]], "up to the cap");
+        expect([warm_play_fill(device, play, 2) isEqual:device] && [warm_play_fill(device, @"/missing/pso_play.tsv", 10) isEqual:device],
+               "a full device list or an App without the file: the device's rows alone");
     } else return 2;
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
