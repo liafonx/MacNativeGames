@@ -195,7 +195,11 @@ int nvn_swizzle_rect_bytes(const nvn_texdesc *d, unsigned level, unsigned layer,
     for (uint32_t j = 0; j < h; j++, s += src_pitch)
         for (uint32_t x = x_bytes, e = x_bytes + w_bytes; x < e;) {   /* 16-byte pieces are contiguous inside a GOB */
             uint32_t n = 16 - x % 16; if (n > e - x) n = e - x;
+#if defined(GAME_ALC) || defined(GAME_BY3) || defined(GAME_DREAD) || defined(GAME_KIRBY) || defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_OT0) || defined(GAME_PLA) || defined(GAME_PSV) || defined(GAME_SSBU) || defined(GAME_TMNT) || defined(GAME_TOMODACHI) || defined(GAME_UNICORN) || defined(GAME_WONDER) || defined(GAME_XC3) || defined(GAME_XCX)
             memcpy(bl + nvn_bl_offset(x, y + j, z, row_bytes, rows, th, td), s + (x - x_bytes), n);
+#else
+            memcpy(bl + nvn_bl_offset_order(x, y + j, z, row_bytes, rows, th, td, d->gob_switch2), s + (x - x_bytes), n);
+#endif
             x += n;
         }
     return 0;
