@@ -482,6 +482,18 @@ int nvn_dirty_read_mark(const void *addr, size_t len, uint64_t fence, uint16_t m
     nvn_dirty_protect(addr, len);   // pages already read-only are left alone; a page the game wrote since is set read-only again so its next write faults
     return 1;
 }
+#ifdef GAME_OOT
+int nvn_dirty_read_mark_span(const void *addr, size_t len, uint64_t fence) {
+    uintptr_t a = (uintptr_t)addr, e = a + len;
+    while (a < e) {
+        reg_t g; if (!reg_at(a, &g)) return 0;
+        uintptr_t stop = g.end < e ? g.end : e;
+        if (!nvn_dirty_read_mark((const void *)a, stop - a, fence, 0, 0)) return 0;
+        a = stop;
+    }
+    return 1;
+}
+#endif
 void nvn_dirty_noread_mark(const void *addr, size_t len) {
     if (!len) return;
     uintptr_t a = (uintptr_t)addr; range_t *r = find(a); if (!r || !range_hold(r, a)) return;

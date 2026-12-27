@@ -30,6 +30,9 @@ void nvn_dirty_recent_enable(void);   // turn the record ring on without DM_NVN_
    submission is exempt while it encodes (it commits the fence it would wait for). */
 void nvn_dirty_read_fence_setup(const uint64_t *done, const uint64_t *committed);   // nvn_mtl.m's highest completed / last committed fence counters
 int nvn_dirty_read_mark(const void *addr, size_t len, uint64_t fence, uint16_t marker, uint8_t kind);   // mark (marker id / kind: who, for the wait log) and set read-only; 0: untracked
+#ifdef GAME_OOT
+int nvn_dirty_read_mark_span(const void *addr, size_t len, uint64_t fence);   // the same for memory that may lie in several pools side by side
+#endif
 typedef struct { uintptr_t page; uint64_t fence, ns, pc; uint16_t marker; uint8_t kind, host; } nvn_rd_event;
 int nvn_dirty_read_wait_events(nvn_rd_event *out, int max);   // drain the recorded waits, oldest first (single consumer)
 /* OOT_NOREAD_PROBE (diagnostic): pages the GPU may have written are made inaccessible; the first CPU access (read or write)
