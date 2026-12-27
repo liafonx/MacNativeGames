@@ -35,11 +35,13 @@ static void aq_init(MTL4CommandQueueDescriptor *d) {
     for (int i = 0; i < 2; i++) g_aq_event[i] = [g_dev newSharedEvent];
 }
 /* Once a frame: the newest finished one tells whether the second queue may go on (aq_watch_frame). */
+static _Atomic int g_aq_slow;   // the newest frames carry the sign of the slow state
+int mtl_aq_slow(void) { return atomic_load(&g_aq_slow); }
 static int aq_healthy(void) {
     static aq_watch w; static uint64_t frame, seen, subs; static int ok = 1; uint64_t f = atomic_load(&g_cur_frame), n = 0;
     if (f == frame) return ok;
     frame = f; double cost = mtl_gpu_cost_ms_newest(&n), sum = mtl_gpu_ms(n); if (!(cost > 0) || n == seen) return ok;
-    int was = ok; ok = aq_watch_frame(&w, cost, sum, g_aq_subs != subs); seen = n; subs = g_aq_subs;
+    int was = ok; ok = aq_watch_frame(&w, cost, sum, g_aq_subs != subs); seen = n; subs = g_aq_subs; atomic_store(&g_aq_slow, w.slow > 0);
     if (was && !ok) MLOG("[async-queue] the driver fetches its memory again for every commit (a frame costs %.1f ms with %.1f ms of GPU work): one queue for %d frames", cost, sum, w.length);
     if (!was && ok) MLOG("[async-queue] the second queue is on again");
     return ok;
