@@ -4842,10 +4842,26 @@ static void dead_put_note(const tex_t *t) {
     g_dead_put[g_dead_put_n++] = k; g_dead_put_total++;
     pthread_mutex_unlock(&g_smu);
 }
+#ifdef GAME_OOT
+/* Ocarina of Time: the shaders of an area go on naming the lightmap arrays of the area before it by texture ID (BC6H and
+   BC7, up to 2048x2048x3) after their finalize, in every frame. Dropped at the end of each submission, their copies were
+   made again from the pool's bytes 1.3 times a frame: 60-117 MB of uploads a frame, which pushed the rest of the game out
+   of memory (Hyrule Field from the Lost Woods: 61 ms a frame against 30). Such a copy stays until DEAD_COPY_IDLE submissions
+   have not asked for it (a third of a second); its pages are checked for writes at each use like any other copy's. */
+static int dead_copy_keep(uint64_t serial);
+static void dead_kept_sweep(void);
+#endif
 /* Called at the end of every submission: textures created for already-finalized serials are released after it completes. */
 static void dead_put_flush(void) {
+#ifdef GAME_OOT
+    if (!(g_sub_serial & 31)) dead_kept_sweep();
+#endif
     pthread_mutex_lock(&g_smu); int n = g_dead_put_n; uint64_t *l = n ? malloc(n * sizeof *l) : NULL; if (n) memcpy(l, g_dead_put, n * sizeof *l); g_dead_put_n = 0; pthread_mutex_unlock(&g_smu);
-    for (int i = 0; i < n; i++) { BOTW_DEAD_KEEP(l[i]) BOTW_SERIAL_NOTE(l[i], "dead_put_flush") serial_del(l[i]); treg_drop_serial(l[i]); }
+    for (int i = 0; i < n; i++) { BOTW_DEAD_KEEP(l[i]) BOTW_SERIAL_NOTE(l[i], "dead_put_flush")
+#ifdef GAME_OOT
+        if (dead_copy_keep(l[i])) continue;
+#endif
+        serial_del(l[i]); treg_drop_serial(l[i]); }
     free(l);
 }
 uint64_t mtl_dead_serial_textures(void) { return g_dead_put_total; }
@@ -4928,6 +4944,27 @@ static int pkg_final_cache_on(void) {
     return v;
 }
 @interface NvPkg : NSObject { @public id<MTLTexture> tex; NSMutableDictionary *views; __unsafe_unretained id<MTLTexture> view_base; uint64_t stamp, seen, hash, owned_gen; int tracked, owned, hashed, vol, lost, keep_full; reup_key key; uint64_t chash, csub, used; uintptr_t lo, hi; uint8_t *edge; uint32_t eh, et; int edge_want; uint8_t restores; uint64_t last_use; BOTW_PKG_FIELDS UI_PACK_PKG_FIELDS FOG_PKG_FIELDS } @end   // lo / hi (TOTK): the texture's memory (pkg_orphan_report)   // tracked (TOTK): result of the last nvn_dirty_tracked   // hash：DM_NVN_DIRTYCHECK 时上传内容的全量哈希 | hash: full hash of the uploaded content under DM_NVN_DIRTYCHECK
+#ifdef GAME_OOT
+enum { DEAD_COPY_IDLE = 240 };   // see dead_put_flush
+static uint64_t *g_dead_kept; static int g_dead_kept_n, g_dead_kept_cap;   // the replay thread's
+static NvPkg *dead_copy(uint64_t serial) {   // the copy, while its memory is still a pool's
+    __unsafe_unretained id o = (__bridge id)serial_ptr(serial); if (!o || ![o isKindOfClass:[NvPkg class]]) return nil;
+    __unsafe_unretained NvPkg *pk = o; return pk->tex && !pk->owned && mtl_addr_known(pk->lo, pk->hi - pk->lo) ? pk : nil;
+}
+static int dead_copy_keep(uint64_t serial) {   // made in the submission that ends
+    NvPkg *pk = dead_copy(serial); if (!pk) return 0;
+    if (g_dead_kept_n == g_dead_kept_cap) { g_dead_kept_cap = g_dead_kept_cap ? g_dead_kept_cap * 2 : 256; g_dead_kept = realloc(g_dead_kept, (size_t)g_dead_kept_cap * sizeof *g_dead_kept); if (!g_dead_kept) MDIE("copies of finalized textures: out of memory"); }
+    pk->used = g_sub_serial; g_dead_kept[g_dead_kept_n++] = serial; return 1;
+}
+static void dead_kept_sweep(void) {
+    int n = 0;
+    for (int i = 0; i < g_dead_kept_n; i++) {
+        const uint64_t k = g_dead_kept[i]; NvPkg *pk = dead_copy(k);
+        if (pk && g_sub_serial - pk->used < DEAD_COPY_IDLE) g_dead_kept[n++] = k; else { serial_del(k); treg_drop_serial(k); }
+    }
+    g_dead_kept_n = n;
+}
+#endif
 static void pkg_views_drop(NvPkg *pkg) {
     if (pkg->views) defer_obj_unref(pkg->views);
     pkg->views = nil; pkg->view_base = nil;

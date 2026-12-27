@@ -36,6 +36,7 @@ C_TESTS = \
 	oot_bow_state \
 	oot_async_queue \
 	oot_frame_wait \
+	oot_texture_heap \
 	trigger_ready \
 	link_moves \
 	screenshot \

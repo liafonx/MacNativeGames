@@ -642,6 +642,7 @@ static void patch_oot_aspect(Module *m) {
 }
 #include "oot_vr.h"   /* zeldaVR (TOTK_VR_CONTROL only): the head turns the gameplay view; uses oot_aspect_cell */
 #include "oot_prompt_cache.h"
+#include "oot_texture_heap.h"
 #include "oot_model_swap.h"   /* 模型选择 without the − menu: OoT Character Select's swap run from the frame step (Mac, OOT_MODEL_SWAP=0 off) */
 #endif
 #if defined(GAME_OOT) && TARGET_OS_IPHONE
@@ -778,6 +779,7 @@ void runtime_game_patches(Module *m) {
     oot_note_wait_install(m);
     patch_oot_window_textures(m);
     patch_oot_render_target_pool(m);
+    oot_texture_heap_install(m);
     if (getenv("TOTK_EXPORT_IOS")) export_oot_fixed_res_ios(m);   /* only when exporting for the phone */
 #elif defined(GAME_OOT)
     oot_ios_fixed_res(m);
