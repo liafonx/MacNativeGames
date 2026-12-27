@@ -16,6 +16,7 @@ static id<MTL4CommandQueue> g_aq_queue; static id<MTLSharedEvent> g_aq_event[2];
 static _Atomic int g_aq_on = -1; static int g_aq_encoded;   // the command buffer holds work
 static _Atomic uint64_t g_aq_sync;   // the newest fence of a sync that a guest queue waited for
 static uint64_t g_aq_n[4];   // submissions on the second queue, waits, command buffers split before a wait, upload batches
+static uint64_t g_aq_subs;   // submissions on the second queue since the start
 static uint64_t g_done; static id<MTL4ComputeCommandEncoder> g_blit; static _Atomic uint64_t g_cur_frame;
 extern uint64_t g_qwait_queue;   // the guest queue of the submission being replayed
 static int race_on(void); static int rdf_on(void); int mtl_stereo_replay(void);
@@ -33,9 +34,20 @@ static void aq_init(MTL4CommandQueueDescriptor *d) {
     [g_aq_queue addResidencySet:g_res];
     for (int i = 0; i < 2; i++) g_aq_event[i] = [g_dev newSharedEvent];
 }
+/* Once a frame: the newest finished one tells whether the second queue may go on (aq_watch_frame). */
+static int aq_healthy(void) {
+    static aq_watch w; static uint64_t frame, seen, subs; static int ok = 1; uint64_t f = atomic_load(&g_cur_frame), n = 0;
+    if (f == frame) return ok;
+    frame = f; double cost = mtl_gpu_cost_ms_newest(&n), sum = mtl_gpu_ms(n); if (!(cost > 0) || n == seen) return ok;
+    int was = ok; ok = aq_watch_frame(&w, cost, sum, g_aq_subs != subs); seen = n; subs = g_aq_subs;
+    if (was && !ok) MLOG("[async-queue] the driver fetches its memory again for every commit (a frame costs %.1f ms with %.1f ms of GPU work): one queue for %d frames", cost, sum, w.length);
+    if (!was && ok) MLOG("[async-queue] the second queue is on again");
+    return ok;
+}
 static void aq_sub_begin(void) {
     /* One replay for each eye is one submission of the game, and the two diagnostics count command buffers of one queue. */
-    g_aq_n[0] += (uint64_t)aq_begin(&g_aq, g_qwait_queue, aq_on() && !nogpu() && !vr_wants_camera() && !mtl_stereo_replay() && !race_on() && !rdf_on());
+    int second = aq_begin(&g_aq, g_qwait_queue, aq_on() && aq_healthy() && !nogpu() && !vr_wants_camera() && !mtl_stereo_replay() && !race_on() && !rdf_on());
+    g_aq_n[0] += (uint64_t)second; g_aq_subs += (uint64_t)second;
     aq_sync(&g_aq, atomic_load(&g_aq_sync), __atomic_load_n(&g_done, __ATOMIC_ACQUIRE));
     static uint64_t from; uint64_t f = atomic_load(&g_cur_frame);
     if (f >= from + 1200) { double k = (double)(f - from);

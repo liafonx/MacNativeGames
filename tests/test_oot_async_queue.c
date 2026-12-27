@@ -122,8 +122,24 @@ static void prefix(void) {
     for (int i = 0; i < AQ_RING; i++) assert(!p.complete[i]);
 }
 
+/* When the second queue rests: only after a run of frames whose cost is above their work, longer each time it comes back soon. */
+static int slow_until_rest(aq_watch *w) { int n = 1; while (aq_watch_frame(w, 52, 31, 1)) n++; return n; }
+static int rest_of(aq_watch *w) { int n = 1; while (!aq_watch_frame(w, 52, 31, 0)) n++; return n; }
+static void watch(void) {
+    aq_watch w = {0};
+    for (int i = 0; i < 20000; i++) assert(aq_watch_frame(&w, 29, 32, 1));            // both queues overlap
+    for (int i = 0; i < 20000; i++) assert(aq_watch_frame(&w, 1.0, 0.6, 1));          // a loading screen
+    for (int i = 0; i < 20000; i++) assert(aq_watch_frame(&w, 40, 31, 0));            // the second queue had no work
+    for (int i = 0; i < 20000; i++) assert(aq_watch_frame(&w, i % 3 ? 29 : 60, 32, 1));   // single long frames
+    for (int length = AQ_REST, k = 0; k < 8; k++, length = length * 2 > AQ_REST_MAX ? AQ_REST_MAX : length * 2) {
+        assert(slow_until_rest(&w) == AQ_SLOW_FRAMES && w.length == length); assert(rest_of(&w) == length);
+    }
+    for (int i = 0; i < AQ_REST_HELD; i++) assert(aq_watch_frame(&w, 29, 32, 1));
+    assert(slow_until_rest(&w) == AQ_SLOW_FRAMES && w.length == AQ_REST);             // it held for a while: a short rest again
+}
+
 int main(void) {
-    sides(); completed(); prefix();
+    sides(); completed(); prefix(); watch();
     for (g_seed = 1; g_seed < 40; ) { uint32_t s = g_seed; random_run(1); g_seed = s; random_run(0); g_seed = s + 1; }
     puts("oot_async_queue: ok"); return 0;
 }

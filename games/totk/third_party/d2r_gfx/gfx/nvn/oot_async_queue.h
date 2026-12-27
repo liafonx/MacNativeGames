@@ -84,6 +84,24 @@ static inline uint64_t aq_commit(aq_state *s, uint64_t id, uint64_t fence) {
     s->ran[fence % AQ_RING] = (uint8_t)s->side; return s->last[s->side] = aq_point(fence);
 }
 
+/* The driver can fall into a slow state when the Mac is short of memory: it gives its shader stacks back whenever a queue runs
+   empty and fetches them again at the next commit, 1.2 GB a frame, and a frame takes 50 ms in place of 33. It ends as soon as
+   all work runs on one queue. The sign is a frame whose GPU cost (gpu_cost.h: with what the driver does between two command
+   buffers) is above the sum of its command buffers' GPU times: at most 0.92 of it while the queues overlap, 1.7 in the slow
+   state. Then the second queue rests, twice as long each time when the state comes back soon. */
+enum { AQ_SLOW_FRAMES = 10, AQ_REST = 600, AQ_REST_MAX = 9600, AQ_REST_HELD = 1800 };   // frames
+#define AQ_WATCH_LEAST 10.0   /* ms of GPU work; loading screens stay below */
+typedef struct { int slow, rest, length, held; } aq_watch;
+/* A finished frame: its GPU cost and the sum of its GPU times (ms), and whether the second queue had work; 1: it may be used. */
+static inline int aq_watch_frame(aq_watch *w, double cost, double sum, int used) {
+    if (w->rest) return !--w->rest;
+    if (w->held < AQ_REST_HELD) w->held++;
+    if (used && sum > AQ_WATCH_LEAST && cost > sum) w->slow++; else if (w->slow) w->slow--;
+    if (w->slow < AQ_SLOW_FRAMES) return 1;
+    w->length = !w->length || w->held >= AQ_REST_HELD ? AQ_REST : w->length * 2 > AQ_REST_MAX ? AQ_REST_MAX : w->length * 2;
+    w->rest = w->length; w->slow = w->held = 0; return 0;
+}
+
 /* Numbers that complete out of order: `done` is the last one up to which all have. */
 typedef struct { uint64_t done; uint8_t complete[AQ_RING]; } aq_prefix;
 static inline uint64_t aq_complete(aq_prefix *p, uint64_t n) {
