@@ -126,7 +126,7 @@ workaround does not carry over. Pipelines of variant 4 on an M1 Pro with macOS
 compiles never have it. The library builder leaves it out for this one source on
 macOS 27.
 
-Chain `oot-native-v32-live-registers` keeps this text: it leaves a mesh shader with fewer
+The translator keeps this text: it leaves a mesh shader with fewer
 than eight reads through a pointer as it is (`RawBase.cs`). With its five reads
 rewritten, the same shader crashes the compiler again, also without `-fwrapv`.
 

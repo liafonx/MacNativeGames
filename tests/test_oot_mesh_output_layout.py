@@ -32,19 +32,23 @@ class MeshOutputLayout(unittest.TestCase):
                                         '--out', tmp, '--chain', 'mesh-layout-test'],
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
             try:
-                for vertices, primitives, primitive_outputs in ((128, 64, True), (32, 32, True),
-                                                               (128, 64, False), (64, 128, True)):
-                    with self.subTest(vertices=vertices, primitives=primitives, outputs=primitive_outputs):
+                for vertices, primitives, primitive_outputs, corners in ((128, 64, True, 3), (32, 32, True, 3),
+                                                                         (128, 64, False, 3), (64, 128, True, 3),
+                                                                         (32, 32, False, 1), (32, 32, True, 1)):
+                    with self.subTest(vertices=vertices, primitives=primitives, outputs=primitive_outputs, corners=corners):
                         ctl, header, constants = bytearray(224), bytearray(128), bytearray(128)
                         struct.pack_into('<HH', ctl, 0x58, 32, 0)
                         struct.pack_into('<HH', ctl, 0x60, vertices, primitives)
-                        ctl[0x5f] = 3
+                        ctl[0x5f] = corners
                         header[0x35], header[0x36] = 0xf0, 0xf  # position and attribute 0: 8 rows
+                        size = corners == 1
+                        if size:
+                            header[0x35] |= 8  # the point size: a row before the position's
                         if primitive_outputs:
                             ctl[0x68], constants[0x36] = 0x80, 0xf  # primitive attribute 0: 4 rows
                             struct.pack_into('<I', ctl, 0x40, 0x1000)
                             struct.pack_into('<I', ctl, 0x64, 0x1000)
-                        key = f'layout-{vertices}-{primitives}-{int(primitive_outputs)}'
+                        key = f'layout-{vertices}-{primitives}-{int(primitive_outputs)}-{corners}'
                         path = folder/(key+'.code')
                         path.write_bytes(header + mov(1, 0) + mov(2, 0) +
                                          inst(0x927, ra=1, b=2, c=0x8000) + inst(0x94d, c=0x03800000))
@@ -58,15 +62,23 @@ class MeshOutputLayout(unittest.TestCase):
                         self.assertEqual(len(exports), 4 if primitive_outputs else 2)  # both depth conventions
                         blocks = (max(vertices, primitives)+31)//32
                         memory = [None]*4  # header, no task payload
-                        for kind, count in [('vertex', 8), ('prim', 4 if primitive_outputs else 0)]:
+                        for kind, count in [('vertex', 8+size), ('prim', 4 if primitive_outputs else 0)]:
                             for block in range(blocks):
                                 for component in range(count):
                                     memory.extend((kind, block*32+lane, component) for lane in range(32))
                         for base, stride, kind in exports:
                             for n in range(vertices if kind == 'vertex' else primitives):
-                                for component in range(8 if kind == 'vertex' else 4):
+                                for component in range(8+size if kind == 'vertex' else 4):
                                     address = int(base)+(n//32)*int(stride)+n%32+component*32
                                     self.assertEqual(memory[address], (kind, n, component))
+                        rows = dict(re.findall(r'v\.(\w+)=(?:float4\()?as_type<float>\(\w+\[b\+(\d+)u\]\)', text))
+                        self.assertEqual(rows, {'position': str(32*size), 'a0': str(32*(4+size)), **({'point_size': '0'} if size else {})})
+                        count = re.findall(r'uint np=min\(\w+\[(\d+)\]>>24,(\d+)u\)', text)
+                        self.assertEqual(set(count), {(str(len(memory)), str(primitives))})  # after the last row
+                        index = re.findall(r'n<np\*(\d+)u;n\+=32u\)\{uint at=(\d+)u\+n;', text)
+                        self.assertEqual(set(index), {(str(corners), str(4*len(memory)+4))})
+                        self.assertEqual(text.count('metal::topology::'+('point' if size else 'triangle')+'>'), 1)
+                        self.assertEqual(text.count('float point_size [[point_size]];'), int(size))
             finally:
                 try:
                     process.stdin.close()
