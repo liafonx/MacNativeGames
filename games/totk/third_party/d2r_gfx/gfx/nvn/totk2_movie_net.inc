@@ -1,20 +1,18 @@
 /* Tears of the Kingdom NS2: the pre-rendered cutscenes (Event/Movie/*_PreRender.webm, decoded on the host by
    runtime/movie_host.c) go through the NS2 movie renderer: buffer -> texture copies fill the decoded planes, one dispatch
    converts them to T, a network of twelve dispatches works on T, and the upscale writes O, the canvas, larger than T.
-   On the M1 Pro that network took 180-200 ms of GPU time per movie frame (the blood moon, 1920x1080 to a 2560x1440 or
-   3840x2160 canvas) and drew rows of broken pixels, and its nine shaders are not bundled with the app: a dispatch waits
-   for its shader to compile (8-14 s for the larger ones), so the first movie frame of a fresh shader cache held the
-   picture for minutes. Here the network never runs. The renderer's shader keys are known (mvnet_*): its conversion
-   starts a movie frame, netbp_skip_prog skips the network's dispatches before the program lookup that would compile
-   them, and MetalFX upscales T to O in place of its upscale, as for Ocarina of Time's movies (oot_movie_bypass.h;
-   games/oot/tests/movie_bypass_test.c). Each boundary needs its key and its data flow: the conversion samples two
-   textures that buffer copies filled in this frame (the picture's Y and UV planes), and the upscale writes an image
-   larger than T in a frame that skipped network dispatches. If MetalFX cannot write O itself, it writes its own texture
-   and a copy fills O; if that fails too, or the renderer's upscale writes no image larger than T, the game's network and
-   upscale run from the next movie frame. While a movie plays the game is held at 30 fps, the movie's rate
-   (runtime_cutscene_fps), so every movie frame stays on screen for the same time. TOTK_MOVIE_NET=1 keeps the game's
-   network (comparisons only); TOTK_MOVIE_NET_LOG=1 logs the first movie dispatches as recognised. Called on the replay
-   thread only, except runtime_cutscene_fps. */
+   On the M1 Pro that network takes about 23 ms of GPU time per movie frame (the blood moon, 1920x1080 to a 2560x1440 or
+   3840x2160 canvas) and draws a clean picture: TOTK_MOVIE_NET=1 keeps it. Without that setting MetalFX draws the movies
+   (about 4 ms, rougher outlines), for a Mac that drops frames with the network. The renderer's shader keys are known
+   (mvnet_*): its conversion starts a movie frame, netbp_skip_prog skips the network's dispatches before the program lookup
+   that would compile them, and MetalFX upscales T to O in place of its upscale, as for Ocarina of Time's movies
+   (oot_movie_bypass.h; games/oot/tests/movie_bypass_test.c). Each boundary needs its key and its data flow: the conversion
+   samples two textures that buffer copies filled in this frame (the picture's Y and UV planes), and the upscale writes an
+   image larger than T in a frame that skipped network dispatches. If MetalFX cannot write O itself, it writes its own
+   texture and a copy fills O; if that fails too, or the renderer's upscale writes no image larger than T, the game's
+   network and upscale run from the next movie frame. While MetalFX draws a movie the game is held at 30 fps, the movie's
+   rate (runtime_cutscene_fps), so every movie frame stays on screen for the same time. TOTK_MOVIE_NET_LOG=1 logs the first
+   movie dispatches as recognised. Called on the replay thread only, except runtime_cutscene_fps. */
 #include "oot_movie_bypass.h"
 enum { MVNET_WAIT_POLLS = 100, MVNET_TRIES = 30 };   // 2 ms polls: the first movie frame at a canvas size waits for its scaler (about 80 ms cold); movie frames a scaler may take before the next fallback
 /* The movie renderer of TOTK NS2 1.4.3: its conversion, its network in dispatch order, and its upscale. */
@@ -22,6 +20,19 @@ static const char mvnet_convert[] = "0725426369eff871", mvnet_upscale[] = "a9078
 static const char *const mvnet_chain[] = {"2f6f90d37b0af553", "1197323ae5442f85", "ec2189db6661dec3", "2d7a7fec4f2e1852",
     "c863977d3b5c5b80", "ad000c022319a5be", "ad000c022319a5be", "8530ab41e26367ce", "2d7a7fec4f2e1852", "f8fe7a847526cf39",
     "1197323ae5442f85", "a672ea3c85bfdf25"};
+/* The network stores through addresses it loads itself, which the renderer takes as a write to any address. Every store
+   address of its eight raw-writing shaders comes from storage slot 0 (row 49 of the driver's table), and the GPU's page
+   log of 80 dispatches names no page outside that buffer, so only that buffer is recorded as written. A write to any
+   address would throw away the copies that hold a submission's data while the game refills its buffers (TOTK_SYNC_LAG):
+   the network would then read constants of a later frame, and the text over a cutscene would show black and white blobs
+   for a frame. 1: the write is recorded; 0: not a shader of the network, or nothing is bound to the slot. */
+static int mvnet_raw_write_drop(NvShader *sh, int stage) {
+    const p_bind_buf *o = &S.ssbo[5][0];
+    if (stage != 5 || !o->addr || !o->size) return 0;
+    for (size_t i = 0; i < sizeof mvnet_chain / sizeof *mvnet_chain; i++)
+        if (!strncmp(sh->key, mvnet_chain[i], 16)) { usnap_drop(o->addr, o->size); return 1; }
+    return 0;
+}
 static mvbp g_mv; static int g_mv_init, g_mv_own, g_mv_tries, g_mv_gave_up; static NSUInteger g_mv_wait_w, g_mv_wait_h;
 static uint64_t g_mv_done; static _Atomic uint64_t g_mv_last_ns;
 static mvbp *netbp_mv(void) {

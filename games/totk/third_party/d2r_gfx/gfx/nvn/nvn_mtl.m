@@ -15569,6 +15569,11 @@ static void raw_write_capture(NvShader *sh,int stage,const uint64_t *slots,int r
 static uint32_t g_dispatch_grid[3];
 static int g_dispatch_domain_direct,g_dispatch_domain_simd;
 static int raw_write_domain_drop(NvShader *sh,int stage,const uint64_t *slots,int resolved,id<MTLBuffer> log,size_t offset);
+#ifdef GAME_TOTK2
+static int mvnet_raw_write_drop(NvShader *sh, int stage);   // totk2_movie_net.inc: the movie network writes only the buffer in its storage slot 0
+#else
+static inline int mvnet_raw_write_drop(NvShader *sh, int stage) { (void)sh; (void)stage; return 0; }
+#endif
 static uint64_t gml_take(NvShader *sh,int stage,const uint64_t *slots,int resolved) {
     __unsafe_unretained id<MTLBuffer> b = nil; uint8_t *cpu = NULL; uint64_t gpu = 0;
     arena_alloc_u(GML_BYTES, &b, &cpu, &gpu);
@@ -15576,7 +15581,7 @@ static uint64_t gml_take(NvShader *sh,int stage,const uint64_t *slots,int resolv
     ((uint32_t *)cpu)[GML_CONTROL_WORD] = (uint32_t)raw_write_log_on();
     if(atomic_load(&g_raw_write_capture)>0){atomic_fetch_sub(&g_raw_write_capture,1);((uint32_t *)cpu)[GML_CONTROL_WORD]=1;raw_write_capture(sh,stage,slots,resolved,b,(size_t)(cpu-(uint8_t *)b.contents));}
     if(g_gml_probe_on){g_gml_probe_buffer=b;g_gml_probe_offset=(size_t)(cpu-(uint8_t *)b.contents);}
-    if(!raw_write_domain_drop(sh,stage,slots,resolved,b,(size_t)(cpu-(uint8_t *)b.contents)))usnap_drop(0, UINT64_MAX);
+    if(!mvnet_raw_write_drop(sh,stage)&&!raw_write_domain_drop(sh,stage,slots,resolved,b,(size_t)(cpu-(uint8_t *)b.contents)))usnap_drop(0, UINT64_MAX);
     if(writer_boundary_on())g_raw_writer_needs_seal=1;
     return gpu;
 }

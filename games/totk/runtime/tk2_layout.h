@@ -23,14 +23,16 @@ enum {   /* the veneer block, from T: start of each veneer */
     TK2_SALE = 1152,                        /* for-sale list's null guard (tk2_sale_guard.h; an 8-byte literal at +24) */
     TK2_EFFECTS = 1184,                     /* the effects page's stubs (effects_patch.h, EFFECTS_STUB_BYTES) */
     TK2_PROMPT = 1600,                      /* the button prompts' veneer (prompt_cache.h, 16 bytes) */
-    TK2_STEPS = 1616,                       /* at least one physics step a frame (patch_physics_steps, 16 bytes) */
-    TK2_VENEERS = 1632,                     /* the block */
+    TK2_SUIT_DRESS_STUB = 1616,             /* suit auto-equip: the inventory figure puts the set on (tk2_suit.h; an 8-byte literal at +8) */
+    TK2_SUIT_ORDER_STUB = 1632,             /* suit auto-equip: the order of the sets in the "By set" sort (tk2_suit.h; an 8-byte literal at +8) */
+    TK2_STEPS = 1648,                       /* at least one physics step a frame (patch_physics_steps, 16 bytes) */
+    TK2_VENEERS = 1664,                     /* the block */
 };
 enum {   /* lengths */
     TK2_LEN_BOUNCE = 4 * TK2_BOUNCE_WORDS, TK2_LEN_FADE = 4 * TK2_FADE_WORDS, TK2_LEN_CANVAS_OWN = 24,
     TK2_LEN_CANVAS_CHECK = 60, TK2_LEN_CANVAS_PUBLISH = 48, TK2_LEN_ASPECT = ASPECT_STUB * TK2_ASPECT_SITES,
     TK2_LEN_ASPECT_VERT = 2 * ASPECT_VSTUB, TK2_LEN_TELESCOPE = 16, TK2_LEN_DRS = 20, TK2_LEN_DRS_LEVELS = 80,
-    TK2_LEN_SUIT = 16, TK2_LEN_FOG = 16, TK2_LEN_SALE = 32,
+    TK2_LEN_SUIT = 16, TK2_LEN_FOG = 16, TK2_LEN_SALE = 32, TK2_LEN_SUIT_DRESS = 16, TK2_LEN_SUIT_ORDER = 16,
     TK2_LEN_EFFECTS = 404, TK2_LEN_PROMPT = 16, TK2_LEN_STEPS = 16,   /* 404: EFFECTS_STUB_BYTES (tk2_patches.h asserts it) */
 };
 enum {   /* the data page, from D */
@@ -53,7 +55,8 @@ static const tk2_range tk2_layout[] = {
     {"dynamic resolution GPU time", TK2_TAIL, TK2_DRS, TK2_LEN_DRS}, {"dynamic resolution levels", TK2_TAIL, TK2_DRS_LEVELS, TK2_LEN_DRS_LEVELS},
     {"suit auto-equip", TK2_TAIL, TK2_SUIT, TK2_LEN_SUIT}, {"fog-of-war map", TK2_TAIL, TK2_FOG, TK2_LEN_FOG},
     {"sale-list guard", TK2_TAIL, TK2_SALE, TK2_LEN_SALE}, {"effects page", TK2_TAIL, TK2_EFFECTS, TK2_LEN_EFFECTS},
-    {"button prompts", TK2_TAIL, TK2_PROMPT, TK2_LEN_PROMPT}, {"physics steps", TK2_TAIL, TK2_STEPS, TK2_LEN_STEPS},
+    {"button prompts", TK2_TAIL, TK2_PROMPT, TK2_LEN_PROMPT}, {"suit on the figure", TK2_TAIL, TK2_SUIT_DRESS_STUB, TK2_LEN_SUIT_DRESS},
+    {"suit order", TK2_TAIL, TK2_SUIT_ORDER_STUB, TK2_LEN_SUIT_ORDER}, {"physics steps", TK2_TAIL, TK2_STEPS, TK2_LEN_STEPS},
     {"frame step", TK2_DATA, TK2_PAGE_STEP, 12}, {"canvas request", TK2_DATA, TK2_PAGE_REQUEST, 8},
     {"game's own canvas", TK2_DATA, TK2_PAGE_OWN, 8}, {"aspect ratio", TK2_DATA, ASPECT_DATA_SLOT, 4},
     {"Vert+ factor", TK2_DATA, ASPECT_VERT_SLOT, 4}, {"Vert+ tanf", TK2_DATA, ASPECT_TANF_SLOT, 8},
@@ -76,12 +79,15 @@ _Static_assert(TK2_BOUNCE + TK2_LEN_BOUNCE <= TK2_FADE && TK2_FADE + TK2_LEN_FAD
                TK2_ASPECT_VERT + TK2_LEN_ASPECT_VERT <= TK2_TELESCOPE && TK2_TELESCOPE + TK2_LEN_TELESCOPE <= TK2_DRS &&
                TK2_DRS + TK2_LEN_DRS <= TK2_DRS_LEVELS && TK2_DRS_LEVELS + TK2_LEN_DRS_LEVELS <= TK2_SUIT &&
                TK2_SUIT + TK2_LEN_SUIT <= TK2_FOG && TK2_FOG + TK2_LEN_FOG <= TK2_SALE && TK2_SALE + TK2_LEN_SALE <= TK2_EFFECTS &&
-               TK2_EFFECTS + TK2_LEN_EFFECTS <= TK2_PROMPT && TK2_PROMPT + TK2_LEN_PROMPT <= TK2_STEPS && TK2_STEPS + TK2_LEN_STEPS <= TK2_VENEERS,
+               TK2_EFFECTS + TK2_LEN_EFFECTS <= TK2_PROMPT && TK2_PROMPT + TK2_LEN_PROMPT <= TK2_SUIT_DRESS_STUB &&
+               TK2_SUIT_DRESS_STUB + TK2_LEN_SUIT_DRESS <= TK2_SUIT_ORDER_STUB && TK2_SUIT_ORDER_STUB + TK2_LEN_SUIT_ORDER <= TK2_STEPS &&
+               TK2_STEPS + TK2_LEN_STEPS <= TK2_VENEERS,
                "tk2 veneers: two rows overlap");
 _Static_assert(TK2_FADE % 16 == 0 && TK2_CANVAS_OWN % 16 == 0 && TK2_CANVAS_CHECK % 16 == 0 && TK2_CANVAS_PUBLISH % 16 == 0 &&
                TK2_ASPECT % 16 == 0 && TK2_ASPECT_VERT % 16 == 0 && TK2_TELESCOPE % 16 == 0 && TK2_DRS % 16 == 0 &&
                TK2_DRS_LEVELS % 16 == 0 && TK2_SUIT % 16 == 0 && TK2_FOG % 16 == 0 && TK2_SALE % 16 == 0 && TK2_EFFECTS % 16 == 0 &&
-               TK2_PROMPT % 16 == 0 && TK2_STEPS % 16 == 0 && TK2_VENEERS % 16 == 0, "tk2 veneers: 16-byte aligned");
+               TK2_PROMPT % 16 == 0 && TK2_SUIT_DRESS_STUB % 16 == 0 && TK2_SUIT_ORDER_STUB % 16 == 0 &&
+               TK2_STEPS % 16 == 0 && TK2_VENEERS % 16 == 0, "tk2 veneers: 16-byte aligned");
 _Static_assert(TK2_VENEERS <= TK2_TAIL_LEN, "tk2 veneers: the block passes the verified tail");
 _Static_assert(TK2_PAGE_STEP + 12 <= TK2_PAGE_REQUEST && TK2_PAGE_REQUEST + 8 <= TK2_PAGE_OWN && TK2_PAGE_OWN + 8 <= ASPECT_DATA_SLOT &&
                ASPECT_ATANF_SLOT + 8 <= TK2_PAGE_DRS, "tk2 data page: two slots overlap");

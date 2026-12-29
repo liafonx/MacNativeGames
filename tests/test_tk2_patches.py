@@ -36,9 +36,12 @@ compiled without game files against a module image laid out as the NS2 main that
   Checked: every site and veneer word, the fixed 100 % scale by default, under TOTK_FIXED_RES=0 the GPU time the host
   hands the data page and the 95-70 % levels veneer around the game's level builder, and the layout table of the
   patch-area tail and the data page (no two rows overlap, all within the verified tail).
-- Suit auto-equip (tk2_suit.h, 1.4.3's play-only mod): the pouch screen's call of PouchMgr::equip goes through a veneer
-  to the host's hook. Checked: the call, the veneer, the first word of every game function the hook calls, and
-  TOTK_SUIT_EQUIP=0 leaving all of it as shipped.
+- Suit auto-equip (tk2_suit.h, 1.4.3's play-only mod): the pouch screen's call of PouchMgr::equip, the pouch figure's
+  call that dresses a changed slot and the two comparator calls of the "by set" sort go through one veneer each to the
+  host's hooks. Checked: the calls, the veneers, the first word of every game function the hooks call, and
+  TOTK_SUIT_EQUIP=0 leaving all of it as shipped. The hooks themselves run against stand-ins of those functions
+  (test_tk2_suit.h): the figure gets every changed armour slot in one update, a pick counts one use of its set, the
+  count is read back from the profile, and the sort puts the set used more often first.
 - Fog-of-war map (tk2_fog.h, 1.4.3's play-only mod): the Hero's Path writer, the shrine icon query, the big map's name
   call, the cave icons' two queries (caves and chasms) and the Depths icon query go through one veneer to the host's
   hook, only with a fog table (TOTK_FOG_TABLE; here an empty one, one with a cave, or one with a cave, a Depths icon and
@@ -209,6 +212,17 @@ class Tk2Patches(unittest.TestCase):
         """The cave icon hooks on one icon: hidden until the region under it is visited, then clear, and dim with the check
         mark once a cave's Bubbulfrog is found or a well or chasm is visited."""
         self.assert_passes('fog-icons', TOTK_FOG_TABLE=self.fog_table(icons=True))
+
+    def test_suit_hooks(self):
+        """One picked piece: the inventory figure gets every changed slot, the pick counts one use of its set (none for a piece
+        taken off or of no set), and the set sort lists the sets by use. The counts add up over two starts of the game."""
+        profile = Path(tempfile.mkdtemp(dir=self.directory.name))
+        for start in (1, 2):
+            result = self.assert_passes('suit-hooks', TK2_TEST_PROFILE=str(profile))
+            self.assertIn(f'suit order: PouchSort_ArmorSeries_Snow used {2 * start} time(s)', result.stderr)
+            self.assertEqual((profile / 'suit-use/user.txt').read_text(),
+                             f'PouchSort_ArmorSeries_OldWear {start}\nPouchSort_ArmorSeries_Snow {2 * start}\n')
+        self.assertEqual([p.name for p in (profile / 'suit-use').iterdir()], ['user.txt'])
 
     def test_dynamic_resolution(self):
         """TOTK_FIXED_RES=0 steers the game's own controller on the host's GPU time, with the 95-70 % levels or, with
@@ -412,7 +426,10 @@ class Tk2Patches(unittest.TestCase):
                               ('telescope-tail-in-use', 'telescope veneer space in use'),
                               ('levels-tail-in-use', 'dynamic resolution levels veneer space in use'),
                               ('mismatch-suit', 'suit auto-equip code differs from verified 1.4.3'),
+                              ('mismatch-suit-figure', 'suit auto-equip code differs from verified 1.4.3'),
+                              ('mismatch-suit-order', 'suit auto-equip code differs from verified 1.4.3'),
                               ('suit-tail-in-use', 'suit auto-equip veneer space in use'),
+                              ('suit-order-tail-in-use', 'suit auto-equip veneer space in use'),
                               ('mismatch-fog', 'fog map code differs from verified 1.4.3'),
                               ('mismatch-fog-c', 'fog map code differs from verified 1.4.3'),
                               ('mismatch-fog-d', 'fog map code differs from verified 1.4.3'),
