@@ -21,6 +21,13 @@ void mtl_pool_del(const void *mem);
 void mtl_pool_addressed(const void *owner, const void *mem, uint64_t size);
 void mtl_pool_forget_address(const void *owner);
 void mtl_pool_code_address(const void *mem, uint64_t size);   // a shader-code pool's own address: kept out of the raw pool table
+uint64_t mtl_pool_part_min(void);   // nvn_pool_parts.inc: a pool of this many bytes or more enters the residency set in parts (0: none does)
+void mtl_range_addressed(const void *mem, uint64_t size);   // the game knows the GPU address of these bytes of a large pool
+void mtl_pool_addressed_whole(const void *mem, uint64_t size);   // ... of the pool itself
+#ifdef GAME_OOT
+int mtl_frame_wait(uint64_t fence, uint64_t timeout_ns);   // the game's frame wait (oot_frame_wait.inc): 1 when it ended before `fence` was done
+void mtl_frame_settle(void);   // waits for the submission that such a wait left
+#endif
 int mtl_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off);   // 成功 1；buf 是 (__bridge) id<MTLBuffer> | 1 on success; buf is a (__bridge) id<MTLBuffer>
 
 typedef struct {
@@ -95,6 +102,7 @@ int mtl_ui_ghost_rect(float r[4]);   // 上面认到的那件货的屏幕矩形�
 
 int mtl_probe_upload_batch(void);
 
+int mtl_probe_async_queue(void); /* OOT: the compute queues on a second Metal queue. */
 int mtl_probe_visibility(void); /* Count / clear / resume / reset in one encoder. */
 
 int mtl_probe_vr_ui_layout(void); /* Native UI square-pixel and scissor GPU readback. */

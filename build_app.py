@@ -48,7 +48,11 @@ For iPhone/iPad: Xcode 26+ with iOS/Metal toolchains (XcodeGen, CMake and Ninja 
 Optional: Xcode's Metal toolchain (xcodebuild -downloadComponent MetalToolchain) compiles the startup shaders into the
 app, so moving or rebuilding it does not repeat that work at launch.
 """
-import argparse, concurrent.futures, contextlib, ctypes, errno, glob, hashlib, itertools, json, os, platform, plistlib, shutil, struct, subprocess, sys, threading, time
+import os, sys
+# No bytecode from this command or from any Python it starts: a work folder's environment can run the Python inside the
+# signed MNG Launcher.app, and a .pyc file written there breaks the app's seal (tests/test_python_no_bytecode.py).
+sys.dont_write_bytecode, os.environ['PYTHONDONTWRITEBYTECODE'] = True, '1'
+import argparse, concurrent.futures, contextlib, ctypes, errno, glob, hashlib, itertools, json, platform, plistlib, re, shutil, struct, subprocess, threading, time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
@@ -443,8 +447,11 @@ import tools.deps as deps  # noqa: E402
 import tools.macos_sdk as macos_sdk  # noqa: E402   the SDK a compiling build uses, as the Launcher sees it
 import tools.prebuilt as prebuilt  # noqa: E402   the release's programs of this source: no compiler needed for them
 import tools.translator_code as translator_code  # noqa: E402   a translator is its code: another signature is the same one
+from tools.app_seal import seal_problem  # noqa: E402   an app's own signature, and codesign's words about it
 import tools.finder_marks as finder_marks  # noqa: E402   what Finder puts on an app's folder and codesign refuses
+import tools.first_start as first_start  # noqa: E402   macOS reading a new app, done before the player opens it
 import tools.folder_check as folder_check  # noqa: E402   the disks of the work folder and of the app can hold the build
+import tools.mac_memory as mac_memory  # noqa: E402   a game whose largest block of memory this Mac's GPU can never hold
 
 
 def codec_libraries(target='macos'):
@@ -601,6 +608,7 @@ def prepare_work(work, py, logs):
 def register_app(app, logs):
     """Tell macOS about the app (its icon and version in the Finder). The app is built: a Mac where the registration
     fails (one without its services running) keeps it all the same, and the Finder registers it when it is opened."""
+    logs.mkdir(parents=True, exist_ok=True)
     with open(logs / 'register-app.log', 'w') as log:
         done = subprocess.run([LSREGISTER, '-f', app], stdout=log, stderr=subprocess.STDOUT)
     if done.returncode:
@@ -669,9 +677,15 @@ def romfs_mismatch(folder, expected, *, need_pass=False):
     return None
 
 
-def app_game_data(app, version):
-    """The game data bundle the app at `app` carries for version (data_bundle), or None."""
-    return Path(app) / f'Contents/Helpers/GameData-{version}.bundle' if app else None
+def data_bundle_name(version, pack=None):
+    """The signed bundle of the game's RomFS image, or with pack of that add-on pack's image (data_bundle). Every one is a
+    GameData-*.bundle with the image at Contents/Resources/romfs.bin: keep_game_data moves them from app to app alike."""
+    return f'GameData-{version}{f"-aoc{pack}" if pack else ""}.bundle'
+
+
+def app_game_data(app, version, pack=None):
+    """Where the app at `app` carries the data bundle of version, or of its add-on pack (data_bundle); None without an app."""
+    return Path(app) / 'Contents/Helpers' / data_bundle_name(version, pack) if app else None
 
 
 def adopt_game_data(tree, app, version, folder, logs, *, index=None, expected_romfs=None):
@@ -794,14 +808,14 @@ def prepare_update_container(tree, game, keys, logs):
     return output
 
 
-def identify_update(tree, game, keys, logs):
-    """Choose the runtime by verified module bytes, never by the package filename."""
-    source = prepare_update_container(tree, game, keys, logs)
+def update_version(tree, source, keys, logs):
+    """The version of the update in source (its package, or a file that holds the base game too), by verified module bytes,
+    never by the file name; None for one this does not build. Its ExeFS is kept: step_code reuses it."""
     for version in UPDATES:
         exefs = tree / f'extracted/{version}/exefs'
         if source_matches(exefs.parent / 'extraction-manifest.json', source) and exefs_matches(
                 exefs, VERSIONS[version]['exefs_sha256'], VERSIONS[version]['title_id']):
-            return version, source
+            return version
     staging = tree / 'extracted/update-detection'
     if staging.exists(): shutil.rmtree(staging)
     run([tree / '.venv/bin/python', 'scripts/extract_exefs.py', source, '--keys', keys,
@@ -809,7 +823,8 @@ def identify_update(tree, game, keys, logs):
     version = next((version for version in UPDATES
                     if exefs_matches(staging / 'exefs', VERSIONS[version]['exefs_sha256'], VERSIONS[version]['title_id'])), None)
     if version is None:
-        raise BuildError('unsupported update module hashes; expected 1.2.1 or 1.4.3 (the file name is not used to choose a version)')
+        shutil.rmtree(staging)
+        return None
     target = tree / f'extracted/{version}'
     target.mkdir(parents=True, exist_ok=True)
     if (target / 'exefs').exists(): shutil.rmtree(target / 'exefs')
@@ -817,7 +832,33 @@ def identify_update(tree, game, keys, logs):
     (staging / 'extraction-manifest.json').replace(target / 'extraction-manifest.json')
     staging.rmdir()
     say(f'update identified by verified ExeFS hashes: {VERSIONS[version]["display_version"]}')
+    return version
+
+
+def identify_update(tree, game, keys, logs):
+    """Choose the runtime by the update given with --update (or the game file that holds it: update_in_game)."""
+    source = prepare_update_container(tree, game, keys, logs)
+    version = update_version(tree, source, keys, logs)
+    if version is None:
+        raise BuildError('unsupported update module hashes; expected 1.2.1 or 1.4.3 (the file name is not used to choose a version)')
     return version, source
+
+
+def update_in_game(tree, game, keys, logs):
+    """The game file itself when it holds an update this builds beside the base game (a card image of both, "1G+1U"): the
+    build goes on as with that file given as --update too, each reader taking its own Program from it. None when it holds
+    no update, or one of another version, which is said: the base game in it is whole and is built (#2629: until 2026-12-23
+    either was built as 1.0.0 without a word). identify_game has read the file: its report tells whether there is one."""
+    report = last_json(logs / 'identify-game.log') or {}
+    if not any(nca['content_type'] == 0 and nca['bktr'] for nca in report.get('ncas', [])):
+        return None
+    version = update_version(tree, game, keys, logs)
+    if version is None:
+        say('the game file also holds an update, but not one this builds (1.2.1 or 1.4.3): building 1.0.0. For 1.4.3, give '
+            'its update package too (--update)')
+        return None
+    say(f'the game file also holds the {VERSIONS[version]["display_version"]} update: building {VERSIONS[version]["display_version"]}')
+    return game
 
 
 def identify_botw_update(tree, update, keys, logs):
@@ -1151,7 +1192,9 @@ def say_mod_copy_steps(mod, tree, version, out):
     say(f'4/4 app: {mod.name}/romfs was not installed: {folder} is your folder, and a build only replaces it when you '
         f'pass --install-mod-romfs (which keeps what it held as a backup next to it). To do it by hand:')
     say(f'   rsync -a --exclude=\'.DS_Store\' --exclude=\'manifest.tsv\' "{mod}/romfs/" "{folder}/"')
-    say(f'   "{tree / ".venv/bin/python"}" "{tree}/scripts/make_mod_manifest.py" "{folder}" --app "{out}" --version {version}')
+    # the checkout's script, not the work folder's copy: it merges a texture pack's size table with tools/builder
+    say(f'   "{tree / ".venv/bin/python"}" "{REPO}/games/totk/scripts/make_mod_manifest.py" "{folder}" --app "{out}" '
+        f'--version {version}')
 
 
 def copy_shared_fonts(shared_fonts, fonts):
@@ -1561,6 +1604,7 @@ METAL_FLAGS = ['-fmetal-math-mode=safe']
 # runtime would compile; tests/frag_math_cases.txt checks both copies. Its id goes into the library stamp.
 METAL_FLAGS_RELAXED = ['-fmetal-math-mode=relaxed']
 FRAG_MATH_RULE = 'frag-relaxed-1'   # TOTK_FRAG_MATH_RULE
+OOT_FRAG_MATH_RULE = 'oot-frag-relaxed-1'   # Ocarina of Time's (games/oot/scripts/build_shader_libs.py): oot_frag_math_verdict
 FRAG_MATH_RELAXED, FRAG_MATH_NOT_FRAGMENT, FRAG_MATH_DEPTH, FRAG_MATH_ULP_STEP = range(4)
 
 
@@ -1580,7 +1624,46 @@ def _fm_int_type(t):
                for k in (b'int', b'short', b'long', b'char'))
 
 
-def _fm_ulp_step(s):
+def _fm_loaded(v):
+    """v is a value as it lies in a buffer, "(*block)._m0[3].x", or as_type<float>() of one."""
+    cast = b'as_type<float>('
+    if v.startswith(cast) and v.endswith(b')'):
+        v = v[len(cast):-1]
+    head = re.match(rb'\(\*[\w.]+\)', v)
+    if not head:
+        return False
+    i = head.end()
+    while i < len(v):
+        if v[i] == 0x2e:
+            i = re.compile(rb'\w*').match(v, i + 1).end()
+        elif v[i] == 0x5b:
+            depth = 0
+            while i < len(v):
+                depth += (v[i] == 0x5b) - (v[i] == 0x5d)
+                if not depth:
+                    break
+                i += 1
+            else:
+                return False
+            i += 1
+        else:
+            return False
+    return True
+
+
+def _fm_loaded_local(s, name):
+    """name is a local that is declared with a loaded value and never assigned again."""
+    if not re.fullmatch(rb'\w+', name):
+        return False
+    declared = False
+    for m in re.finditer(rb'(float )?(?<!\w)' + name + rb'(?!\w) *(=(?!=)|[-+*/%&|^]=) *([^;]*)', s):
+        if declared or not m[1] or m[2] != b'=' or not _fm_loaded(m[3]):
+            return False
+        declared = True
+    return declared
+
+
+def _fm_ulp_step(s, loaded=False):
     n, i = len(s), 0
     while (i := s.find(b'as_type<', i)) >= 0:
         e = s.find(b'>', i + 8)
@@ -1599,6 +1682,7 @@ def _fm_ulp_step(s):
             j += 1
         if j >= n:
             return False
+        value = s[e + 2:j]
         j += 1
         while j < n and s[j] == 0x20:
             j += 1
@@ -1614,18 +1698,19 @@ def _fm_ulp_step(s):
             v, j = v * 10 + s[j] - 0x30, j + 1
         if j == d0 or (j < n and (s[j] == 0x2e or 0x30 <= s[j] <= 0x39)):
             continue
-        if v <= 16:
+        if v <= 16 and not (loaded and (_fm_loaded(value) or _fm_loaded_local(s, value))):
             return True
     return False
 
 
-def frag_math_verdict(msl):
-    """FRAG_MATH_RELAXED when the MSL (bytes) of one library may compile with relaxed math, else why it stays safe."""
+def frag_math_verdict(msl, loaded=False):
+    """FRAG_MATH_RELAXED when the MSL (bytes) of one library may compile with relaxed math, else why it stays safe.
+    loaded: Ocarina of Time's rule (oot_frag_math_verdict in nvn_frag_math.h)."""
     if not _fm_entry(msl, b'fragment ') or _fm_entry(msl, b'vertex ') or _fm_entry(msl, b'kernel '):
         return FRAG_MATH_NOT_FRAGMENT
     if b'[[depth(' in msl:
         return FRAG_MATH_DEPTH
-    return FRAG_MATH_ULP_STEP if _fm_ulp_step(msl) else FRAG_MATH_RELAXED
+    return FRAG_MATH_ULP_STEP if _fm_ulp_step(msl, loaded) else FRAG_MATH_RELAXED
 
 
 def shader_lib_identity(compiler, version):
@@ -1894,17 +1979,24 @@ def copy_tree(src, dst):
     """The files and folders of src in dst: one clone of the whole folder when dst does not exist yet, else file by file. An
     empty folder too: without Metal's compiler the ShaderData bundle's shader-libs is empty, and on a disk that cannot
     clone (HFS+) it was left out, so the app's link to it led nowhere and codesign --verify --strict refused the app
-    ("No such file or directory", every Breath of the Wild build of that Mac, 2026-12-15)."""
+    ("No such file or directory", every Breath of the Wild build of that Mac, 2026-12-15). A link stays a link, as in the
+    clone: an express update on such a disk copied the 17 GB image again in place of the app's link to it, and left out
+    the links to the startup shaders' folders (2026-12-23)."""
     if not dst.exists():
         dst.parent.mkdir(parents=True, exist_ok=True)
         if clonefile(src, dst):
             return
     dst.mkdir(parents=True, exist_ok=True)
     for p in sorted(src.rglob('*')):
-        if p.is_file():
-            clone(p, dst / p.relative_to(src))
-        elif p.is_dir() and not p.is_symlink():
-            (dst / p.relative_to(src)).mkdir(parents=True, exist_ok=True)
+        target = dst / p.relative_to(src)
+        if p.is_symlink():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.unlink(missing_ok=True)
+            target.symlink_to(os.readlink(p))
+        elif p.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            clone(p, target)
 
 
 class run_outside_bundle:
@@ -1943,17 +2035,18 @@ def remove_tree(path):
     shutil.rmtree(path)
 
 
-def data_bundle_info(bundle_id, version, display_version=None):
+def data_bundle_info(bundle_id, version, display_version=None, pack=None):
     """The Info.plist of a game data bundle, as data_bundle writes it (an adopted bundle must have the same)."""
     return plistlib.dumps(dict(
-        CFBundleIdentifier=f'{bundle_id}.data.{version}', CFBundleName='Game data', CFBundlePackageType='BNDL',
+        CFBundleIdentifier=f'{bundle_id}.data.{version}{f".aoc{pack}" if pack else ""}',
+        CFBundleName=f'Add-on content {pack}' if pack else 'Game data', CFBundlePackageType='BNDL',
         CFBundleShortVersionString=display_version or VERSIONS[version]['display_version'], CFBundleVersion='1'))
 
 
-def adoptable_bundle(image, app, version, info):
+def adoptable_bundle(image, app, version, info, pack=None):
     """The app's signed game data bundle when the work folder's image was taken from it (adopt_game_data recorded where
     from, its size and modification time) and the bundle is unchanged since and has this build's Info.plist, else None."""
-    source = app_game_data(app, version)
+    source = app_game_data(app, version, pack)
     if source is None:
         return None
     try:
@@ -1969,16 +2062,28 @@ def adoptable_bundle(image, app, version, info):
     return None
 
 
-def data_bundle(tree, version, logs, *, bundle_id=BUNDLE_ID, display_version=None, app=None):
+def seal_data_bundle(bundle, info, logs, name):
+    """Sign the data bundle whose image is in its place, and check it once, here where the image is hashed anyway: an app
+    carrying it checks only its own seal (which records this bundle's signature), not --deep (55 s on each packaging,
+    2026-10-21)."""
+    (bundle / 'Contents/Info.plist').write_bytes(info)
+    run(['codesign', '--force', '--sign', '-', bundle], logs / f'sign-data-{name}.log')   # nested: not the app
+    run(['codesign', '--verify', '--strict', bundle], logs / f'verify-data-{name}.log')
+
+
+def data_bundle(tree, version, logs, *, bundle_id=BUNDLE_ID, display_version=None, app=None, pack=None):
     """The RomFS image (16 GB) as a bundle of its own, signed once and kept in the work folder (build/data-bundles). The
     app carries a clone of it in Contents/Helpers, and the app's seal records only its signature: sealing the image
     inside the app hashed all 16 GB on every packaging (88 s on an M4 Mac mini, 2026-10-20), now only when the image
     changed (the stamp names the image: size, mtime and the SHA-256 the extraction verified, extracted/<version>/romfs/
     index.json). Not its inode, which an APFS clone of the work folder changes: a clone signed all 16 GB again (8 min on
     the external disk, 2026-10-22). The game opens the image through a link at its usual place,
-    extracted/<version>/romfs/romfs.bin, and checks its SHA-256 itself as before (runtime/romfs.c)."""
-    image = tree / f'extracted/{version}/romfs/romfs.bin'
-    bundle = tree / f'build/data-bundles/GameData-{version}.bundle'
+    extracted/<version>/romfs/romfs.bin, and checks its SHA-256 itself as before (runtime/romfs.c).
+    pack: that pack of the add-on content instead (extracted/<version>/aoc/<pack>/romfs.bin, runtime/aoc_romfs.c), in a
+    bundle of its own. Breath of the Wild NS2's lay loose in the app: 11 GB, 132-142 s of each express update (2026-12-23)."""
+    image = tree / f'extracted/{version}' / (f'aoc/{pack}' if pack else 'romfs') / 'romfs.bin'
+    bundle = tree / 'build/data-bundles' / data_bundle_name(version, pack)
+    what = f'add-on content {pack}' if pack else 'game data'
     stamp = bundle.with_name(bundle.name + '.json')
     st = image.stat()
     try:
@@ -1998,24 +2103,21 @@ def data_bundle(tree, version, logs, *, bundle_id=BUNDLE_ID, display_version=Non
                 return bundle
     except (OSError, ValueError):
         pass
-    info = data_bundle_info(bundle_id, version, display_version)
+    info = data_bundle_info(bundle_id, version, display_version, pack)
     tmp = bundle.with_name(bundle.name + '.partial')
     if tmp.exists():
         shutil.rmtree(tmp)
-    source = adoptable_bundle(image, app, version, info)
+    source = adoptable_bundle(image, app, version, info, pack)
     if source:   # the image came from this bundle and is the verified one: its signature is this image's
         say(f'4/4 app: the game data bundle is the one {Path(app).name} carries, signed for this same image: not signed again')
         copy_tree(source, tmp)
     else:
-        why = ('there is no signed game data bundle in this work folder' if not bundle.exists() else
+        why = (f'there is no signed {what} bundle in this work folder' if not bundle.exists() else
                'the image changed since the bundle was signed (it was extracted again)')
-        say(f'4/4 app: signing the game data once (a minute or two; later builds reuse it): {why}')
+        size = '' if pack else 'a minute or two; '
+        say(f'4/4 app: signing the {what} once ({size}later builds reuse it): {why}')
         clone(image, tmp / 'Contents/Resources/romfs.bin')
-        (tmp / 'Contents/Info.plist').write_bytes(info)
-        run(['codesign', '--force', '--sign', '-', tmp], logs / f'sign-data-{version}.log')   # nested: not the app
-        # Checked once here, where the 16 GB are hashed anyway; an app carrying this bundle checks only its own seal (which
-        # records this bundle's signature), not --deep (55 s on each packaging, 2026-10-21).
-        run(['codesign', '--verify', '--strict', tmp], logs / f'verify-data-{version}.log')
+        seal_data_bundle(tmp, info, logs, f'{version}-aoc{pack}' if pack else version)
     stamp.unlink(missing_ok=True)
     if bundle.exists():
         shutil.rmtree(bundle)
@@ -2114,12 +2216,49 @@ def place_runtime(tree, app, version, logs, *, game='totk', lists=True, prompt_a
     clone(res / 'build/totk-native', app / f'Contents/MacOS/{APPS[game][2]}')
 
 
-def place_data_bundle(bundle, app, res, version):
-    """The signed game data in the app (Contents/Helpers), and the link the game opens it by."""
+def place_data_bundle(bundle, app, res, version, pack=None):
+    """The signed game data in the app (Contents/Helpers), and the link the game opens it by. pack: an add-on pack's."""
     copy_tree(bundle, app / 'Contents/Helpers' / bundle.name)
-    link = res / f'extracted/{version}/romfs/romfs.bin'
+    link_data_bundle(app, res, version, pack)
+
+
+def link_data_bundle(app, res, version, pack=None):
+    """The image's usual place in the app's game folder, a link into the bundle in Contents/Helpers that holds it."""
+    link = res / f'extracted/{version}' / (f'aoc/{pack}' if pack else 'romfs') / 'romfs.bin'
     link.parent.mkdir(parents=True, exist_ok=True)
-    link.symlink_to(os.path.relpath(app / 'Contents/Helpers' / bundle.name / 'Contents/Resources/romfs.bin', link.parent))
+    link.symlink_to(os.path.relpath(app_game_data(app, version, pack) / 'Contents/Resources/romfs.bin', link.parent))
+
+
+def drop_pack_bundles(tree, version, packs):
+    """The work folder's signed bundles of this version's add-on packs that are not among packs, which the app carries: the
+    import took their files away, and the bundle would hold as much on (9.9 GB for Breath of the Wild NS2's upgrade pack)."""
+    kept = {data_bundle_name(version, pack) for pack in packs}
+    for bundle in (tree / 'build/data-bundles').glob(data_bundle_name(version, '*')):
+        if bundle.name not in kept:
+            shutil.rmtree(bundle)
+            bundle.with_name(bundle.name + '.json').unlink(missing_ok=True)
+
+
+def bundle_loose_packs(app, version, logs, *, bundle_id=BUNDLE_ID):
+    """The add-on content of an app packed before 2026-12-23, loose in its Resources, into signed bundles as step_app makes
+    them. For update_runtime.py, on its own copy of the app and before that is signed: the images are moved, not copied.
+    Once for an app: its later updates move the bundles over (keep_game_data) and read none of it. Returns the packs."""
+    res = app / 'Contents/Resources/totk'
+    loose = {p.parent.name: p for p in (res / f'extracted/{version}/aoc').glob('*/romfs.bin') if not p.is_symlink()}
+    if not loose:
+        return []
+    size, t = sum(p.stat().st_size for p in loose.values()), time.time()
+    say(f'   signing the add-on content once, in bundles of its own ({size / 1e9:.1f} GB; later updates do not read it)')
+    for pack, image in sorted(loose.items()):
+        bundle = app_game_data(app, version, pack)
+        if bundle.exists():
+            remove_tree(bundle)
+        (bundle / 'Contents/Resources').mkdir(parents=True)
+        image.rename(bundle / 'Contents/Resources/romfs.bin')
+        seal_data_bundle(bundle, data_bundle_info(bundle_id, version, pack=pack), logs, f'{version}-aoc{pack}')
+        link_data_bundle(app, res, version, pack)
+    say(f'   signed the add-on content ({time.time() - t:.0f} s)')
+    return sorted(loose)
 
 
 def library_game_data(game, version, base=None):
@@ -2151,17 +2290,6 @@ def place_library_image(tree, game, version, base=None, *, expected_romfs=None):
     written.write_text(sha + '\n')
     written.replace(mark)
     return True
-
-
-def seal_problem(app):
-    """None when the app's own seal verifies (it records each helper bundle's signature; not --deep: that hashes the 16 GB
-    image), else what codesign said, its first lines on one line. The site's report 115 (2026-12-14) said only that a new
-    app's seal did not verify: codesign's own words were dropped."""
-    done = subprocess.run(['codesign', '--verify', '--strict', '-v', app], capture_output=True, text=True, errors='replace')
-    if done.returncode == 0:
-        return None
-    said = [line.strip() for line in (done.stderr + done.stdout).splitlines() if line.strip()]
-    return '; '.join(said[:6]) or f'codesign exit {done.returncode}, nothing printed'
 
 
 def app_seal_valid(app):
@@ -2327,6 +2455,66 @@ def install_app(new, out, *, verify=None, remove=None):
     for path in leftovers:
         remove(path)
     return kept
+
+
+def restore_replaced(app, replaced):
+    """Put the replaced app back after the updated one failed its check: the replaced Contents return to the same folder,
+    with the game data bundle the update kept (keep_game_data moved it into the new Contents). Returns the failed app's
+    folder, outside the app."""
+    failed = app.with_name(f'{app.name}.failed-{os.getpid()}')
+    if failed.exists():
+        remove_tree(failed)
+    failed.mkdir()
+    for entry in list(app.iterdir()):
+        entry.rename(failed / entry.name)
+    for entry in list(replaced.iterdir()):
+        entry.rename(app / entry.name)
+    replaced.rmdir()
+    helpers = app / 'Contents/Helpers'
+    seal = app / 'Contents/_CodeSignature/CodeResources'
+    sealed = seal.read_bytes() if seal.is_file() else b''
+    for bundle in sorted([*(failed / 'Contents/Helpers').glob('GameData-*.bundle'), *(failed / 'Contents/Helpers').glob('ShaderData-*.bundle'),
+                          *(failed / 'Contents/Helpers').glob('Pipelines-*.bundle')]):
+        # the bundles the restored app's seal names (an app made before the shader data bundle names none of those)
+        if not (helpers / bundle.name).exists() and f'Helpers/{bundle.name}'.encode() in sealed:
+            helpers.mkdir(parents=True, exist_ok=True)
+            bundle.rename(helpers / bundle.name)
+    return failed
+
+
+def settle_replaced(app, logs, replaced, *, ready):
+    """The folders install_app left (remove=replaced.append): deleted when the new app is ready, and when it is not, the app
+    that was there before goes back first. Returns whether one went back."""
+    mine = app.with_name(f'{app.name}.replaced-{os.getpid()}')
+    back = not ready and mine in replaced and mine.is_dir()
+    if back:
+        remove_in_background(restore_replaced(app, mine))
+        register_app(app, logs)
+    for path in replaced:
+        if not back or path != mine:
+            remove_in_background(path)
+    return back
+
+
+def check_installed(app, logs, replaced, label='   '):
+    """The end of every packaging and update that puts an app in place with install_app, which got remove=replaced.append:
+    macOS is told about the app, and its launcher is asked once (tools/first_start.py). What the app replaced is deleted only when
+    it is ready; when it is not, the app that was there before goes back. label: how the line that explains the wait begins."""
+    t = time.time()
+    register_app(app, logs)
+    say(f'   registered with macOS ({time.time() - t:.0f} s)')
+    say(f'{label}macOS checks the app once (seconds when this app folder was checked before, a few minutes for a new one)')
+    t = time.time()
+    try:
+        problem = first_start.ask_launcher(app)
+    except BaseException:   # the player stopped it: the app is what it was before
+        settle_replaced(app, logs, replaced, ready=False)
+        raise
+    say(f'   checked in {time.time() - t:.0f} s')
+    back = settle_replaced(app, logs, replaced, ready=not problem)
+    if problem:
+        raise BuildError(f'the new app does not start ({problem}); the previous app was put back' if back else
+                         f'the app does not start: {problem}')
 
 
 def check_seed(tree, version, *, game='totk'):
@@ -2684,6 +2872,9 @@ def record_update_source(info, work):
     info['MNGSourceRepo'] = str(REPO)
     info['MNGWorkFolder'] = str(Path(work).resolve())
     info['MNGBuildPython'] = sys.executable
+    commit = source_commit()
+    if commit:   # a crash report, the HUD box and MNG Launcher's update button read it
+        info['MNGSourceCommit'] = commit
 
 
 OLD_WORK_GAMES = {'OcarinaOfTime_build': 'oot', 'FortunesWeave_build': 'fefw'}   # recorded_work_folder's names of the games not in APPS
@@ -2697,6 +2888,14 @@ def check_folders(work, out):
     found = folder_check.problems(work, out)
     if found:
         raise BuildError('\n'.join(en for en, _ in found))
+
+
+def check_memory(game):
+    """This Mac's GPU can hold the game's largest block of memory (tools/mac_memory.py): on a Mac with 8 GB of memory
+    Tears of the Kingdom NS2 and Pokopia never start, which 31 reports of December 2026 said after the build."""
+    found = mac_memory.problem(game)
+    if found:
+        raise BuildError(f'{found[0]} To build it here for such a Mac: {mac_memory.ANOTHER_MAC}=1')
 
 
 def can_make(folder):
@@ -3020,11 +3219,10 @@ def step_app(tree, out, logs, *, version="v0", game='totk', button_icons=False, 
     if tmp.exists():
         remove_tree(tmp)
     res = tmp / 'Contents/Resources/totk'   # the launcher's game folder, for both games (app/launcher.m)
-    files = app_modules(version) + [f'extracted/{version}/romfs/runtime-index.bin']   # romfs.bin: data_bundle
-    for index in expected.get('aoc', {}):   # Only installed, verified expansion pass volumes.
-        if not (tree / f'extracted/{version}/aoc/{index}/index.json').is_file():
-            continue
-        files += [f'extracted/{version}/aoc/{index}/romfs.bin', f'extracted/{version}/aoc/{index}/runtime-index.bin']
+    packs = [index for index in expected.get('aoc', {})   # Only installed, verified expansion pass volumes.
+             if (tree / f'extracted/{version}/aoc/{index}/index.json').is_file()]
+    files = app_modules(version) + [f'extracted/{version}/{folder}/runtime-index.bin'   # romfs.bin: data_bundle
+                                    for folder in ('romfs', *(f'aoc/{index}' for index in packs))]
     for rel in files:
         clone(tree / rel, res / rel)
     write_main_build_id(tree / f'extracted/{version}/exefs/main', res / f'extracted/{version}/exefs/main.build-id')
@@ -3057,6 +3255,9 @@ def step_app(tree, out, logs, *, version="v0", game='totk', button_icons=False, 
         place_library_image(tree, game, version, game_data_folder)
     else:
         place_data_bundle(data_bundle(tree, version, logs, bundle_id=bundle_id, app=out), tmp, res, version)
+    for index in packs:   # in the app with --mac-game-data library too
+        place_data_bundle(data_bundle(tree, version, logs, bundle_id=bundle_id, app=out, pack=index), tmp, res, version, index)
+    drop_pack_bundles(tree, version, packs)
     info = dict(CFBundleDevelopmentRegion='en', CFBundleExecutable=executable, CFBundleIdentifier=bundle_id, CFBundleName=app_name,
                 CFBundleDisplayName=app_name, CFBundlePackageType='APPL', CFBundleShortVersionString=expected['display_version'],
                 CFBundleVersion=str(expected['version'] + 1), LSMinimumSystemVersion='26.0', NSHighResolutionCapable=True,
@@ -3082,8 +3283,10 @@ def step_app(tree, out, logs, *, version="v0", game='totk', button_icons=False, 
     (tmp / 'Contents/PkgInfo').write_bytes(b'APPL????')
     sign_app(tmp, logs)  # A failed seal must not remove the previous working app.
     wait_until_closed(out, '4/4 app: ')
-    if install_app(tmp, out):
+    replaced = []   # deleted only once the new app passes its check (check_installed)
+    if install_app(tmp, out, remove=replaced.append):
         say('4/4 app: the game data is unchanged; kept the installed copy, so the first start need not verify it again')
+    return replaced
 
 
 PAR_SCHEMA = 6   # games/totk/third_party/d2r_gfx/gfx/nvn/totk_pipeline_archive.h PAR_SCHEMA
@@ -3691,6 +3894,8 @@ def main_ns2(args, dump):
         raise BuildError('the output must end in .app' + (' or .ipa' if device_app else '') + f': {out}')
     shared_fonts = args.shared_fonts.expanduser().resolve() if args.shared_fonts else None
     check_folders(work, None if device_app else out)
+    if not device_app:
+        check_memory(v)
     py = prerequisites(args)
     logs = work / 'logs'
     env = dict(os.environ, PATH=os.pathsep.join(TOOL_PATHS + [os.environ.get('PATH', '/usr/bin:/bin:/usr/sbin:/sbin')]))
@@ -3753,15 +3958,9 @@ def main_ns2(args, dump):
         say(f'done in {(time.time() - t0) / 60:.0f} min: {out}; unsigned, install with ios/tools/install_device.py')
         return
     step_shader_libs(tree, logs, version=v)
-    step_app(tree, out, logs, version=v, game=v, button_icons=bool(args.button_icons) and v == 'tk2', game_data=args.mac_game_data or 'app',
-             native_5k=args.native_5k if v == 'bw2' else None)
-    register_app(out, logs)
-    say('4/4 app: macOS checks the app once (seconds when this app folder was checked before, a few minutes for a new one)')
-    t1 = time.time()
-    r = subprocess.run([out / f'Contents/MacOS/{executable}', '--check'], capture_output=True, text=True, timeout=1800)
-    if r.returncode:
-        raise BuildError(f'the app does not start: {(r.stdout + r.stderr).strip()}')
-    say(f'   checked in {time.time() - t1:.0f} s')
+    replaced = step_app(tree, out, logs, version=v, game=v, button_icons=bool(args.button_icons) and v == 'tk2', game_data=args.mac_game_data or 'app',
+                        native_5k=args.native_5k if v == 'bw2' else None)
+    check_installed(out, logs, replaced, '4/4 app: ')
     step_warm_metal(tree, out, logs)
     say(f'done in {(time.time() - t0) / 60:.0f} min: {out}')
     say(f'Open it from Finder. Saves, the shader cache and the log go to ~/Library/Application Support/MacNativeGames/{executable} '
@@ -4347,16 +4546,11 @@ def main(argv):
             say('Install it with games/totk/ios/tools/install_device.py' + (f' --game-data {tree}/extracted/{version}/romfs/romfs.bin'
                 if args.ios_game_data == 'documents' else '') + '; saves and the shader cache stay in the app\'s Documents.')
             return
-        step_app(tree, out, logs, version=version, game='botw', button_icons=True if args.button_icons is None else args.button_icons,
-                 game_data=args.mac_game_data, game_data_folder=game_data_folder,
-                 native_4k=native_4k, native_5k=native_5k if args.native_5k is not None else (False if args.native_4k is False else None),
-                 bundle_python=args.bundle_python)
-        register_app(out, logs)
-        say('4/4 app: macOS checks the app once (seconds when this app folder was checked before, a few minutes for a new one)')
-        t1 = time.time()
-        r = subprocess.run([out / f'Contents/MacOS/{APPS["botw"][2]}', '--check'], capture_output=True, text=True, timeout=1800)
-        if r.returncode: raise BuildError(f'the app does not start: {(r.stdout + r.stderr).strip()}')
-        say(f'   checked in {time.time() - t1:.0f} s')
+        replaced = step_app(tree, out, logs, version=version, game='botw', button_icons=True if args.button_icons is None else args.button_icons,
+                            game_data=args.mac_game_data, game_data_folder=game_data_folder,
+                            native_4k=native_4k, native_5k=native_5k if args.native_5k is not None else (False if args.native_4k is False else None),
+                            bundle_python=args.bundle_python)
+        check_installed(out, logs, replaced, '4/4 app: ')
         step_warm_metal(tree, out, logs)
         if mod and (mod / 'romfs').is_dir():
             say(f'4/4 app: {mod.name}/romfs was not installed (a build leaves the player\'s mod folder alone): copy it into '
@@ -4365,6 +4559,8 @@ def main(argv):
         say('Open it from Finder. The first start verifies the game data and any installed add-on content and keeps a record; '
             'saves, the shader cache and the log go to ~/Library/Application Support/MacNativeGames/BotW and ~/Library/Logs/MacNativeGames/botw.log.')
         return
+    if not update:   # before the disk space is checked: an update needs more
+        update = update_in_game(tree, game, keys, logs)
     work_volume=existing_volume_path(work.parent if work.parent.exists() else game.parent)
     output_volume=existing_volume_path(out.parent if out.parent.exists() else game.parent)
     free=shutil.disk_usage(work_volume).free/2**30
@@ -4441,19 +4637,12 @@ def main(argv):
              *[x for g in args.device_gpu or [] for x in ('--device-gpu', g)]], logs/'build-ipa.log', cwd=tree, env=env)
         say_device_pipelines(logs)
     else:
-        step_app(tree, out, logs, version=version, button_icons=bool(args.button_icons), game_data=args.mac_game_data, game_data_folder=game_data_folder,
-                 native_5k=False if args.native_4k is False else args.native_5k, bundle_python=args.bundle_python)
-    # Refresh an existing app's version, executable and signing identity before
-    # the next Finder launch; the desktop alias keeps pointing to this bundle.
-    if args.platform=='macos': register_app(out, logs)
-    # macOS scans a new app the first time it runs (minutes for 16 GB, with nothing on screen): run it once here, in its
-    # check-only mode, so the player's first start is immediate.
+        replaced = step_app(tree, out, logs, version=version, button_icons=bool(args.button_icons), game_data=args.mac_game_data, game_data_folder=game_data_folder,
+                            native_5k=False if args.native_4k is False else args.native_5k, bundle_python=args.bundle_python)
     if args.platform=='macos':
-        say('4/4 app: macOS checks the app once (seconds when this app folder was checked before, a few minutes for a new one)')
-        t1 = time.time()
-        r = subprocess.run([out / 'Contents/MacOS/TOTK', '--check'], capture_output=True, text=True, timeout=1800)
-        if r.returncode: raise BuildError(f'the app does not start: {(r.stdout + r.stderr).strip()}')
-        say(f'   checked in {time.time() - t1:.0f} s')
+        # Refresh an existing app's version, executable and signing identity before
+        # the next Finder launch; the desktop alias keeps pointing to this bundle.
+        check_installed(out, logs, replaced, '4/4 app: ')
         step_warm_metal(tree, out, logs)
         if mod and args.install_mod_romfs:
             install_mod_romfs(mod, tree, version, out, py, logs)   # --install-mod-romfs: <data>/mods/<version> + its manifest

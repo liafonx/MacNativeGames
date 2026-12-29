@@ -1,7 +1,7 @@
 /* NVN2 task/mesh: original control metadata -> native Metal object/mesh stages.
  * API/layout reference: ChiefSZ13/nxnative ee9b7765, MIT. Pipeline creation is
  * synchronous here: every requested draw must execute with its complete stages. */
-static struct { int on,profile_grid; NvShader *ts,*ms,*fs; uint32_t first,count; uint64_t first_gpu,indirect_gpu; } g_mtk;
+static struct { int on,profile_grid; NvShader *ts,*ms,*fs; uint32_t first,count; uint64_t first_gpu,indirect_gpu; const void *draw; uint32_t groups; int known; } g_mtk;   // draw, groups, known: oot_mesh_draw.inc: its shaders' compute form, the draw's workgroups (known 0: a guess for a number that only the GPU has)
 /* A mesh shader with no task shader launches its workgroups through its own object function, MTK_OBJECT_BLOCK at a time
    (MeshStage.cs ObjectEntry / ObjectBlock / ObjectCountBuffer, the same constants; after nxnative 09dcb627, MIT): Metal holds
    a mesh grid to 1024 threadgroups, and Ocarina of Time's foliage drew up to 1,238 in one indirect draw here (1,771 at
@@ -225,7 +225,13 @@ static id<MTLRenderPipelineState> mtk_build(NvShader *ts,NvShader *ms,NvShader *
     }
     return ps;
 }
+#ifdef NVN_MESH_DRAW
+#include "oot_mesh_draw.inc"
+#endif
 static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
+#ifdef NVN_MESH_DRAW
+    if(g_mtk.draw)return mw_pso(raster);
+#endif
     NvShader *ts=g_mtk.ts,*ms=g_mtk.ms,*fs=raster->sh[1];
     int selected=0;id<MTLFunction> base=mtk_translation_function(ms,&selected);g_mesh_translation_hits[selected]++;
     static int stats=-1;if(stats<0){const char*s=getenv("OOT_MESH_TRANSLATION_STATS");stats=s&&atoi(s);}
@@ -264,7 +270,7 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
 /* An M row of a warm list: the pipeline a first draw would build (mtk_pso), on a warm-up thread. A first draw of one took the
    submit thread seconds on a cold Metal cache, 49-50 of them in a run (OOT 2026-11-09). Rows naming a diagnostic's variant are
    not built: those paths keep a static table without a lock. The claim (warm_claim) files it under the live shader objects. */
-typedef struct { NvShader *ts,*ms,*fs; NSString *tkey,*mkey,*fkey; mtk_pso_key key; } mtk_row;
+typedef struct { NvShader *ts,*ms,*fs; NSString *tkey,*mkey,*fkey; mtk_pso_key key; const void *draw; } mtk_row;
 /* An M row's shaders and pipeline key, as the first draw makes them (mtk_pso): 1 filled, 0 its shaders are missing (counted
    as failed), -1 a row left alone (a diagnostic's variant, or no pipeline key). */
 static int mtk_row_parse(NSArray<NSString *> *c,NSMutableDictionary<NSString *,NvShader *> *dict,mtk_row *r) {
@@ -283,10 +289,16 @@ static void mtk_row_variant(mtk_row *r,id<MTLFunction> __strong *base,int *pack)
     int selected=0;*base=mtk_translation_function(r->ms,&selected);
     *pack=mtk_pack_on()&&!((r->key.p.a2c&PSO_HDR)&&r->fs&&r->fs->hdr_fn);
     r->key.variant=(*pack?4u:0u)|((uint64_t)selected<<3);
+#ifdef NVN_MESH_DRAW
+    if(mw_wanted()&&(r->draw=mw_set(r->ts,r->ms,r->fs)))r->key.variant=MW_VARIANT|(mtk_pack_on()?4u:0u);
+#endif
 }
 /* The pipeline of a parsed M row, with the variant bits a draw gives it (mtk_pso). */
 static id<MTLRenderPipelineState> mtk_row_build(mtk_row *r,NSError **error,int *from_archive) {
     id<MTLFunction> base=nil;int pack=0;mtk_row_variant(r,&base,&pack);
+#ifdef NVN_MESH_DRAW
+    if(r->draw){if(from_archive)*from_archive=0;return mw_build(r->draw,r->ts,r->ms,r->fs,&r->key,error);}
+#endif
     return mtk_build(r->ts,r->ms,r->fs,&r->key,base,pack,error,from_archive);
 }
 static void mtk_warm_row(NSArray<NSString *> *c,NSMutableDictionary<NSString *,NvShader *> *dict) {
@@ -350,6 +362,9 @@ static void mtk_scratch_report(void) {
     if(h[MTK_SCRATCH_FORCED]){static int said;if(said++<3)MLOG("【红】[mesh] %u threadgroups took a slot still in use (spin limit): stage memory may have been shared",h[MTK_SCRATCH_FORCED]);}
 }
 static void mtk_encode(id<MTL4RenderCommandEncoder> en) {
+#ifdef NVN_MESH_DRAW
+    if(g_mtk.draw){mw_encode(en);return;}
+#endif
     NvShader *ts=g_mtk.ts,*ms=g_mtk.ms;
     const int blocks=!ts&&mtk_blocks_on(ms);   // the mesh's own object function launches its workgroups MTK_OBJECT_BLOCK at a time
     if(rs_using(en))rs_put((nvn_encode_packet){.op=RS_MESH_TABLES,.u={ts||blocks}},0);
@@ -483,6 +498,10 @@ static void mesh_tasks_draw(const p_draw *dw) {
 #endif
     g_mtk.first_gpu=g_mtk.indirect_gpu=0;
     g_mtk.profile_grid=-1;
+#ifdef NVN_MESH_DRAW
+    const void *set=mw_draw_set(ts,ms,pr->sh[1]);g_mtk.groups=g_mtk.count;g_mtk.known=1;
+    if(set&&!dw->ind&&!mw_fits_ever(set,g_mtk.groups))set=NULL;   // too large for the payload area: Metal's mesh stages
+#endif
     if(dw->ind){
         /* NV_mesh_shader indirect ABI: taskCount, firstTask. Convert the one
            dimensional grid on the GPU timeline; the first-task field is bound
@@ -490,6 +509,12 @@ static void mesh_tasks_draw(const p_draw *dw) {
         void *src;uint64_t off,gpu;upd_guard(dw->ind,dw->ind+8);
         if(!mtl_gpu_addr(dw->ind,8,&src,&off,&gpu))MDIE("mesh indirect arguments are not mapped");
         use_rec("buf",dw->ind,8,0,NULL);
+#ifdef NVN_MESH_DRAW
+        if(set){const mesh_batch_entry *e;g_mtk.indirect_gpu=mesh_batch_grid(dw->ind,&g_mtk.first_gpu);e=mesh_batch_find(dw->ind);g_mtk.known=e&&e->cpu;
+            if(g_mtk.known)g_mtk.groups=e->cnt;else{g_mtk.indirect_gpu=gpu;g_mtk.first_gpu=gpu+4;gpu_read_input(dw->ind,8,"mesh-source",'m');}
+            if(g_mtk.known&&!mw_fits_ever(set,g_mtk.groups)){set=NULL;g_mtk.indirect_gpu=0;}}
+        else if(!mw_wanted())   // else the batch has the game's record, and Metal's mesh stages need a grid
+#endif
         g_mtk.indirect_gpu=mesh_batch_grid(dw->ind,&g_mtk.first_gpu);
         if(!g_mtk.indirect_gpu){g_mtk.indirect_gpu=mesh_indirect_grid(dw->ind,(__bridge id<MTLBuffer>)src,off);g_mtk.first_gpu=gpu+4;}
         g_mtk.profile_grid=ms_grid_capture(g_mtk.indirect_gpu);
@@ -501,14 +526,28 @@ static void mesh_tasks_draw(const p_draw *dw) {
             [g_commit_blocks addObject:^{[[NSData dataWithBytes:(uint8_t *)capture.contents+ca length:8]writeToFile:path atomically:YES];}];
         }
     }
+#ifdef NVN_MESH_DRAW
+    if(set&&g_mtk.known&&!g_mtk.groups){g_mtk.on=0;return;}   // it draws nothing
+    if(set){if(g_enc&&(g_mtk_pass_mesh||!mw_fits(set,g_mtk.groups,g_mtk.known)))rp_end();}
+    else
+#endif
     if(g_enc&&(mtk_split_on()==1||(mtk_split_on()==2&&g_mtk_pass_plain)))rp_end();
     if(mtk_ring_on()){mtk_ring_note(dw,ts,ms,pr->sh[1]);if(g_blit){enc_b_end(g_blit);g_blit=nil;}}
     mtk_geo_prepare(ms,pr->sh[1]);mtk_capture_storage(pr);
     g_geo_ras.pr=raster;g_pso_dirty=1;
+#ifdef NVN_MESH_DRAW
+    g_mtk.draw=set;g_mw_want=set!=NULL;
+#endif
     p_draw tri={.prim=4,.count=3,.instances=1};draw_inner(&tri,NULL);
+#ifdef NVN_MESH_DRAW
+    g_mtk.draw=NULL;g_mw_want=0;
+#endif
     g_geo_ras.pr=nil;g_mtk.on=0;args_dirty_all();g_pso_dirty=1;
     mesh_indirect_written(pr);mesh_indirect_stats();
     mesh_batch_written(pr);
+#ifdef NVN_MESH_DRAW
+    if(set){if(g_enc)g_mtk_pass_plain=1;}else
+#endif
     if(mtk_split_on()==1&&g_enc)rp_end();
     else if(mtk_split_on()==2&&g_enc)g_mtk_pass_mesh=1;
     static int once;if(!once++)MLOG("[mesh] first native draw: %u workgroups from %u",g_mtk.count,g_mtk.first);

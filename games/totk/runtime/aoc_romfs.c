@@ -22,6 +22,7 @@
 #include "runtime.h"
 #include "handle_close.h"   /* the closes of add-on content files (PR #2564) */
 #include "image_steady.h"   /* a file that changes while it is hashed */
+#include "start_notice.h"   /* overlay_file_check */
 #include "game_data.h"
 #include "game_version.h"
 #include "fs_host.h"
@@ -162,8 +163,8 @@ static void overlay_load(Vol *v) {
         for (size_t k = 0; k < v->noverlay; k++) if (v->overlays[k].index == i) { fprintf(stderr, "[botw] add-on content overlay: %s/manifest.tsv names %s twice\n", dir, name); runtime_fail("add-on content overlay names a file twice"); }
         Entry e = entry(v, i); sha_range(v->image_fd, e.offset, e.size, orig, "original");
         char file[8200]; need(snprintf(file, sizeof file, "%s/%s", dir, name) < (int)sizeof file, "add-on content overlay file path");
-        int fd = open(file, O_RDONLY | O_CLOEXEC); struct stat st;
-        need(fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t)st.st_size == size, "add-on content overlay file missing or wrong size");
+        struct stat st; int fd = overlay_file_check(file, size, &st);
+        need(S_ISREG(st.st_mode), "add-on content overlay file is not a regular file");
         sha_range(fd, 0, size, sha, name); close(fd); hashed += e.size + size;
         if (v->noverlay == cap) { cap = cap ? cap * 2 : 16; v->overlays = realloc(v->overlays, cap * sizeof *v->overlays); need(v->overlays != NULL, "add-on content overlay table"); }
         Overlay o = {i, size, strdup(file), st.st_dev, st.st_ino, st.st_mtimespec, {0}}; need(o.path != NULL, "add-on content overlay path copy"); memcpy(o.sha, sha, 65);

@@ -16,14 +16,21 @@ mav1 *mav1_new(void) { return (mav1 *)calloc(1, 1); }
 void mav1_free(mav1 *a) { free(a); }
 void mav1_reset(mav1 *a) { (void)a; }
 const char *mav1_backend(const mav1 *a) { (void)a; return "test"; }
-/* The working-ahead path (dav1d without hardware AV1) is tested against the real decoder by tests/av1_pipeline.c. */
-int mav1_pipelined(const mav1 *a) { (void)a; return 0; }
+/* The working-ahead path (dav1d without hardware AV1) is tested against the real decoder by tests/av1_pipeline.c. Here it is
+   a decoder that keeps every packet until the drain (`ahead`), for the end of a stream. */
+static int ahead, ahead_sent, ahead_drained; static int64_t ahead_ts[8];
+int mav1_pipelined(const mav1 *a) { (void)a; return ahead; }
 int mav1_pipeline_depth(void) { return 1; }
 int oot_gohma_hold_fps(void) { return 0; }   /* oot_gohma.h (game_patches_ns2.c): no Gohma here */
-int mav1_send(mav1 *a, const uint8_t *data, size_t n, int64_t ts) { (void)a; (void)data; (void)n; (void)ts; return -1; }
-void mav1_drain(mav1 *a) { (void)a; }
+int mav1_send(mav1 *a, const uint8_t *data, size_t n, int64_t ts) { (void)a; (void)data; (void)n; if (!ahead) return -1; ahead_ts[ahead_sent++] = ts; return 0; }
+void mav1_drain(mav1 *a) { (void)a; ahead_drained = 1; }
 int mav1_drained(const mav1 *a) { (void)a; return 1; }
-int mav1_receive(mav1 *a, mav1_picture *out, int64_t *ts) { (void)a; (void)out; (void)ts; return 0; }
+int mav1_receive(mav1 *a, mav1_picture *out, int64_t *ts) {
+    (void)a; static int next; static uint8_t grey[4] = {128, 128, 128, 128};
+    if (!ahead_drained || next >= ahead_sent) { if (ahead_drained) next = ahead_sent = ahead_drained = 0; return 0; }
+    *out = (mav1_picture){.w = 2, .h = 2, .y = grey, .uv = grey, .ystride = 2, .uvstride = 2}; *ts = ahead_ts[next++];
+    return 1;
+}
 int mav1_decode(mav1 *a, const uint8_t *bytes, size_t n, mav1_picture *out) {
     (void)a; (void)bytes; (void)n; (void)out; abort();
 }
@@ -154,6 +161,25 @@ static void cutscene_signal(void) {
     cleanup(&d, &pool);
 }
 
+/* Where the end of the stream goes: with the last picture when its packet carried the end, else in an empty buffer after it.
+   A decoder that works ahead gives both from the same call. */
+static void end_mark(void) {
+    uint8_t packet[1] = {0}; uint64_t n; int eos;
+    ahead = 1;
+    for (int with_data = 0; with_data < 2; with_data++) {
+        cv_dec d; cv_pool pool; fixture(&d, &pool, 2); cv_dec *handle = &d;
+        virtual_ns = 80000000000ull;
+        CHECK(!cv_dec_submit(&n, &handle, packet, 1, 0, 0));
+        CHECK(!d.nheld && d.pcount == 2);
+        CHECK(!cv_dec_submit(&n, &handle, packet, with_data, 16666667, 1));
+        CHECK(consume(&d, &eos) == 0 && !eos);
+        consume(&d, &eos); CHECK(eos);
+        CHECK(d.pictures == 1u + (unsigned)with_data && !d.nheld && !d.eos_pending);
+        cleanup(&d, &pool);
+    }
+    ahead = 0;
+}
+
 int main(int argc, char **argv) {
     int enabled = argc < 2 || strcmp(argv[1], "off");
     setenv("OOT_MOVIE_SYNC", enabled ? "1" : "0", 1);
@@ -164,7 +190,7 @@ int main(int argc, char **argv) {
             simulate(120, 0, 1, buffers); simulate(30, 1, 1, buffers);
         }
     }
-    if (enabled) { ownership_and_reset(); cutscene_signal(); }
+    if (enabled) { ownership_and_reset(); cutscene_signal(); end_mark(); }
     printf("{\"status\":\"pass\",\"checks\":%u,\"sync\":%s}\n", checks, enabled ? "true" : "false");
     return 0;
 }

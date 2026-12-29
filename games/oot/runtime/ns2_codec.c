@@ -403,7 +403,10 @@ static Result cv_dec_submit(uint64_t *out, void *t, const void *data, uint64_t s
         while ((im = vpx_codec_get_frame(&d->vpx, &it))) { vpx_image_t *c = img_copy(im); if (c) got += cv_hold(d, c, ts); }
     }
     if(got&&d->opening_token&&!d->opening_ready){d->opening_ready=1;atomic_store(&opening_active,d->opening_token);}
-    if (eos) { opening_end(d);if (got) d->held_eos[d->nheld - 1] = 1; else d->eos_pending = 1; }
+    /* The end goes with the last picture only when it came with that picture's packet. After an empty end packet it goes in a
+       buffer of its own, also when a decoder that works ahead gives its last pictures only now: Ocarina of Time looks for the
+       end in the buffer after the last picture, and stayed on a black screen after a movie of one picture. */
+    if (eos) { opening_end(d); if (got && size) d->held_eos[d->nheld - 1] = 1; else d->eos_pending = 1; }
     *out = ++d->submits;
     drain(d);
     pthread_mutex_unlock(&d->mu);

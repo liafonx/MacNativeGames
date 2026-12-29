@@ -88,7 +88,11 @@ NVN(nvnTextureGetSwizzle, void, const NVNtexture *t, NVNtextureSwizzle *r, NVNte
 NVN(nvnTextureGetDepthStencilMode, NVNtextureDepthStencilMode, const NVNtexture *t) { (void)t; return NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH; }
 NVN(nvnTextureGetStride, ptrdiff_t, const NVNtexture *t) { return (ptrdiff_t)CTX(t)->d.stride; }
 NVN(nvnTextureGetTextureAddress, NVNtextureAddress, const NVNtexture *t) {
-    const tex_t *o=CTX(t);if(o->pool)mtl_pool_addressed(o->pool,o->pool->mem,o->pool->size);
+    const tex_t *o=CTX(t);
+    if(o->pool){
+        mtl_pool_addressed(o->pool,o->pool->mem,o->pool->size);
+        mtl_range_addressed(o->mem,(uint64_t)o->L.size);   // of a large pool only this picture's bytes (nvn_pool_parts.inc)
+    }
     return (NVNtextureAddress)(uintptr_t)o->mem;
 }
 NVN_NOPROTO(nvnTextureGetMemoryPool, const NVNmemoryPool *, const NVNtexture *t) { return (const NVNmemoryPool *)(const void *)CTX(t)->pool; }

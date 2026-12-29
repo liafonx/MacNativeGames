@@ -117,11 +117,15 @@ int main(void) {
     /* a scene running: not started */
     put64(evm, OOT_WARP_PENDING, 1); assert(oot_warp_request(lw) == 0 && frames(5) > 0 && oot_warp_status() == WARP_SCENE);
     put64(evm, OOT_WARP_PENDING, 0);
+    /* the game itself between two areas (no event, its next area reserved): not started, the game's own area kept */
+    snprintf(reserved_area, 80, "KokiriForest_Child"); nevents = 0;
+    assert(oot_warp_request(lw) == 0 && frames(5) > 0 && oot_warp_status() == WARP_SCENE && nevents == 0 && !strcmp(reserved_area, "KokiriForest_Child"));
+    reserved_area[0] = 0; assert(oot_warp_request(lw) == 0 && frames(400) > 0 && oot_warp_status() == WARP_DONE);
     /* not in the world yet (no GameData manager) */
     data_holder = 0; assert(oot_warp_request(lw) == 0 && frames(5) > 0 && oot_warp_status() == WARP_LOADING);
     /* not in the world: the page's age is unknown again */
     for (int i = 0; i < 2 * OOT_WARP_PEEK_FRAMES + 2; i++) { run(oot_warp_frame()); game_frame(); }
     assert(oot_warp_link_young() == -1);
-    puts("pass: warp state machine (same age, other age refused, age read, by position, refused, scene, loading)");
+    puts("pass: warp state machine (same age, other age refused, age read, by position, refused, scene, area change, loading)");
     return 0;
 }

@@ -3,7 +3,7 @@
    entry here and takes its offset from it.
    Tail: the rewriter's patch area after main, at T = (file_size + 15) & ~15; stubs fill it from the bottom (PL_T_*, from T) and the
    VR head look's branches sit at its top end (PL_TOP_*, bytes below the data page D = (file_size + 0x3fff) & ~0x3fff), and the
-   1024-byte veneer block right under them has its own table (text_padding_v143.h). Data page: D + PL_D_*. */
+   1040-byte veneer block right under them has its own table (text_padding_v143.h). Data page: D + PL_D_*. */
 #pragma once
 #include <stdint.h>
 #include "aspect_math.h"

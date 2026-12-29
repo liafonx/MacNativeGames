@@ -303,6 +303,9 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
 }
 NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) {
     pool_t *o = (pool_t *)p;
+#ifdef GAME_OOT
+    mtl_frame_settle();
+#endif
     totk_prompt_remove_pool(o->mem, (size_t)o->size);
     /* The same condition nvnMemoryPoolInitialize registered the pool under: an empty pool (size 0) was given no
        buffer and no dirty range, so its teardown is a no-op — a removal by address could otherwise hit a live
@@ -324,6 +327,9 @@ NVN(nvnMemoryPoolMap, void *, const NVNmemoryPool *p){const pool_t *v=(const voi
 #endif
  if(v->magic!=MAGIC('P','O','O','L'))return NULL;return (v->flags&NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)?NULL:v->mem;}
 NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappingRequest *r) {
+#ifdef GAME_OOT
+    mtl_frame_settle();
+#endif
     return (NVNboolean)totk_vpool_map((pool_t *)p, n, (const totk_mapping_request *)(const void *)r);
 }
 static _Atomic int g_pool_issue_once=-1,g_pool_issue_stats;
@@ -358,6 +364,12 @@ static void pool_mark_addressed(const pool_t *p) {
         atomic_store_explicit(&((pool_t*)p)->address_issued,1,memory_order_release);
     if(stats)atomic_fetch_add_explicit(&g_pool_issue_marks,1,memory_order_relaxed);
 }
+/* The address of an NVN buffer: of a large pool only these bytes enter the residency set (nvn_pool_parts.inc). */
+static void buffer_mark_addressed(const pool_t *p,int64_t off,uint64_t size) {
+    pool_mark_addressed(p);
+    uint64_t min=mtl_pool_part_min();
+    if(p&&min&&p->size>=min)mtl_range_addressed((const uint8_t *)p->mem+off,size);
+}
 /* A shader-code pool's own address (NVN_MEMORY_POOL_FLAGS_SHADER_CODE without VIRTUAL) is asked for to place programs:
    nvnProgramSetShaders takes code addresses. The GPU never reads that code (the shaders run translated, their constants
    are copied into host buffers), so it stays out of the raw pool table, which would make the pool resident and, on iOS,
@@ -370,7 +382,7 @@ NVN(nvnMemoryPoolGetBufferAddress, NVNbufferAddress, const NVNmemoryPool *p) {
     if((o->flags&(NVN_MEMORY_POOL_FLAGS_SHADER_CODE|NVN_MEMORY_POOL_FLAGS_VIRTUAL))==NVN_MEMORY_POOL_FLAGS_SHADER_CODE)mtl_pool_code_address(o->mem,o->size);
     else
 #endif
-    pool_mark_addressed(o);
+    { pool_mark_addressed(o);mtl_pool_addressed_whole(o->mem,o->size); }
     return (NVNbufferAddress)o->mem;
 }
 
@@ -390,14 +402,14 @@ NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *b,const NVNbufferBuilder *builde
   static int n;if(n++<8){LOG("[nvn] buffer of %llu bytes at offset %lld of a %llu-byte pool %p (mem %p, flags %#x): made as asked (the driver does not check)",(unsigned long long)v->size,(long long)v->off,(unsigned long long)v->pool->size,(void *)v->pool,(void *)v->pool->mem,v->pool->flags);guest_chain("oversized buffer");}
   totk_vpool_note_taken(v->pool);*(totk_buffer *)b=(totk_buffer){MAGIC('B','U','F',0),v->pool,v->off,v->size};return 1;}
 #endif
- if(!v->pool||v->pool->magic!=MAGIC('P','O','O','L')||v->off<0||(uint64_t)v->off>v->pool->size||v->size>v->pool->size-(uint64_t)v->off)return 0;pool_mark_addressed(v->pool);totk_vpool_note_taken(v->pool);*(totk_buffer *)b=(totk_buffer){MAGIC('B','U','F',0),v->pool,v->off,v->size};return 1;}
+ if(!v->pool||v->pool->magic!=MAGIC('P','O','O','L')||v->off<0||(uint64_t)v->off>v->pool->size||v->size>v->pool->size-(uint64_t)v->off)return 0;buffer_mark_addressed(v->pool,v->off,v->size);totk_vpool_note_taken(v->pool);*(totk_buffer *)b=(totk_buffer){MAGIC('B','U','F',0),v->pool,v->off,v->size};return 1;}
 NVN(nvnBufferFinalize, void, NVNbuffer *b){memset(b,0,sizeof(totk_buffer));}
 NVN(nvnBufferMap, void *, const NVNbuffer *b){const totk_buffer *v=(const void *)b;
 #ifdef GAME_BOTW
  if(!(v->pool&&v->pool->mem)){static int n;if(n++<12)LOG("【红】nvnBufferMap(%p) -> NULL: magic %#x pool %p offset %lld size %llu",(void *)b,v->magic,(void *)v->pool,(long long)v->off,(unsigned long long)v->size);}
 #endif
  return v->pool&&v->pool->mem?v->pool->mem+v->off:NULL;}
-NVN(nvnBufferGetAddress, NVNbufferAddress, const NVNbuffer *b){pool_mark_addressed(((const totk_buffer *)b)->pool);totk_vpool_note_taken(((const totk_buffer *)b)->pool);return (uintptr_t)h_nvnBufferMap(b);}
+NVN(nvnBufferGetAddress, NVNbufferAddress, const NVNbuffer *b){const totk_buffer *v=(const void *)b;buffer_mark_addressed(v->pool,v->off,v->size);totk_vpool_note_taken(v->pool);return (uintptr_t)h_nvnBufferMap(b);}
 NVN(nvnBufferGetMemoryPool, NVNmemoryPool *, const NVNbuffer *b){return (void *)((const totk_buffer *)b)->pool;}
 NVN(nvnBufferGetMemoryOffset, ptrdiff_t, const NVNbuffer *b){return ((const totk_buffer *)b)->off;}
 NVN(nvnBufferGetSize, size_t, const NVNbuffer *b){return ((const totk_buffer *)b)->size;}
@@ -549,8 +561,13 @@ static void log_layout(const tex_builder_t *b, const nvn_texlayout *L) {
             b->d.width, b->d.height, b->d.depth, b->d.levels, b->d.format, b->d.target, b->layout[0], b->layout[1], b->layout[2],
             b->layout[3], b->layout[4], b->layout[5], b->layout[6], b->layout[7], L->tileH, L->size);
 }
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+#include "oot_full_target.h"
+#else
+#define storage_desc(d) (*(d))
+#endif
 NVN(nvnTextureBuilderGetStorageSize, size_t, const NVNtextureBuilder *b) {
-    nvn_texlayout L; nvn_tex_layout(&((const tex_builder_t *)b)->d, &L);
+    nvn_texlayout L; nvn_texdesc asked = storage_desc(&((const tex_builder_t *)b)->d); nvn_tex_layout(&asked, &L);
     if (!L.bpb) LOG("【红】TextureBuilderGetStorageSize 未知格式 %#x", ((const tex_builder_t *)b)->d.format);
     log_layout((const tex_builder_t *)b, &L);
     { static int sizelog = -1; if (sizelog < 0) sizelog = getenv("DM_NVN_SIZELOG") != NULL;
@@ -561,7 +578,7 @@ NVN(nvnTextureBuilderGetStorageSize, size_t, const NVNtextureBuilder *b) {
     return L.size;
 }
 NVN(nvnTextureBuilderGetStorageAlignment, size_t, const NVNtextureBuilder *b) {
-    nvn_texlayout L; nvn_tex_layout(&((const tex_builder_t *)b)->d, &L); return L.align;
+    nvn_texlayout L; nvn_texdesc asked = storage_desc(&((const tex_builder_t *)b)->d); nvn_tex_layout(&asked, &L); return L.align;
 }
 #define TX(t) ((tex_t *)(t))
 #define CTX(t) ((const tex_t *)(t))
@@ -958,7 +975,11 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     totk_tl(TL_WAIT_IN, o->fence, o->fence == mtl_last_fence());
     { void qo_note(uint32_t, const void *, uint64_t, uint64_t); qo_note(15, s, o->fence, want); }
     if (sync_chain_left(1)) { char w[96]; snprintf(w, sizeof w, "SyncWait sync=%p fence=%llu newest=%d", (const void *)s, (unsigned long long)o->fence, o->fence == mtl_last_fence()); guest_chain(w); }
-    int ok = tok ? fence_wait_to(o->fence, want, timeout) : mtl_wait(want, timeout);
+    int ok = 0;
+#ifdef GAME_OOT
+    if (!tok && want > 1) ok = mtl_frame_wait(want, timeout);
+#endif
+    if (!ok) ok = tok ? fence_wait_to(o->fence, want, timeout) : mtl_wait(want, timeout);
     totk_tl(TL_WAIT_OUT, o->fence, ok);
     { void qo_note(uint32_t, const void *, uint64_t, uint64_t); qo_note(16, s, o->fence, (uint64_t)ok); }
     if (lg) { atomic_fetch_add(&g_sw_blocked[k], 1); atomic_fetch_add(&g_sw_ns[k], now_ns() - t0); }
@@ -2979,7 +3000,14 @@ NVN(nvnCommandBufferFenceSync, void, NVNcommandBuffer *c, NVNsync *s, NVNsyncCon
    always done before what follows (seedds/nxnative does the same). */
 /* Recorded into a command buffer and replayed in order on the single Metal queue (as nvnCommandBufferWaitEvent): nothing to do
    at the record but the queue trace */
-NVN(nvnCommandBufferWaitSync, void, NVNcommandBuffer *c, const NVNsync *s) { qtrace("cb-wait", c, (long)(uintptr_t)s, 0); }
+#ifdef GAME_OOT   // oot_async_queue.inc
+void mtl_aq_sync_recorded(void);
+int mtl_aq_holds_size(double cost, uint64_t frame);
+#else
+#define mtl_aq_sync_recorded() ((void)0)
+#define mtl_aq_holds_size(cost, frame) 0
+#endif
+NVN(nvnCommandBufferWaitSync, void, NVNcommandBuffer *c, const NVNsync *s) { mtl_aq_sync_recorded(); qtrace("cb-wait", c, (long)(uintptr_t)s, 0); }
 NVN(nvnQueueWaitSync, NVNboolean, NVNqueue *q, const NVNsync *s) { qtrace("queue-wait", q, (long)(uintptr_t)s, 0); qo_queue_wait_sync(q, (const sync_t *)s); return 1; }
 NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h) {
     NVN_BLOCKING(); qtrace("submit", q, n, 0);
@@ -3448,6 +3476,9 @@ extern int mtl_gpu_span(uint64_t f, uint64_t *t0, uint64_t *t1);
 #include "fps_overlay.h"   // hitch_info: every long frame on the corner panel (the graphics unit tests link without it: weak)
 extern void hitch_overlay_note(const hitch_info *h, uint64_t now_ns) __attribute__((weak));
 __attribute__((weak)) int dm_drs_level(void) { return -1; }   // runtime/tk2_drs.h: the dynamic resolution controller's current level id (frame table @drs_level)
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+extern double dm_step_ratio(void) __attribute__((weak));   // games/oot/runtime/oot_whole_steps.h
+#endif
 __attribute__((weak)) void dm_drs_gpu_note(double gpu_ms) { (void)gpu_ms; }   // game_patches_v143.c: the GPU time the game's dynamic resolution steers on (TOTK_FIXED_RES=0); elsewhere nothing
 __attribute__((weak)) void dm_longframe_note(const char *what) { LOG("[长帧] %s", what); }   // 缺省（图形单测）；宿主 diag.c 的强定义补上场景上下文并写 perf.txt | Default (graphics unit tests); the strong definition in the host's diag.c adds scene context and writes perf.txt
 extern void mtl_create_ns(uint64_t *lib_ns, uint64_t *pso_ns); extern uint64_t mtl_upload_bytes(void); extern void mtl_pkg_stats(uint64_t *uploads, uint64_t *reuploads);
@@ -3517,9 +3548,9 @@ static void tsummary(uint64_t frame) {
         { static uint64_t pun, puns; uint64_t un = 0, uns = 0; void mtl_upload_wait_stats(uint64_t *, uint64_t *); mtl_upload_wait_stats(&un, &uns);
           if (pf && frame > pf) LOG("[nvn] 上传槽等待 至帧 %llu：每帧 %.2f 次 / %.3f ms", frame, (double)(un - pun) / (double)(frame - pf), (double)(uns - puns) / 1e6 / (double)(frame - pf));
           pun = un; puns = uns; }
-        { static uint64_t pcc; uint64_t mtl_chunk_commits(void), cc = mtl_chunk_commits();
-          if (pf && frame > pf) LOG("[nvn] 分段提交 至帧 %llu：每帧额外 %.2f 段", frame, (double)(cc - pcc) / (double)(frame - pf));
-          pcc = cc; }
+        { static uint64_t pcc, pps; uint64_t mtl_chunk_commits(void), mtl_pass_splits(void), cc = mtl_chunk_commits(), ps = mtl_pass_splits();
+          if (pf && frame > pf) LOG("[nvn] 分段提交 至帧 %llu：每帧额外 %.2f 段（其中长通道切分 %.2f 次）", frame, (double)(cc - pcc) / (double)(frame - pf), (double)(ps - pps) / (double)(frame - pf));
+          pcc = cc; pps = ps; }
         if (synclog_env() && pf && frame > pf) { static uint64_t pc[2], pb[2], pn[2], pw[2]; double nf = (double)(frame - pf);
           for (int k = 0; k < 2; k++) { uint64_t c = atomic_load(&g_sw_calls[k]), b = atomic_load(&g_sw_blocked[k]), n = atomic_load(&g_sw_ns[k]), w = atomic_load(&g_sw_newest[k]);
             LOG("[nvn] CPU 等同步 至帧 %llu：%s 每帧 %.2f 次，其中真的等 %.2f 次 / %.3f ms，等的是最近一次提交 %.2f 次", frame, k ? "取图同步" : "栅栏同步", (c - pc[k]) / nf, (b - pb[k]) / nf, (n - pn[k]) / 1e6 / nf, (w - pw[k]) / nf);
@@ -3944,8 +3975,11 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     uint64_t f = g_frame, ps, dr; mtl_stats(&ps, &dr);
     trow(f, "@present_guest_ticks", o->interval);
     trow(f, "@present_effective_ticks", present_ticks(o));
-#ifdef GAME_TOTK2
-    if (frame_rec()) trow(f, "@drs_level", dm_drs_level());   // 0 = the first level below full size; -1 = not known (no level hook: TOTK_DRS_STEPS=0)
+#if defined(GAME_TOTK2) || defined(GAME_OOT)
+    if (frame_rec()) trow(f, "@drs_level", dm_drs_level());   // TOTK NS2: 0 = the first level below full size, -1 = not known (no level hook: TOTK_DRS_STEPS=0); Ocarina of Time: the 3D's size in percent, -1 = fixed
+#endif
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+    if (frame_rec() && dm_step_ratio) trow(f, "@step_ratio", dm_step_ratio());   // the game logic's step in 1/60 s
 #endif
 #if defined(GAME_SPLR) && !TARGET_OS_IPHONE
     if (g_tsv) {
@@ -4057,15 +4091,15 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     } else atomic_store(&g_nvn_ns, 0);
     g_acq_wait_ns = g_pq_wait_ns = 0;
     PSTEP(PS_STATS);
-#ifdef GAME_TOTK2   /* the frame's GPU cost: the busy time leaves out the idle between commits of a queued frame (nvn_mtl.m mtl_gpu_cost_ms) */
-    if (dm_drs_gpu_note) { double g = mtl_gpu_cost_ms_newest(NULL); if (g > 0) dm_drs_gpu_note(g); }
+#if GPU_COST_RECORDS   /* the frame's GPU cost: the busy time leaves out the idle between commits of a queued frame (nvn_mtl.m mtl_gpu_cost_ms) */
+    if (dm_drs_gpu_note) { uint64_t n = 0; double g = mtl_gpu_cost_ms_newest(&n); if (g > 0 && !mtl_aq_holds_size(g, n)) dm_drs_gpu_note(g); }   // not a cost that a smaller picture cannot lower, or that the second queue lowers first
 #else
     if (dm_drs_gpu_note) { double g = mtl_gpu_busy_ms_newest(NULL); if (g > 0) dm_drs_gpu_note(g); }   // the newest finished frame: the 8-frame-late read below lags too much to steer on
 #endif
     if (f >= 8) { double g = mtl_gpu_ms(f - 8); if (g >= 0) { tpush(3, g);
             if (dm_drop_active && dm_drop_active() == 1) { double gb = g; uint64_t a0, a1; if (mtl_gpu_span(f - 8, &a0, &a1) && a1 > a0 && (a1 - a0) / 1e6 < gb) gb = (a1 - a0) / 1e6; if (gb > 0) dm_drop_gpu(f - 8, gb); }   // busy time: buffers overlap (mtl_gpu_busy_ms_newest)
             trow(f - 8, "@gpu_ms", g); g_hr[g_hn++ % HRN] = g;
-#ifdef GAME_TOTK2
+#if GPU_COST_RECORDS
             if (frame_rec()) { double c = mtl_gpu_cost_ms(f - 8); if (c > 0) trow(f - 8, "@gpu_cost_ms", c); }   // the dynamic resolution steers on this (on the busy time where it is not known)
 #endif
             }   // GPU 时间滞后 8 帧取（已完成） | GPU time is taken 8 frames late (already completed)

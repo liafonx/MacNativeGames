@@ -15,7 +15,7 @@
  * behaviour (that source waits for its draw). */
 #define MESH_BATCH_CAP 256
 #define MESH_BATCH_UPD_CAP 1024   // inline updates a look-ahead window may pass (mb3: 477 windows a game ended at 128 before reaching the mesh draws behind them)
-typedef struct {uint64_t source,grid,stamp,hostwrite;const void *applied;uint64_t next_grid;const void *next_applied;uint32_t cnt,first,next_cnt,next_first;uint8_t cpu;} mesh_batch_entry;
+typedef struct {uint64_t source,grid,stamp,hostwrite;const void *applied;uint64_t next_grid;const void *next_applied;uint32_t cnt,first,next_cnt,next_first;uint8_t cpu,raw;} mesh_batch_entry;   // raw: grid is the game's own record (count, first), no copy (oot_mesh_draw.inc)
 static mesh_batch_entry g_mb[MESH_BATCH_CAP];static unsigned g_mb_n;
 static uint64_t g_mb_arena,g_mb_pool,g_mb_runs,g_mb_jobs,g_mb_hits,g_mb_splits,g_mb_invalid,g_mb_fallback;
 static uint64_t g_mb_cpu,g_mb_promoted,g_mb_kept_upd,g_mb_partial,g_mb_second,g_mb_updfull;   // pre-applied updates: jobs filled on the CPU, entries switched / kept at the update's replay, sources left to their draw
@@ -193,6 +193,11 @@ static int mesh_batch_memo_hit(void) {
     }
     return 1;
 }
+#ifdef NVN_MESH_DRAW
+static int mw_wanted(void);
+#else
+static int mw_wanted(void){return 0;}
+#endif
 static void mesh_batch_prepare(uint64_t current) {
     if(!current&&mesh_batch_memo_hit()){g_mb_memo_skips++;return;}
     g_mb_memo.ok=0;
@@ -221,9 +226,11 @@ static void mesh_batch_prepare(uint64_t current) {
         g_mb_memo.sub=g_sub_serial;g_mb_memo.sig=mesh_batch_sig();g_mb_memo.now=nvn_dirty_now();g_mb_memo.hostwrite=atomic_load_explicit(&g_pool_input_hostwrite,memory_order_acquire);g_mb_memo.nsrc=nms;}}while(0)
     if(!n){MB_MEMO_KEEP();return;}mesh_batch_pipeline();
     if(g_mb_n+n>MESH_BATCH_CAP){g_mb_n=0;g_mb_resets++;memo=0;if(!current)return;n=1;sources[0]=current;fill[0]=(mb_fill){0};}
-    if(g_enc){int had=0;for(unsigned j=0;j<g_mb_n&&!had;j++)had=g_mb[j].source==current;if(had)g_mb_split_inval++;else g_mb_split_miss++;g_mb_splits++;
+    const int raw=mw_wanted();   // the compute work of a mesh draw reads the game's record itself: nothing to encode here, so an open pass goes on
+    if(g_enc&&!raw){int had=0;for(unsigned j=0;j<g_mb_n&&!had;j++)had=g_mb[j].source==current;if(had)g_mb_split_inval++;else g_mb_split_miss++;g_mb_splits++;
         PD("Z %llu mesh-batch split src=%#llx %s table=%u prev-window: pass=%llu end=%d (0 stream 3 op 7 none) this-window: end=%d new=%u",g_stat_pass,(unsigned long long)current,had?"invalidated":"never-collected",g_mb_n,(unsigned long long)prev_pass,prev_why,g_mb_last_why,n);
-        rp_end();}blit_close();
+        rp_end();}
+    if(!raw)blit_close();
     typedef struct {uint64_t source,output;} job;
     unsigned padded=(n+63u)&~63u;id<MTLBuffer> buffer;size_t at=arena_alloc((size_t)padded*sizeof(job)+(size_t)n*16,&buffer);
     job *jobs=(job *)((uint8_t *)buffer.contents+at);memset(jobs,0,(size_t)padded*sizeof(job));uint64_t out=buffer.gpuAddress+at+(uint64_t)padded*sizeof(job);unsigned issued=0,gpu_jobs=0;
@@ -242,6 +249,7 @@ static void mesh_batch_prepare(uint64_t current) {
         upd_guard(address,address+8);
         void *source;uint64_t offset,gpu;if(!mtl_gpu_addr(address,8,&source,&offset,&gpu)){memo=0;continue;}
         gpu_read_input(address,8,"mesh-batch-src",'m');   // OOT_RACE_CHECK / OOT_GPU_READ_FENCE: the batch kernel reads the source on the GPU
+        if(raw){mesh_batch_span(address);if(slot==g_mb_n)g_mb_n++;g_mb[slot]=(mesh_batch_entry){.source=address,.grid=gpu,.raw=1,.stamp=stamp,.hostwrite=hostwrite};issued++;continue;}
         jobs[k]=(job){gpu,out+(uint64_t)k*16};
         mesh_batch_span(address);if(slot==g_mb_n)g_mb_n++;g_mb[slot]=(mesh_batch_entry){.source=address,.grid=jobs[k].output,.stamp=stamp,.hostwrite=hostwrite};issued++;gpu_jobs++;
     }
@@ -273,6 +281,7 @@ static void mesh_batch_verify(const mesh_batch_entry *e,uint64_t first) {
     }MDIE("mesh batch verification lost snapshot arena");
 }
 static uint64_t mesh_batch_bound(mesh_batch_entry *e,uint64_t *first) {
+    if(e->raw){*first=e->grid+4;return e->grid;}
     uint64_t grid=e->grid,source=e->source;*first=grid+12;
     if(g_mb_negative==2){void *b;uint64_t off,gpu;if(mtl_gpu_addr(source,8,&b,&off,&gpu))*first=gpu+4;}
     mesh_batch_verify(e,*first);return grid;

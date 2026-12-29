@@ -21,6 +21,7 @@
 #if defined(GAME_OOT) && !TARGET_OS_IPHONE
 #include "oot_stub_area.h"   /* where this runtime's own code goes (not the text padding: code mods use it) */
 #include "oot_timestep.h"
+#include "oot_whole_steps.h"
 #include "oot_gohma.h"      /* Gohma's fight held at 60 fps (#2434) */
 #else
 /* Other NS2 titles retain their native time-step policy. */
@@ -392,19 +393,23 @@ static float oot_internal_scale(int h) {
     return oot_scale_base;
 }
 int runtime_oot_internal_res(void) { return oot_internal_h; }
+static _Atomic int oot_drs_on, oot_drs_again, oot_drs_percent; static _Atomic unsigned oot_drs_w, oot_drs_h;   /* the screen-size entry's 3D size (below) */
+static pthread_mutex_t oot_drs_mu = PTHREAD_MUTEX_INITIALIZER;   /* held where a size that follows the GPU time is written, and to turn that off: none is written after a picked one */
+static void oot_drs_stop(void) { pthread_mutex_lock(&oot_drs_mu); atomic_store(&oot_drs_on, 0); pthread_mutex_unlock(&oot_drs_mu); }
 /* Any render scale, applied at once (also "flag oot_scale <scale * 10000>", to measure which scale gives which size). */
-static void oot_scale_write(float s) {
+static void oot_scale_store(float s) {
     uint32_t bits; memcpy(&bits, &s, sizeof bits); atomic_store(oot_scale_cell, bits);
     if (oot_scale_apply_cell) atomic_store(oot_scale_apply_cell, 1);   /* the game's frame code applies it (patch_oot_scale_live) */
-    fprintf(stderr, "[oot] render scale %g\n", s);
 }
+static void oot_scale_write(float s) { oot_scale_store(s); fprintf(stderr, "[oot] render scale %g\n", s); }
 void runtime_oot_scale_set(float s) {   /* before the patch: the scale it starts with */
     if (!(s > 0 && s <= 1)) return;
+    oot_drs_stop();
     oot_scale_listed = s;
     if (oot_scale_cell) oot_scale_write(s);
 }
 void runtime_oot_internal_res_set(int h) {
-    oot_internal_h = h; oot_scale_listed = 0;
+    oot_internal_h = h; oot_scale_listed = 0; oot_drs_stop();
     if (!oot_scale_cell) return;
     fprintf(stderr, "[oot] internal resolution setting %d\n", h);
     oot_scale_write(oot_internal_scale(h));
@@ -449,16 +454,84 @@ static void oot_canvas_relayout(void) {
     if (atomic_exchange(&oot_flip_busy, 1)) { atomic_store(&oot_flip_again, 1); return; }
     pthread_t t; if (pthread_create(&t, NULL, oot_canvas_flip, NULL)) atomic_store(&oot_flip_busy, 0); else pthread_detach(t);
 }
+/* 12, "Screen size": the canvas is the largest 16:9 size of the main display's native mode, 16k x 9k with k a multiple of 8
+   (3456x1944 on a 3456x2234 panel; Tears of the Kingdom NS2's rule, games/totk/runtime/tk2_canvas.h), at most the window
+   textures' 3840x2160. Its 3D has the same size while the GPU has the time; where a frame would take longer than the frame
+   lock gives it (60 fps's time without a lock), the 3D gets smaller, down to 80 % of the canvas's width and height
+   (oot_drs.h), and MetalFX fills the canvas. OOT_DRS_MIN=<80..100>: the smallest size in percent, 100: always the canvas's.
+   TOTK_DRS_TARGET_MS=<5..100>: another time for a frame. */
+#include "native_screen.h"
+#include "oot_drs.h"
+enum { OOT_CANVAS_SCREEN_NATIVE = 12 };
+static unsigned oot_screen_k;
+static void oot_screen_decide(void) {
+    unsigned pw, ph, k; native_screen_pixels(&pw, &ph);
+    k = (pw / 16 < ph / 9 ? pw / 16 : ph / 9) & ~7u;
+    oot_screen_k = k < 80 ? 80 : k > 240 ? 240 : k;
+    fprintf(stderr, "[oot] screen size: main display %ux%u (native mode) -> %ux%u\n", pw, ph, 16 * oot_screen_k, 9 * oot_screen_k);
+}
+void runtime_oot_screen_canvas(unsigned *w, unsigned *h) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, oot_screen_decide);
+    *w = 16 * oot_screen_k; *h = 9 * oot_screen_k;
+}
+static double oot_drs_env(const char *name, double least, double most, double other) {
+    const char *e = getenv(name); double v = e && *e ? atof(e) : other;
+    if (v >= least && v <= most) return v;
+    fprintf(stderr, "[oot] %s=%s ignored (%g to %g)\n", name, e ? e : "", least, most);
+    return other;
+}
+static double oot_drs_target_ms(void) {
+    extern int nvn_fps_lock(void);
+    static double set = -1;
+    if (set < 0) set = getenv("TOTK_DRS_TARGET_MS") ? oot_drs_env("TOTK_DRS_TARGET_MS", 5, 100, 0) : 0;
+    int lock = nvn_fps_lock();
+    return set > 0 ? set : 1000.0 / (lock > 0 ? lock : 60);
+}
+int dm_drs_level(void);   /* the frame table's @drs_level: the 3D's size in percent of the canvas; -1: it does not follow the GPU time */
+int dm_drs_level(void) { return atomic_load(&oot_drs_on) ? atomic_load(&oot_drs_percent) : -1; }
+void dm_drs_gpu_note(double gpu_ms);
+void dm_drs_gpu_note(double gpu_ms) {   /* hle_nvn.c, every present, on the present thread: the newest finished frame's GPU cost */
+    static OotDrs d;
+    if (!atomic_load(&oot_drs_on) || !oot_scale_cell || atomic_load(&oot_flip_busy)) return;
+    int least = atomic_exchange(&oot_drs_again, 0);
+    if (least) oot_drs_begin(&d, least);
+    int size = oot_drs_frame(&d, gpu_ms, oot_drs_target_ms());
+    if (!size) return;
+    pthread_mutex_lock(&oot_drs_mu);
+    if (atomic_load(&oot_drs_on)) { atomic_store(&oot_drs_percent, 100 * size / OOT_DRS_FULL); oot_scale_store((float)size / OOT_DRS_FULL); }
+    pthread_mutex_unlock(&oot_drs_mu);
+}
+static void oot_drs_start(void) {   /* after runtime_oot_scale_set, which turns it off */
+    static int least; if (!least) least = ((int)oot_drs_env("OOT_DRS_MIN", 80, 100, 80) * OOT_DRS_FULL + 99) / 100;
+    fprintf(stderr, "[oot] the 3D has %d%s %% of the canvas's size\n", 100 * least / OOT_DRS_FULL, least < OOT_DRS_FULL ? " to 100" : "");
+    if (least >= OOT_DRS_FULL) return;
+    atomic_store(&oot_drs_percent, 100); atomic_store(&oot_drs_again, least); atomic_store(&oot_drs_on, 1);
+}
+/* The game makes its render targets anew in every frame, in a pool, one after the other: a smaller 3D moves nearly all of
+   them to other addresses, and the heaps that hold the targets of the port (nvn_stor_alias.h) then grow until the Mac has
+   no memory left. So a target of a smaller 3D takes the room of the same target at 100 % (hle_nvn.c, where the game asks
+   for a texture's storage size), and every target keeps its address at every size. */
+int runtime_oot_full_target(uint32_t *w, uint32_t *h);
+int runtime_oot_full_target(uint32_t *w, uint32_t *h) {
+    unsigned cw = atomic_load(&oot_drs_w), ch = atomic_load(&oot_drs_h), fw, fh;
+    if (!cw || !oot_drs_full_size(cw, ch, *w, *h, &fw, &fh)) return 0;
+    *w = fw; *h = fh;
+    return 1;
+}
 void runtime_oot_canvas_set(int index, int live) {
-    static const struct { unsigned w, h; float scale; } list[] = {{1280,720,0.6667f},{1280,720,1},{1920,1080,0.6667f},{1920,1080,1},{2560,1440,0.75f},{2560,1440,1},{3840,2160,0.6667f},{3840,2160,1},{1280,720,0.6667f},{0,0,0}};
-    if (index < 0 || index >= (int)(sizeof list / sizeof *list)) return;
+    static const struct { unsigned w, h; float scale; } list[] = {{1280,720,0.6667f},{1280,720,1},{1920,1080,0.6667f},{1920,1080,1},{2560,1440,0.75f},{2560,1440,1},{3840,2160,0.6667f},{3840,2160,1},{1280,720,0.6667f},{0,0,0},{0,0,0},{0,0,0},{0,0,1}};
+    const int screen = index == OOT_CANVAS_SCREEN_NATIVE;
+    if (!screen && (index < 0 || index >= (int)(sizeof list / sizeof *list))) return;
     if (atomic_load(&oot_vr_canvas)) { fprintf(stderr, "[oot] resolution %d kept for flat play: VR's size holds the canvas\n", index); return; }
     extern void dm_gfx_set_flag(const char *name, int value);
-    uint64_t size = (uint64_t)list[index].h << 32 | list[index].w;
+    unsigned w, h; if (screen) runtime_oot_screen_canvas(&w, &h); else { w = list[index].w; h = list[index].h; }
+    uint64_t size = (uint64_t)h << 32 | w;
     if (oot_output_cell) atomic_store(oot_output_cell, size); else oot_output_pending = size;
     if (list[index].scale > 0) runtime_oot_scale_set(list[index].scale); else runtime_oot_internal_res_set(0);   /* 9: patch_oot_fixed_res's scale */
+    atomic_store(&oot_drs_h, screen ? h : 0); atomic_store(&oot_drs_w, screen ? w : 0);
+    if (screen) oot_drs_start();
     dm_gfx_set_flag("mfx_upscale", 0); dm_gfx_set_flag("mfx_output", 0);   /* no second upscale after the canvas */
-    fprintf(stderr, "[oot] resolution %d: canvas %ux%u, 3D scale %g\n", index, list[index].w, list[index].h, (double)list[index].scale);
+    fprintf(stderr, "[oot] resolution %d: canvas %ux%u, 3D scale %g\n", index, w, h, (double)list[index].scale);
     if (live) oot_canvas_relayout();
 }
 /* VR: the canvas is the size picked in the VR page, the headset's shape (about 1.1:1, as TotK's eye pictures; user 2026-11-23:
@@ -623,6 +696,7 @@ static void patch_oot_aspect(Module *m) {
 }
 #include "oot_vr.h"   /* zeldaVR (TOTK_VR_CONTROL only): the head turns the gameplay view; uses oot_aspect_cell */
 #include "oot_prompt_cache.h"
+#include "oot_texture_heap.h"
 #include "oot_model_swap.h"   /* 模型选择 without the − menu: OoT Character Select's swap run from the frame step (Mac, OOT_MODEL_SWAP=0 off) */
 #endif
 #if defined(GAME_OOT) && TARGET_OS_IPHONE
@@ -748,6 +822,8 @@ void runtime_game_patches(Module *m) {
     patch_pokopia_display(m);
 #elif defined(GAME_OOT) && !TARGET_OS_IPHONE
     patch_oot_timestep(m);
+    patch_oot_whole_steps(m);
+    patch_oot_physics_steps(m);
     oot_gohma_install(m);
     patch_oot_fixed_res(m);
     patch_oot_aspect(m);
@@ -757,6 +833,7 @@ void runtime_game_patches(Module *m) {
     oot_note_wait_install(m);
     patch_oot_window_textures(m);
     patch_oot_render_target_pool(m);
+    oot_texture_heap_install(m);
     if (getenv("TOTK_EXPORT_IOS")) export_oot_fixed_res_ios(m);   /* only when exporting for the phone */
 #elif defined(GAME_OOT)
     oot_ios_fixed_res(m);

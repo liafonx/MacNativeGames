@@ -29,6 +29,7 @@ enum {
     RS_INDEXED_INDIRECT,   /* u[0] primitive, u[1] index type, u[2] index buffer, u[3] its length, u[4] the indirect record */
     RS_INDIRECT,           /* u[0] primitive, u[1] the indirect record (non-indexed) */
     RS_MESH_TIMESTAMP,     /* bounded diagnostics: heap, entry, render stages */
+    RS_PASS_WORK,          /* oot_mesh_draw.inc: compute work in front of the next pass, complete when A has replayed the pass: u[0] its record, u[1] command buffer, u[2] the pass's start-barrier mode */
 };
 /* B waits (wfe) this long on an empty queue before sleeping on the semaphore. During a replay A never pauses for that long,
    so B sleeps in the frame gap and wakes (~30 us) at the next submission. The waits are wfe / sev, not a hot spin: with a
@@ -92,6 +93,9 @@ static inline uint64_t rs_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_
 static void rs_apply(id<MTL4RenderCommandEncoder> *enc, id<MTL4ArgumentTable> *vt, id<MTL4ArgumentTable> *ft, const nvn_encode_packet *p) {
     const uint64_t *u = p->u; id<MTL4RenderCommandEncoder> e = *enc;
     if (g_rs_probe_negative && (p->op == RS_DRAW || p->op == RS_INSTANCED || p->op == RS_INDEXED || p->op == RS_INDEXED_INDIRECT || p->op == RS_INDIRECT)) return;
+#ifdef NVN_MESH_DRAW
+    if (p->op == RS_PASS_WORK) { if (e) MDIE("render stream: compute work inside a pass"); mw_work(u); return; }
+#endif
     if (p->op != RS_BEGIN && !e) MDIE("render stream packet %llu without an encoder", (unsigned long long)p->op);
     switch (p->op) {
         case RS_BEGIN: {
@@ -110,7 +114,8 @@ static void rs_apply(id<MTL4RenderCommandEncoder> *enc, id<MTL4ArgumentTable> *v
             *enc = e; atomic_fetch_add_explicit(&g_rs_b_passes, 1, memory_order_relaxed);
             break; }
         case RS_END:
-            if (u[0] == 3) [e barrierAfterStages:MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment beforeQueueStages:MTLStageFragment | MTLStageDispatch | MTLStageBlit visibilityOptions:(MTL4VisibilityOptions)u[1]]; /* OOT: native draw dependencies; same policy as the direct encoder. */
+            if (u[0] == 4) [e barrierAfterStages:MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment beforeQueueStages:MTLStageFragment visibilityOptions:(MTL4VisibilityOptions)u[1]]; /* OOT: as 3; later compute and copy encoders wait by their own start barrier, the compute work of mesh draws does not wait for pixels (oot_mesh_draw.inc) */
+            else if (u[0] == 3) [e barrierAfterStages:MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment beforeQueueStages:MTLStageFragment | MTLStageDispatch | MTLStageBlit visibilityOptions:(MTL4VisibilityOptions)u[1]]; /* OOT: native draw dependencies; same policy as the direct encoder. */
             else if (u[0] == 2) [e barrierAfterStages:MTLStageVertex | MTLStageFragment beforeQueueStages:MTLStageFragment | MTLStageBlit | MTLStageDispatch visibilityOptions:(MTL4VisibilityOptions)u[1]];   /* TOTK_BARRIER_NARROW: later vertex stages do not wait */
             else if (u[0]) [e barrierAfterStages:MTLStageAll beforeQueueStages:MTLStageAll visibilityOptions:(MTL4VisibilityOptions)u[1]];
             [e endEncoding]; *enc = nil; break;
@@ -182,6 +187,9 @@ static inline void rs_publish(void) {
 static void rs_put(nvn_encode_packet p, int publish) {
     if (!nvn_encode_fifo_push(&g_rs_fifo, &p)) {   /* ring full: B is behind; wait for it (counted: this is A time lost to B) */
         uint64_t t0 = rs_now(); g_rs_full_waits++;
+#ifdef NVN_MESH_DRAW
+        mw_ring_full();
+#endif
         do { rs_publish(); __builtin_arm_wfe(); } while (!nvn_encode_fifo_push(&g_rs_fifo, &p));
         g_rs_full_ns += rs_now() - t0;
     }
@@ -199,10 +207,16 @@ static void rs_sync(void) {
     if (!g_rs_created) return;
     if (g_rs_active) MDIE("render stream: sync inside a streamed pass");
     rs_publish();
-    uint64_t t0 = rs_now(), produced = g_rs_fifo.produced;
-    while (atomic_load_explicit(&g_rs_fifo.consumed, memory_order_acquire) != produced) {
+    uint64_t t0 = rs_now(), produced = g_rs_fifo.produced, done;
+    nvn_encode_wait wait = {.looked = t0}; int said = 0;
+    while ((done = atomic_load_explicit(&g_rs_fifo.consumed, memory_order_acquire)) != produced) {
         __builtin_arm_wfe();
-        if ((rs_now() - t0) > 2000000000ull) MDIE("render stream: the encode stage did not drain in 2 s");
+        uint64_t still = nvn_encode_wait_look(&wait, done, rs_now());
+        if (still < NVN_ENCODE_SLOW_NS) continue;
+        uint64_t op = nvn_encode_fifo_at(&g_rs_fifo, done);
+        const char *at = op == RS_BEGIN ? "opening a pass" : op == RS_END ? "closing a pass" : "inside a pass";
+        if (!said++) MLOG("[nvn] 编码线程 2 s 没有处理完一个包，继续等 | the encode stage has been %s (packet %llu) for 2 s; waiting", at, (unsigned long long)op);
+        if (still > NVN_ENCODE_STUCK_NS) MDIE("render stream: the encode stage has been %s (packet %llu) for 30 s", at, (unsigned long long)op);
     }
     uint64_t dt = rs_now() - t0; g_rs_syncs++; g_rs_sync_ns += dt; if (dt > g_rs_sync_max_ns) g_rs_sync_max_ns = dt;
     if (totk_tl_on()) totk_tl(TL_RS_JOIN, dt, g_rs_syncs);
@@ -242,6 +256,9 @@ static int rs_using(id e) {
 }
 static void rs_pass_end(id e, int bar_end, uint64_t vis) {
     if (!rs_using(e)) MDIE("render stream: ending a pass it does not own");
+#ifdef NVN_MESH_DRAW
+    mw_close();
+#endif
     rs_put((nvn_encode_packet){.op = RS_END, .u = {(uint64_t)bar_end, vis}}, 1);
     g_rs_active = 0;
 }

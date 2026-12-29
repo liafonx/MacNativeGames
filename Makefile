@@ -22,6 +22,8 @@ C_TESTS = \
 	totk_patch_layout \
 	totk_ui_heap \
 	drs_levels \
+	gmem_pages \
+	fs_path \
 	feedback_settings \
 	haptics_synth \
 	controller_map \
@@ -32,6 +34,11 @@ C_TESTS = \
 	bow_state \
 	botw_fog \
 	oot_bow_state \
+	oot_async_queue \
+	oot_deswizzle_rows \
+	oot_drs \
+	oot_frame_wait \
+	oot_texture_heap \
 	trigger_ready \
 	link_moves \
 	screenshot \
@@ -49,6 +56,7 @@ C_TEST_EXTRA_dm_save_override = games/totk/runtime/fs_host.c games/totk/runtime/
 C_TEST_SRC_screenshot_botw = tests/test_screenshot.c
 C_TEST_EXTRA_screenshot_botw = -DGAME_BOTW190
 C_TEST_SRC_agent_slot_limit_oot = tests/test_agent_slot_limit.c
+C_TEST_EXTRA_oot_deswizzle_rows = -DGAME_OOT=1 shared/third_party/d2r_gfx/gfx/nvn/nvn_tex.c shared/third_party/d2r_gfx/gfx/tex/nvn_deswizzle.c
 C_TEST_EXTRA_agent_slot_limit_oot = -DAGENT_SLOT_LIMIT_H_PATH='"../games/oot/runtime/agent_slot_limit.h"'
 
 .PHONY: check check-c

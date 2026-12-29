@@ -21,7 +21,7 @@ FUNCTION = re.compile(r'^(?:static\s+|inline\s+)*[A-Za-z_][\w<>\s\*]*?\b(\w+)\s*
 COUNTED_MAKERS = {'mtl_counted_library', 'mtl_counted_render', 'mtl_counted_compute'}
 # par4_make (nvn_pso4_build.h, the Metal 4 pipeline archive, 2026-11-17): the pipeline pso_new / cs_new_ are making, taken
 # from the archive or compiled by the period's compiler; reached only from those two, so it is counted with them
-GAME_PATHS = {'lib_from_file', 'totk_msl_library', 'msl_library_with', 'pso_new', 'cs_new_', 'mtk_build', 'par4_make'}
+GAME_PATHS = {'lib_from_file', 'totk_msl_library', 'msl_library_with', 'pso_new', 'cs_new_keyed', 'mtk_build', 'par4_make'}
 # par4_capture_chunk_n: a period of the archive whose file could not be written is compiled again in halves, and one
 # dropped after a compiler service death is compiled again whole, on the archive's own queue (par4_write -> par4_resplit /
 # par4_recapture); the frame that first made each of those pipelines counted it
@@ -75,6 +75,8 @@ class StatsComplete(unittest.TestCase):
         self.assertIn('g_bp_lib_n++; atomic_fetch_add_explicit(&g_bp_lib_ns', mtl)    # shader_get
         self.assertGreaterEqual(mtl.count('g_bp_pso_n++; atomic_fetch_add_explicit(&g_bp_pso_ns'), 2)   # pso_get, the dispatch
         self.assertIn('g_bp_pso_n++;atomic_fetch_add_explicit(&g_bp_pso_ns', (GFX / 'nvn_mesh_tasks.inc').read_text())   # mtk_pso
+
+        self.assertEqual((GFX / 'oot_mesh_draw.inc').read_text().count('atomic_fetch_add_explicit(&g_bp_pso_ns'), 2)   # mw_kernel, mw_pso
 
     def test_the_scan_sees_the_known_calls(self):
         found = {(name, function) for name, _, function in calls()}

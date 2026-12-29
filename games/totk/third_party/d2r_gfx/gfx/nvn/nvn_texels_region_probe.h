@@ -1,4 +1,9 @@
 /* Production ReadTexels/WriteTexels roundtrip, including the guest pool and Metal mirror. */
+#if defined(GAME_BOTW) || defined(GAME_FEFW) || defined(GAME_CP77) || defined(GAME_ARK)   /* no texels_write_region / texels_write_inplace: Breath of the Wild, and games with their own nvn_mtl.m */
+#define TEXELS_PROBE_REGION 0
+#else
+#define TEXELS_PROBE_REGION 1
+#endif
 int mtl_probe_texels_region(void) {
     mtl_init();int checked=0;
     const int formats[]={0x25,0x19,0x1d,0x22,0x3a,0x3b,0x3c,0x41,0x48,0x79};
@@ -64,7 +69,7 @@ int mtl_probe_texels_region(void) {
             for(size_t j=0;j<hb;j++)for(size_t i=0;i<wb;i++)expected[base+nvn_bl_offset_order(r.xoffset/bw*bpb+i,r.yoffset/bh+j,is3d?r.zoffset+k:0,rb,rs,th,td,t.d.gob_switch2)]=src[k*img+j*row+i];
         }
         nvn_dirty_protect(mem,size);uint64_t stamp=nvn_dirty_now();mtl_write_texels(&t,lv,0,&r,src,row,img);
-#if !defined(GAME_BOTW)
+#if TEXELS_PROBE_REGION
         int gpu_write=c!=13&&!atomic_load(&g_wt_region);   /* texels_write_region takes the write first, on the CPU */
 #else
         int gpu_write=c!=13;
@@ -128,7 +133,7 @@ int mtl_probe_texels_region(void) {
    pool and in that copy, the next use re-uploads nothing, and a later write elsewhere in the texture still re-uploads. */
 int mtl_probe_texels_inplace(void) {
     mtl_init();int checked=0;
-#if !defined(GAME_BOTW)
+#if TEXELS_PROBE_REGION
     const int formats[]={0x25,0x49};
     for(int c=0;c<2;c++){@autoreleasepool{
         tex_t t={0};t.serial=0xffffd100u+c;

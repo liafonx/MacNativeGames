@@ -64,7 +64,11 @@ __attribute__((unused)) static int warm_saver_word(const char *word) {
    render pipelines, so every start built the same ones again. At about 110 KB a pipeline (ALL 12.06 GiB against
    TITLE_KINDS 9.06 GiB for about 27,000) the town's set is about 50 MB. The newest WARM_PLAYED_MAX rows are kept. */
 #define WARM_PLAYED_FILE "pso_played.tsv"
+#ifdef GAME_OOT
+#define WARM_PLAYED_MAX 4000   /* a place draws 650 pipelines (the median of 99): it lacks 30 of them with 4,000 kept, 76 with 3,000 */
+#else
 #define WARM_PLAYED_MAX 3000
+#endif
 /* A row the played list takes: render (R), border (B), tile-read (T) and compute (C) rows; not the shader-library (S)
    rows, which the archive's pipelines do not need. */
 __attribute__((unused)) static BOOL warm_played_kind(const char *line) {
@@ -91,6 +95,17 @@ __attribute__((unused)) static NSArray<NSString *> *warm_played_rows(NSString *p
         [again writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
     return out;
+}
+
+/* `rows` (this device's) and after them the App's play list (the file `path`: what most places of the game draw), each row
+   once, up to `max`: a place seen for the first time finds most of its pipelines made. */
+#define WARM_PLAY_FILE "pso_play.tsv"
+__attribute__((unused)) static NSArray<NSString *> *warm_play_fill(NSArray<NSString *> *rows, NSString *path, NSUInteger max) {
+    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    NSMutableOrderedSet<NSString *> *all = [NSMutableOrderedSet orderedSetWithArray:rows];
+    for (NSString *line in [text componentsSeparatedByString:@"\n"])
+        if (all.count < max && warm_played_kind(line.UTF8String)) [all addObject:line];
+    return all.array;
 }
 
 /* The compute (C), mesh (M) and tile-read (T) rows of `lists`, each once, in list order (TITLE_KINDS keeps them). */

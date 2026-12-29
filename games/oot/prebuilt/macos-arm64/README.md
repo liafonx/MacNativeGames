@@ -39,6 +39,16 @@ comparisons and returned 144 byte-identical replies on matching inputs. `tests/t
 both depth exports against independent block contents for 128/64, 32/32, 128/64 without primitive outputs, and 64/128.
 These are translator checks; they do not replace a Forest Temple gameplay check.
 
+Chain `oot-native-v30-voteu-lmem` adds mesh dispatches in blocks of 1,024 groups and an inline 64-bit multiply (v29), writes `VOTEU` to a uniform predicate (patch `0034`), and gives compute, task and mesh shaders the local memory the game names. The program embeds .NET 10.0.3.
+
+Chain `oot-native-v31-raw-base` looks up the memory pool of a guest pointer once instead of searching the range table at every read behind it (`RawBase.cs`, `nvn_gmem_pages.h`). `games/oot/tests/raw_base.py` checks the text and compares both forms on the GPU with a scan of the pools.
+
+Chain `oot-native-v32-live-registers` drops register merges whose value no later read can reach (patch `0035`). The flags that stand for the game's jumps hide this from the host compiler, which carried the old values through every round of a light loop: six of the ten heaviest pixel shaders lose 9 to 11 % of their machine instructions and most of their spill. It also names the buffers of the v31 lookup without an address-of expression, because the reflection takes that form for a store.
+
+Chain `oot-native-v33-mesh-points` reads the output topology of a mesh shader (control byte 0x5f: 1 points, 2 lines, 3 triangles) and the point size row in front of the position (`MeshStage.cs`). Five of the game's 500 mesh shaders output points, four of them the grass blades of a shadow map; read as triangles, they threw wide false shadows for single frames. `tests/test_oot_mesh_output_layout.py` checks the rows, the count and the indices.
+
+`oot_write_proof.dylib` bounds the addresses that a compute shader's raw stores can reach (`RawWriteProof.cs`). It follows the branch decisions on the way to a store, and it widens uniform words that do not move the stores: a guard is then a range (`word` to `max`) or absent, so one proof holds while counts, times and seeds change. `"grid_max": 1` marks a proof that also covers every smaller dispatch. What it learned about a shader's words makes the later proofs of that shader take 0.4 s instead of 3 to 5 s. `games/oot/tests/raw_write_proof.py` compares it with an independent simulation of every thread.
+
 ## Licences of what is compiled in
 
 `totk_xlate` contains, besides this repository's own MIT code and Ryujinx's shader recompiler (MIT; see `THIRD_PARTY_NOTICES.md` at the repository root):

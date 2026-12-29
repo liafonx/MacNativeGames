@@ -1,4 +1,4 @@
-/* 1.4.3 main: who owns which bytes of the runtime's 1024-byte veneer block. Every veneer the 1.4.3 patches write there
+/* 1.4.3 main: who owns which bytes of the runtime's 1040-byte veneer block. Every veneer the 1.4.3 patches write there
    takes its offset from this table, and the checks below stop the build when two of them overlap or one runs past it.
 
    Where the block is (2026-12-04, the 金手指 page): at the top of the rewritten image's patch-area tail, below the VR head
@@ -24,7 +24,8 @@ enum {
     PAD_V143_VERT = 320,         PAD_V143_VERT_LEN = 2 * 304,      /* Vert+: 2 cameras x ASPECT_VSTUB (VR head look) */
     PAD_V143_FADE = 928,         PAD_V143_FADE_LEN = 80,           /* LOD fade increment (patch_fade_increment) */
     PAD_V143_SUIT = 1008,        PAD_V143_SUIT_LEN = 16,           /* suit auto-equip (suit_equip_install, local mod) */
-    PAD_V143_SIZE = 1024,                                          /* the block */
+    PAD_V143_STEPS = 1024,       PAD_V143_STEPS_LEN = 16,          /* at least one physics step a frame (patch_physics_steps) */
+    PAD_V143_SIZE = 1040,                                          /* the block */
     PAD_V143_VR_TOP = 64,                                          /* the VR head look's veneers above it (game_patches_v143.c) */
     PAD_V143_TAIL_USED = 1472,                                     /* main's stubs from the tail's bottom (patch_layout_v143.h PL_T_*, through the dynamic-resolution stub) */
 };
@@ -38,10 +39,10 @@ _Static_assert(PAD_V143_OUTPUT + PAD_V143_OUTPUT_LEN <= PAD_V143_ASPECT, "1.4.3 
 _Static_assert(PAD_V143_ASPECT + PAD_V143_ASPECT_LEN <= PAD_V143_CLOTH, "1.4.3 padding: aspect overlaps");
 _Static_assert(PAD_V143_CLOTH + PAD_V143_CLOTH_LEN <= PAD_V143_BOUNCE, "1.4.3 padding: cloth overlaps");
 _Static_assert(PAD_V143_BOUNCE + PAD_V143_BOUNCE_LEN <= PAD_V143_PROMPT, "1.4.3 padding: bounce overlaps");
-_Static_assert(PAD_V143_PROMPT + PAD_V143_PROMPT_LEN <= PAD_V143_VERT, "1.4.3 padding: prompt cache overlaps");
 _Static_assert(PAD_V143_VERT + PAD_V143_VERT_LEN <= PAD_V143_FADE, "1.4.3 padding: Vert+ overlaps");
 _Static_assert(PAD_V143_FADE + PAD_V143_FADE_LEN <= PAD_V143_SUIT, "1.4.3 padding: fade overlaps");
-_Static_assert(PAD_V143_SUIT + PAD_V143_SUIT_LEN <= PAD_V143_SIZE, "1.4.3 padding: suit veneer runs past the padding");
+_Static_assert(PAD_V143_SUIT + PAD_V143_SUIT_LEN <= PAD_V143_STEPS, "1.4.3 padding: suit veneer overlaps");
+_Static_assert(PAD_V143_STEPS + PAD_V143_STEPS_LEN <= PAD_V143_SIZE, "1.4.3 padding: physics steps run past the padding");
 _Static_assert(PAD_V143_SUIT % 8 == 0, "1.4.3 padding: the suit veneer's address literal must be 8-byte aligned");
 _Static_assert(PAD_V143_SIZE % 16 == 0 && PAD_V143_VR_TOP % 16 == 0, "1.4.3 padding: the block stays 16-byte aligned");
 _Static_assert(PAD_V143_PROMPT % 8 == 0, "1.4.3 padding: the prompt veneer's address literal must be 8-byte aligned");

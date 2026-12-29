@@ -1,0 +1,698 @@
+--- a/src/Ryujinx.Graphics.Shader/StructuredIr/PhiFunctions.cs
++++ b/src/Ryujinx.Graphics.Shader/StructuredIr/PhiFunctions.cs
+@@ -7,6 +7,8 @@
+     {
+         public static void Remove(BasicBlock[] blocks)
+         {
++            Dictionary<BasicBlock, HashSet<BasicBlock>> loops = null;
++
+             for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
+             {
+                 BasicBlock block = blocks[blkIndex];
+@@ -41,9 +43,96 @@
+                     nextNode = block.Operations.AddAfter(node, copyOp2).Next;
+                     block.Operations.Remove(node);
+ 
++                    loops ??= FindLoops(blocks);
++
++                    // Every path from the start of a loop's round to a merge inside it writes temp first. The flags that stand for jumps
++                    // hide that from the host compiler, which then carries the last round's value; a constant at the round's start ends it.
++                    if (InnermostLoop(loops, block, phi) is BasicBlock header)
++                    {
++                        header.Operations.AddFirst(new Operation(Instruction.Copy, temp, OperandHelper.Const(0)));
++                    }
++
+                     node = nextNode;
+                 }
+             }
+         }
++
++        // The header of the smallest natural loop around the merge (one the block does not head) that holds all blocks which write its sources
++        private static BasicBlock InnermostLoop(Dictionary<BasicBlock, HashSet<BasicBlock>> loops, BasicBlock block, PhiNode phi)
++        {
++            BasicBlock best = null;
++
++            foreach ((BasicBlock header, HashSet<BasicBlock> body) in loops)
++            {
++                if (header == block || !body.Contains(block) || (best != null && body.Count >= loops[best].Count))
++                {
++                    continue;
++                }
++
++                best = header;
++            }
++
++            for (int index = 0; best != null && index < phi.SourcesCount; index++)
++            {
++                if (!Dominates(best, phi.GetBlock(index)))
++                {
++                    return null;
++                }
++            }
++
++            return best;
++        }
++
++        // Natural loops: header -> its blocks
++        private static Dictionary<BasicBlock, HashSet<BasicBlock>> FindLoops(BasicBlock[] blocks)
++        {
++            Dictionary<BasicBlock, HashSet<BasicBlock>> loops = [];
++
++            foreach (BasicBlock header in blocks)
++            {
++                foreach (BasicBlock tail in header.Predecessors)
++                {
++                    if (!Dominates(header, tail))
++                    {
++                        continue;
++                    }
++
++                    if (!loops.TryGetValue(header, out HashSet<BasicBlock> body))
++                    {
++                        loops.Add(header, body = [header]);
++                    }
++
++                    Stack<BasicBlock> stack = new();
++
++                    if (body.Add(tail))
++                    {
++                        stack.Push(tail);
++                    }
++
++                    while (stack.TryPop(out BasicBlock member))
++                    {
++                        foreach (BasicBlock predecessor in member.Predecessors)
++                        {
++                            if (Dominates(header, predecessor) && body.Add(predecessor))
++                            {
++                                stack.Push(predecessor);
++                            }
++                        }
++                    }
++                }
++            }
++
++            return loops;
++        }
++
++        private static bool Dominates(BasicBlock over, BasicBlock block)
++        {
++            while (block != null && block != over && block != block.ImmediateDominator)
++            {
++                block = block.ImmediateDominator;
++            }
++
++            return block == over;
++        }
+     }
+ }
+--- a/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Optimizer.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Optimizer.cs
+@@ -399,6 +399,12 @@
+                     }
+                 }
+             }
++        }
++
++        // Whether the operation can go when nothing needs its results
++        public static bool IsRemovable(Operation operation)
++        {
++            return !HasSideEffects(operation) && DestIsLocalVar(operation);
+         }
+ 
+         private static bool IsUnused(INode node)
+--- /dev/null
++++ b/src/Ryujinx.Graphics.Shader/Translation/Optimizations/StaleMerges.cs
+@@ -0,0 +1,562 @@
++using Ryujinx.Graphics.Shader.IntermediateRepresentation;
++using System.Collections.Generic;
++
++namespace Ryujinx.Graphics.Shader.Translation.Optimizations
++{
++    // Removes register merges that no operation can observe.
++    //
++    // A guest register keeps its old value on the paths that do not write it, so SSA merges that value wherever paths meet.
++    // The guest's compiler knew which of those values are never read; the merges do not say it, and a host compiler keeps
++    // them in registers. A light loop is the usual case: a path that finds no light leaves the last light's registers as
++    // they are and clears a flag, and the code tests the flag before it reads them. Every light then carries all of them.
++    //
++    // A merge's source is needed when an operation can read the merge after control came over that source's edge. The walk
++    // over the paths after the edge knows the constants which the edge gives the block's merges, so it takes one side only
++    // of a branch on such a flag. A source that is not needed becomes the constant 0, and a merge that no needed operation
++    // reads goes, also when merges feed each other around a loop. The values that operations read stay the same.
++    //
++    // An operation that takes a derivative also reads its operand in the other pixels of the quad, on whatever path they are,
++    // so everything that such an operand is made of keeps all its sources.
++    static class StaleMerges
++    {
++        // Blocks visited by all the walks of one function; past it an edge counts as reaching every use.
++        private const int MaxVisits = 4_000_000;
++
++        private readonly record struct Edge(BasicBlock From, BasicBlock To);
++
++        private sealed class Walk
++        {
++            public readonly HashSet<BasicBlock> Blocks = [];
++            public readonly HashSet<Edge> Edges = [];
++        }
++
++        private sealed class Pass
++        {
++            private readonly BasicBlock[] _blocks;
++            private readonly Dictionary<INode, BasicBlock> _where = [];
++            private readonly Dictionary<Operand, List<INode>> _writers = [];   // a value that a transform pass made can have several
++            private readonly HashSet<BasicBlock> _reachable = [];
++            private readonly Dictionary<BasicBlock, (int First, int Last)> _tree = [];
++            private readonly Dictionary<Edge, Walk> _walks = [];
++            private readonly HashSet<INode> _needed = [];
++            private readonly HashSet<(PhiNode, BasicBlock)> _neededEdges = [];
++            private readonly HashSet<INode> _kept = [];
++            private readonly HashSet<(Operand, BasicBlock, BasicBlock)> _uses = [];
++            private readonly Stack<(Operand Value, BasicBlock From, BasicBlock To)> _work = new();
++            private int _visits;
++
++            public Pass(BasicBlock[] blocks)
++            {
++                _blocks = blocks;
++            }
++
++            public void Run()
++            {
++                bool hasPhi = false;
++
++                foreach (BasicBlock block in _blocks)
++                {
++                    foreach (INode node in block.Operations)
++                    {
++                        _where[node] = block;
++                        hasPhi |= node is PhiNode;
++
++                        for (int index = 0; index < node.DestsCount; index++)
++                        {
++                            Operand dest = node.GetDest(index);
++
++                            if (dest == null || dest.Type != OperandType.LocalVariable)
++                            {
++                                continue;
++                            }
++
++                            if (!_writers.TryGetValue(dest, out List<INode> writers))
++                            {
++                                _writers.Add(dest, writers = []);
++                            }
++
++                            writers.Add(node);
++                        }
++                    }
++                }
++
++                if (!hasPhi)
++                {
++                    return;
++                }
++
++                FindReachable();
++                NumberDominatorTree();
++
++                foreach (BasicBlock block in _blocks)
++                {
++                    foreach (INode node in block.Operations)
++                    {
++                        if (node is Operation operation && !Optimizer.IsRemovable(operation))
++                        {
++                            Need(operation, block);
++                        }
++                    }
++                }
++
++                while (_work.TryPop(out (Operand Value, BasicBlock From, BasicBlock To) use))
++                {
++                    foreach (INode writer in _writers[use.Value])
++                    {
++                        Use(writer, use.From, use.To);
++                    }
++                }
++
++                Rewrite();
++            }
++
++            private void FindReachable()
++            {
++                Stack<BasicBlock> stack = new();
++
++                _reachable.Add(_blocks[0]);
++                stack.Push(_blocks[0]);
++
++                while (stack.TryPop(out BasicBlock block))
++                {
++                    foreach (BasicBlock next in Successors(block))
++                    {
++                        if (_reachable.Add(next))
++                        {
++                            stack.Push(next);
++                        }
++                    }
++                }
++            }
++
++            private void NumberDominatorTree()
++            {
++                Dictionary<BasicBlock, List<BasicBlock>> children = [];
++
++                foreach (BasicBlock block in _blocks)
++                {
++                    BasicBlock parent = block.ImmediateDominator;
++
++                    if (parent != null && parent != block)
++                    {
++                        if (!children.TryGetValue(parent, out List<BasicBlock> list))
++                        {
++                            children.Add(parent, list = []);
++                        }
++
++                        list.Add(block);
++                    }
++                }
++
++                int number = 0;
++                Stack<(BasicBlock Block, bool Leave)> stack = new();
++
++                stack.Push((_blocks[0], false));
++
++                while (stack.TryPop(out (BasicBlock Block, bool Leave) entry))
++                {
++                    if (entry.Leave)
++                    {
++                        _tree[entry.Block] = (_tree[entry.Block].First, number);
++
++                        continue;
++                    }
++
++                    _tree[entry.Block] = (number++, 0);
++                    stack.Push((entry.Block, true));
++
++                    if (children.TryGetValue(entry.Block, out List<BasicBlock> list))
++                    {
++                        foreach (BasicBlock child in list)
++                        {
++                            stack.Push((child, false));
++                        }
++                    }
++                }
++            }
++
++            private bool Dominates(BasicBlock over, BasicBlock block)
++            {
++                return _tree.TryGetValue(over, out (int First, int Last) a) && _tree.TryGetValue(block, out (int First, int Last) b) &&
++                       a.First <= b.First && b.First < a.Last;
++            }
++
++            private void Need(Operation operation, BasicBlock block)
++            {
++                if (_needed.Add(operation))
++                {
++                    for (int index = 0; index < operation.SourcesCount; index++)
++                    {
++                        AddUse(operation.GetSource(index), block, null);
++                    }
++
++                    if (ReadsNeighbours(operation))
++                    {
++                        KeepSources(operation);
++                    }
++                }
++            }
++
++            private static bool ReadsNeighbours(Operation operation)
++            {
++                const TextureFlags OwnLod = TextureFlags.LodLevel | TextureFlags.Derivatives | TextureFlags.Gather | TextureFlags.IntCoords;
++
++                return (operation.Inst & Instruction.Mask) switch
++                {
++                    Instruction.Ddx or Instruction.Ddy or Instruction.Lod or Instruction.SwizzleAdd => true,
++                    Instruction.Shuffle or Instruction.ShuffleDown or Instruction.ShuffleUp or Instruction.ShuffleXor => true,
++                    Instruction.TextureSample => operation is TextureOperation texture && (texture.Flags & OwnLod) == 0,
++                    _ => false,
++                };
++            }
++
++            private void KeepSources(Operation reader)
++            {
++                Stack<INode> stack = new();
++
++                stack.Push(reader);
++
++                while (stack.TryPop(out INode node))
++                {
++                    BasicBlock block = _where[node];
++
++                    if (node is Operation operation)
++                    {
++                        Need(operation, block);
++                    }
++                    else if (node is PhiNode phi)
++                    {
++                        _needed.Add(phi);
++
++                        foreach (BasicBlock predecessor in block.Predecessors)
++                        {
++                            int source = SourceOf(phi, predecessor);
++
++                            if (source >= 0 && _reachable.Contains(predecessor) && _neededEdges.Add((phi, predecessor)))
++                            {
++                                AddUse(phi.GetSource(source), predecessor, block);
++                            }
++                        }
++                    }
++
++                    for (int index = 0; index < node.SourcesCount; index++)
++                    {
++                        if (node.GetSource(index) is Operand value && _writers.TryGetValue(value, out List<INode> writers))
++                        {
++                            foreach (INode writer in writers)
++                            {
++                                if (_kept.Add(writer))
++                                {
++                                    stack.Push(writer);
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++
++            // A needed read of value: by an operation of block from (to is null), or by a merge of block to over the edge from its predecessor from
++            private void AddUse(Operand value, BasicBlock from, BasicBlock to)
++            {
++                if (value != null && _writers.ContainsKey(value) && _uses.Add((value, from, to)))
++                {
++                    _work.Push((value, from, to));
++                }
++            }
++
++            private void Use(INode node, BasicBlock from, BasicBlock to)
++            {
++                BasicBlock block = _where[node];
++
++                if (node is Operation operation)
++                {
++                    Need(operation, block);
++
++                    return;
++                }
++
++                PhiNode phi = (PhiNode)node;
++
++                _needed.Add(phi);
++
++                foreach (BasicBlock predecessor in block.Predecessors)
++                {
++                    if (!_reachable.Contains(predecessor) || _neededEdges.Contains((phi, predecessor)) || !Reaches(predecessor, block, from, to))
++                    {
++                        continue;
++                    }
++
++                    _neededEdges.Add((phi, predecessor));
++
++                    int source = SourceOf(phi, predecessor);
++
++                    if (source >= 0)
++                    {
++                        AddUse(phi.GetSource(source), predecessor, block);
++                    }
++                }
++            }
++
++            private bool Reaches(BasicBlock predecessor, BasicBlock block, BasicBlock from, BasicBlock to)
++            {
++                if (to == null && from == block)
++                {
++                    return true;
++                }
++
++                Walk walk = WalkFrom(new Edge(predecessor, block));
++
++                return walk == null || (to != null ? walk.Edges.Contains(new Edge(from, to)) : walk.Blocks.Contains(from));
++            }
++
++            // The blocks and edges that control can take after this edge, up to the next time it enters the edge's block. A merge of
++            // that block is read only in blocks which the block dominates, so the walk stays inside them.
++            private Walk WalkFrom(Edge edge)
++            {
++                if (_walks.TryGetValue(edge, out Walk walk))
++                {
++                    return walk;
++                }
++
++                if (_visits > MaxVisits)
++                {
++                    return null;
++                }
++
++                walk = new Walk();
++                Stack<BasicBlock> stack = new();
++                Dictionary<INode, int?> values = [];
++
++                walk.Blocks.Add(edge.To);
++                stack.Push(edge.To);
++
++                while (stack.TryPop(out BasicBlock block))
++                {
++                    _visits++;
++
++                    int? condition = null;
++                    Operation last = block.GetLastOp() as Operation;
++
++                    if (block.HasBranch && last != null && last.Inst is Instruction.BranchIfTrue or Instruction.BranchIfFalse)
++                    {
++                        condition = ValueAfter(edge, last.GetSource(0), values, 0);
++                    }
++
++                    foreach (BasicBlock next in Successors(block))
++                    {
++                        if (condition.HasValue && block.Next != block.Branch)
++                        {
++                            bool taken = (condition.Value != IrConsts.False) == (last.Inst == Instruction.BranchIfTrue);
++
++                            if (taken != (next == block.Branch))
++                            {
++                                continue;
++                            }
++                        }
++
++                        walk.Edges.Add(new Edge(block, next));
++
++                        if (next != edge.To && Dominates(edge.To, next) && walk.Blocks.Add(next))
++                        {
++                            stack.Push(next);
++                        }
++                    }
++                }
++
++                _walks.Add(edge, walk);
++
++                return walk;
++            }
++
++            // The constant that the value has after control came over the edge, if the edge's merges decide it
++            private int? ValueAfter(Edge edge, Operand value, Dictionary<INode, int?> values, int depth)
++            {
++                if (value.Type == OperandType.Constant)
++                {
++                    return value.Value;
++                }
++
++                if (!_writers.TryGetValue(value, out List<INode> writers) || writers.Count != 1 || depth > 16)
++                {
++                    return null;
++                }
++
++                INode writer = writers[0];
++
++                if (values.TryGetValue(writer, out int? known))
++                {
++                    return known;
++                }
++
++                int? result = null;
++                BasicBlock block = _where[writer];
++
++                if (writer is PhiNode phi)
++                {
++                    int source = block == edge.To ? SourceOf(phi, edge.From) : -1;
++
++                    if (source >= 0 && phi.GetSource(source).Type == OperandType.Constant)
++                    {
++                        result = phi.GetSource(source).Value;
++                    }
++                }
++                else if (writer is Operation operation && operation.DestsCount == 1 && Dominates(edge.To, block))
++                {
++                    result = Evaluate(edge, operation, values, depth + 1);
++                }
++
++                values[writer] = result;
++
++                return result;
++            }
++
++            private int? Evaluate(Edge edge, Operation operation, Dictionary<INode, int?> values, int depth)
++            {
++                int? Source(int index) => ValueAfter(edge, operation.GetSource(index), values, depth);
++                static int Bool(bool value) => value ? IrConsts.True : IrConsts.False;
++
++                switch (operation.Inst)
++                {
++                    case Instruction.Copy:
++                        return Source(0);
++                    case Instruction.LogicalNot:
++                        return Source(0) is int not ? Bool(not == IrConsts.False) : null;
++                    case Instruction.BitwiseNot:
++                        return ~Source(0);
++                    case Instruction.LogicalAnd:
++                    case Instruction.BitwiseAnd:
++                        {
++                            int? x = Source(0), y = Source(1);
++
++                            return x == 0 || y == 0 ? 0 : x & y;
++                        }
++                    case Instruction.LogicalOr:
++                    case Instruction.BitwiseOr:
++                        {
++                            int? x = Source(0), y = Source(1);
++
++                            return x == -1 || y == -1 ? -1 : x | y;
++                        }
++                    case Instruction.LogicalExclusiveOr:
++                    case Instruction.BitwiseExclusiveOr:
++                        return Source(0) ^ Source(1);
++                    case Instruction.CompareEqual:
++                        return Source(0) is int e0 && Source(1) is int e1 ? Bool(e0 == e1) : null;
++                    case Instruction.CompareNotEqual:
++                        return Source(0) is int n0 && Source(1) is int n1 ? Bool(n0 != n1) : null;
++                    case Instruction.CompareLess:
++                        return Source(0) is int l0 && Source(1) is int l1 ? Bool(l0 < l1) : null;
++                    case Instruction.CompareLessOrEqual:
++                        return Source(0) is int m0 && Source(1) is int m1 ? Bool(m0 <= m1) : null;
++                    case Instruction.CompareGreater:
++                        return Source(0) is int g0 && Source(1) is int g1 ? Bool(g0 > g1) : null;
++                    case Instruction.CompareGreaterOrEqual:
++                        return Source(0) is int h0 && Source(1) is int h1 ? Bool(h0 >= h1) : null;
++                    case Instruction.CompareLessU32:
++                        return Source(0) is int a0 && Source(1) is int a1 ? Bool((uint)a0 < (uint)a1) : null;
++                    case Instruction.CompareLessOrEqualU32:
++                        return Source(0) is int b0 && Source(1) is int b1 ? Bool((uint)b0 <= (uint)b1) : null;
++                    case Instruction.CompareGreaterU32:
++                        return Source(0) is int c0 && Source(1) is int c1 ? Bool((uint)c0 > (uint)c1) : null;
++                    case Instruction.CompareGreaterOrEqualU32:
++                        return Source(0) is int d0 && Source(1) is int d1 ? Bool((uint)d0 >= (uint)d1) : null;
++                    case Instruction.ConditionalSelect:
++                        return Source(0) is int select ? Source(select != IrConsts.False ? 1 : 2) : null;
++                }
++
++                return null;
++            }
++
++            // The source of the merge that holds after control came from this predecessor: SSA names a source by the block that defines
++            // it, which is the predecessor or the nearest of its dominators that defines the register.
++            private int SourceOf(PhiNode phi, BasicBlock predecessor)
++            {
++                for (BasicBlock block = predecessor; block != null; block = block.ImmediateDominator)
++                {
++                    for (int index = 0; index < phi.SourcesCount; index++)
++                    {
++                        if (phi.GetBlock(index) == block)
++                        {
++                            return index;
++                        }
++                    }
++
++                    if (block == block.ImmediateDominator)
++                    {
++                        break;
++                    }
++                }
++
++                return -1;
++            }
++
++            private void Rewrite()
++            {
++                foreach (BasicBlock block in _blocks)
++                {
++                    LinkedListNode<INode> node = block.Operations.First;
++
++                    while (node != null)
++                    {
++                        LinkedListNode<INode> next = node.Next;
++
++                        if (!_needed.Contains(node.Value))
++                        {
++                            for (int index = 0; index < node.Value.SourcesCount; index++)
++                            {
++                                Operand source = node.Value.GetSource(index);
++
++                                if (source != null && source.Type == OperandType.LocalVariable)
++                                {
++                                    source.UseOps.Remove(node.Value);
++                                }
++                            }
++
++                            block.Operations.Remove(node);
++                        }
++                        else if (node.Value is PhiNode phi)
++                        {
++                            HashSet<int> kept = [];
++
++                            foreach (BasicBlock predecessor in block.Predecessors)
++                            {
++                                if (_neededEdges.Contains((phi, predecessor)))
++                                {
++                                    kept.Add(SourceOf(phi, predecessor));
++                                }
++                            }
++
++                            for (int index = 0; index < phi.SourcesCount; index++)
++                            {
++                                if (!kept.Contains(index) && phi.GetSource(index).Type != OperandType.Constant)
++                                {
++                                    phi.SetSource(index, OperandHelper.Const(0));
++                                }
++                            }
++                        }
++
++                        node = next;
++                    }
++                }
++            }
++
++            private static IEnumerable<BasicBlock> Successors(BasicBlock block)
++            {
++                if (block.Next != null)
++                {
++                    yield return block.Next;
++                }
++
++                if (block.Branch != null && block.Branch != block.Next)
++                {
++                    yield return block.Branch;
++                }
++            }
++        }
++
++        public static void RunPass(BasicBlock[] blocks)
++        {
++            new Pass(blocks).Run();
++        }
++    }
++}
+--- a/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
++++ b/src/Ryujinx.Graphics.Shader/Translation/TranslatorContext.cs
+@@ -315,6 +315,7 @@
+ 
+                     Optimizer.RunPass(context);
+                     TransformPasses.RunPass(context);
++                    StaleMerges.RunPass(cfg.Blocks);
+                 }
+ 
+                 funcs[i] = new Function(cfg.Blocks, $"fun{i}", false, inArgumentsCount, outArgumentsCount);

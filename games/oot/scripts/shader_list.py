@@ -37,17 +37,18 @@ It holds no game data, only identifiers; the build turns them into shaders from 
                                 read. Recorded only in pso_user.tsv before, so every new install built these in play
                                 (58 of the 58 a 5-minute route built in the world with the list, 2026-10-26).
                                 Flags t: the title screen's (the first frame waits for these only), m: the rest of the
-                                warm-up. Warm rows keep the order they were recorded in.
+                                warm-up, p (beside m): what most places of the game draw, which the Mac keeps in memory
+                                from the first start on. Warm rows keep the order they were recorded in.
   A 544-byte pipeline key is kept packed in the TOTK and BotW lists (pack_key): "<vertex variant>:<fragment variant>:<the
   other 384 bytes in hex, each run of 4 or more zero bytes as z<count in hex>.>", about 280 characters instead of 1,088
   (the TOTK list was 79 MB, 71 MB of it render pipeline keys, 2026-10-28). Rows read either form; exports write hex.
 
-  shader_list.py merge [--title] <list> <source>...  add a translation cache folder (its *.variants: shaders only; a cache's
+  shader_list.py merge [--title | --play] <list> <source>...  add a translation cache folder (its *.variants: shaders only; a cache's
                                                      pso_collected.tsv holds every pipeline ever built, tens of thousands,
                                                      so pipelines join only from a file named here), or a pso_user.tsv /
                                                      pso_collected.tsv / older list file
-  shader_list.py resolve <seed folder> <list> <pso_manifest.tsv> <pso_title.tsv>
-                                                     the two files the runtime reads (nvn_mtl.m warm_start) for the game
+  shader_list.py resolve <seed folder> <list> <pso_manifest.tsv> <pso_title.tsv> [<pso_play.tsv>]
+                                                     the files the runtime reads (nvn_mtl.m warm_start) for the game
                                                      version of that seed: rows of other versions' shaders left out, each
                                                      variant named as the seed serves its bind state, rows it cannot
                                                      build (a shader or bind state it failed to translate) left out
@@ -87,6 +88,7 @@ BORDER = re.compile(rf'^(?:-|(?:\d+:[0-7]:{_HEXFLOAT},{_HEXFLOAT},{_HEXFLOAT},{_
 TILE = re.compile(r'^(?:\d+:[0-7];){1,8}$')   # nvn_mtl.m g_pso_fbrec: "<argument id>:<colour attachment>;" per tile read
 SOURCE = re.compile(r'^(?:module:[a-z0-9]+|[A-Za-z0-9_.()+-]+(?:/[A-Za-z0-9_.()+-]+)*)$')
 DEPS_FIELDS = {'tex', 'img', 'attr', 'fout'}
+FLAGS = ('t', 'm', 'tm', 'mp', 'tmp')
 SUFFIX_RE = re.compile(r'^[0-9a-f]{12}$')
 
 
@@ -268,7 +270,7 @@ class ShaderList:
                     continue
                 raise ValueError(f'{path}:{number}: not a shader list row')
             row = warm_row(fields[:-1])
-            if row and len(fields) == len(row) + 1 and fields[-1] in ('t', 'm', 'tm'):
+            if row and len(fields) == len(row) + 1 and fields[-1] in FLAGS:
                 lst.add_warm(row, fields[-1])   # rows that only differed in what pipeline_key clears become one
                 continue
             raise ValueError(f'{path}:{number}: not a shader list row')
@@ -317,7 +319,7 @@ class ShaderList:
 
     def add_warm(self, row, flag):
         old = self.warm.get(row, '')
-        self.warm[row] = ''.join(f for f in 'tm' if f in old + flag)
+        self.warm[row] = ''.join(f for f in 'tmp' if f in old + flag)
 
     def title_keys(self):
         """The shaders (64-hex keys) the title rows name: what a quick build translates (games/oot/build.py, user
@@ -406,9 +408,9 @@ class ShaderList:
                     row = rename_warm(row, names); self.renamed += 1
                 else:
                     self.refused += 1
-                    self.held.append((row, (fields[len(row)] if len(fields) > len(row) and fields[len(row)] in ('t', 'm', 'tm') else '') or flag))
+                    self.held.append((row, (fields[len(row)] if len(fields) > len(row) and fields[len(row)] in FLAGS else '') or flag))
                     continue
-            listed = fields[len(row)] if len(fields) > len(row) and fields[len(row)] in ('t', 'm', 'tm') else ''
+            listed = fields[len(row)] if len(fields) > len(row) and fields[len(row)] in FLAGS else ''
             self.add_warm(row, listed or flag)
 
     def export(self, *flags, source='games/totk/assets/shader_list.tsv'):
@@ -475,9 +477,10 @@ class ShaderList:
     def counts(self):
         kinds = {k: sum(1 for row in self.warm if row[0] == k) for k in 'SCRBTM'}
         title = sum(1 for flags in self.warm.values() if 't' in flags)
+        play = sum(1 for flags in self.warm.values() if 'p' in flags)
         return (f'{len(self.variants)} variants over {len({k for k, _ in self.variants})} shaders, '
                 f'{len(self.answers)} bind states, {len(self.locators)} located; warm rows: '
-                f'{kinds["S"]} S, {kinds["C"]} C, {kinds["R"]} R, {kinds["B"]} B, {kinds["T"]} T, {kinds["M"]} M ({title} for the title screen)')
+                f'{kinds["S"]} S, {kinds["C"]} C, {kinds["R"]} R, {kinds["B"]} B, {kinds["T"]} T, {kinds["M"]} M ({title} for the title screen, {play} kept for play)')
 
 
 NAME = 80   # nvn_pso_skey.h pso_skey: char vs[80], fs[80] lead the pipeline key, each a NUL-padded "<variant>_b"
@@ -511,8 +514,8 @@ def rename_warm(row, names):
 
 def main(argv):
     if argv[:1] == ['merge'] and len(argv) >= 3:
-        title = argv[1] == '--title'
-        args = argv[2:] if title else argv[1:]
+        flag = {'--title': 't', '--play': 'mp'}.get(argv[1])
+        args = argv[2:] if flag else argv[1:]
         if len(args) < 2:
             return usage()
         lst = ShaderList.load(args[0])
@@ -521,17 +524,20 @@ def main(argv):
             if Path(source).is_dir():
                 lst.add_cache(source)
             else:
-                lst.add_rows(source, 't' if title else 'm')
+                lst.add_rows(source, flag or 'm')
         lst.retry_refused()   # a later source may bring the bind state an earlier one's rows name
         lst.save(args[0])
         refused = f'; {lst.refused} warm rows refused: they name bind states neither the list nor the source keeps' if lst.refused else ''
         refused += f'; {lst.renamed} warm rows renamed to the variants a build names (a cache\'s index)' if lst.renamed else ''
         print(f'{len(lst.variants) + len(lst.warm) + len(lst.locators) - before} new; {lst.counts()}{refused}')
-    elif argv[:1] == ['resolve'] and len(argv) == 5:
+    elif argv[:1] == ['resolve'] and len(argv) in (5, 6):
         lst = ShaderList.load(argv[2])
         title, counts_t = lst.resolve(argv[1], 't')
         rest, counts_m = lst.resolve(argv[1], 'm', given=title)   # the runtime reads both: a row goes where it is first
-        for path, rows, counts in ((argv[4], title, counts_t), (argv[3], rest, counts_m)):
+        files = [(argv[4], title, counts_t), (argv[3], rest, counts_m)]
+        if len(argv) == 6:
+            files.append((argv[5], *lst.resolve(argv[1], 'p')))
+        for path, rows, counts in files:
             Path(path).unlink(missing_ok=True)   # often a clone of an older file: written anew, not through the shared blocks
             Path(path).write_text(EXPORT.format(list_name(argv[2])) + ''.join('\t'.join(row) + '\n' for row in rows))
             print(f'{path}: {len(rows)} rows; left out {counts["other"]} of other game versions\' shaders and '

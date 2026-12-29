@@ -170,7 +170,7 @@ class ArchiveLists(unittest.TestCase):
         package = body[body.index('def package_app'):body.index('\ndef ', body.index('def package_app') + 1)]
         check = package.index("check_archive_lists(data/'build')")
         self.assertLess(package.index("clone_file(manifest,data/'build/pso_manifest.tsv')"), check)
-        self.assertLess(check, package.index('install_app(temporary,out)'))
+        self.assertLess(check, package.index('install_app(temporary,out,'))
 
 
 
@@ -194,6 +194,9 @@ class MeshPipelinesInTheArchive(unittest.TestCase):
         self.assertIn("t != 'M'", function(self.mtl, 'static void warm_fill_archive'))
         self.assertIn('mtk_fill_row(c, dict)', function(self.mtl, 'static void fill_row'))
         self.assertIn('\\"mesh\\"', function(self.mtl, 'int mtl_pipeline_archive_tool'))
+
+    def test_the_archive_tool_builds_the_parts_of_a_shader(self):   # else a start compiles them
+        self.assertIn('oot_parts_build(&k, vs, fs)', function(self.mtl, 'static void fill_row'))
 
     def test_a_mesh_pipeline_is_looked_up_in_the_archive_and_written_to_it(self):
         build = function(self.mesh, 'static id<MTLRenderPipelineState> mtk_build')

@@ -1,6 +1,8 @@
 /* NativeAOT interval analysis of compiler-attested SPIR-V. The proof consumes
    only the immutable uniform bytes actually bound to this dispatch. Its cached
    result is accepted through raw_write_domain_match, including all word guards. */
+#include <objc/runtime.h>
+static char g_raw_write_auto_next;   // key of the time from which a shader may try the next proof, kept on its NvShader
 static int raw_write_auto_on(void) {
     int v=atomic_load(&g_raw_write_auto);
     if(v<0){const char *s=getenv("OOT_RAW_WRITE_AUTO");v=!TARGET_OS_IPHONE&&!(s&&!atoi(s));atomic_store(&g_raw_write_auto,v); /* Mac default on since 2026-11-08; OOT_RAW_WRITE_AUTO=0 turns it off */ }
@@ -22,7 +24,9 @@ static void raw_write_auto_collect(void) {
         if(![result[@"ok"] boolValue]){
             MLOG("[write-domain-auto] fallback %.16s attempt=%d reason=%s (background, %.0f ms)",sh->key,[e[2] intValue],[result[@"error"] description].UTF8String?:"invalid result",ms);continue;
         }
-        if(!sh->raw_write_auto_domains)sh->raw_write_auto_domains=[NSMutableArray array];[sh->raw_write_auto_domains addObject:result];
+        /* Newest first: the present place matches at once. */
+        if(!sh->raw_write_auto_domains)sh->raw_write_auto_domains=[NSMutableArray array];[sh->raw_write_auto_domains insertObject:result atIndex:0];
+        if(sh->raw_write_auto_domains.count>64)[sh->raw_write_auto_domains removeLastObject];
         MLOG("[write-domain-auto] proved %.16s attempt=%d calls=%lu guards=%lu ranges=%s (background, %.0f ms)",sh->key,[e[2] intValue],(unsigned long)[result[@"calls"] count],(unsigned long)[result[@"guards"] count],[result[@"high_intervals"] description].UTF8String,ms);
     }
 }
@@ -49,10 +53,14 @@ static NSDictionary *raw_write_auto_prove(NvShader *sh,int stage,const uint64_t 
     }
     /* One analysis in flight per shader: a uniform word outside the guards (a frame counter) makes every frame a new
        input identity, and until the first result is collected each of them would queue the same proof again and use
-       up the 16 attempts (2026-11-10: 12 analyses for 2 distinct guard sets). The identity is not marked attempted. */
-    if(!prove||sh->raw_write_auto_attempts>=16||sh->raw_write_auto_pending)return nil;
+       up the 16 attempts (2026-11-10: 12 analyses for 2 distinct guard sets). The identity is not marked attempted.
+       A new place moves the buffers, so new proofs stay possible: 16 at once, then one every 5 s. */
+    double now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e9;
+    if(!prove||(sh->raw_write_auto_attempts>=16&&now<[objc_getAssociatedObject(sh,&g_raw_write_auto_next) doubleValue])||sh->raw_write_auto_pending)return nil;
     NSMutableArray *inputs=[NSMutableArray array];CC_SHA256_CTX digest;CC_SHA256_Init(&digest);
-    CC_SHA256_Update(&digest,g_dispatch_grid,sizeof g_dispatch_grid);CC_SHA256_Update(&digest,sh->rf.tg,sizeof sh->rf.tg);
+    /* The number of groups changes with the scene: prove for the next power of two, which covers every smaller grid. */
+    uint32_t grid[3];for(int k=0;k<3;k++){grid[k]=1;while(grid[k]<g_dispatch_grid[k]&&grid[k]<(1u<<20))grid[k]*=2;}
+    CC_SHA256_Update(&digest,grid,sizeof grid);CC_SHA256_Update(&digest,sh->rf.tg,sizeof sh->rf.tg);
     for(NSDictionary *binding in cap[@"bindings"]){
         if(![binding isKindOfClass:NSDictionary.class]||![binding[@"name"] isKindOfClass:NSString.class]||![binding[@"reg"] isKindOfClass:NSNumber.class]||![binding[@"arg_id"] isKindOfClass:NSNumber.class])return nil;
         int reg=[binding[@"reg"] intValue],aid=[binding[@"arg_id"] intValue];
@@ -69,8 +77,8 @@ static NSDictionary *raw_write_auto_prove(NvShader *sh,int stage,const uint64_t 
     }
     unsigned char hash[32];CC_SHA256_Final(hash,&digest);NSData *identity=[NSData dataWithBytes:hash length:32];
     if([sh->raw_write_attempted containsObject:identity])return nil;
-    if(!sh->raw_write_attempted)sh->raw_write_attempted=[NSMutableSet set];[sh->raw_write_attempted addObject:identity];sh->raw_write_auto_attempts++;
-    NSDictionary *request=@{@"abi":@1,@"spirv":cap[@"spirv"],@"grid":@[@(g_dispatch_grid[0]),@(g_dispatch_grid[1]),@(g_dispatch_grid[2])],
+    if(!sh->raw_write_attempted)sh->raw_write_attempted=[NSMutableSet set];[sh->raw_write_attempted addObject:identity];sh->raw_write_auto_attempts++;objc_setAssociatedObject(sh,&g_raw_write_auto_next,@(now+5),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSDictionary *request=@{@"abi":@1,@"spirv":cap[@"spirv"],@"grid":@[@(grid[0]),@(grid[1]),@(grid[2])],
         @"local":@[@(sh->rf.tg[0]),@(sh->rf.tg[1]),@(sh->rf.tg[2])],@"simd_width":@32,@"bindings":inputs};
     /* The analysis takes 0.2-0.3 s (2026-11-10: 256-308 ms per proof in the game log, one long frame each when it ran
        here). It runs on a serial background queue; this dispatch falls back, and raw_write_auto_collect() adds the

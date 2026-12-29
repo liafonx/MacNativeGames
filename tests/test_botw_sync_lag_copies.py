@@ -40,7 +40,7 @@ def function(source, name):   # the definition, not a forward declaration
 class BotwSyncLagCopies(unittest.TestCase):
     def test_storage_copies_are_on_in_botw_totk2_and_mac_splr(self):
         self.assertRegex(MTL, r'#if defined\(GAME_BOTW\) \|\| defined\(GAME_TOTK2\) \|\| \(defined\(GAME_SPLR\) && !TARGET_OS_IPHONE\)\n'
-                         r'#define SBUF_SNAP_DEFAULT 1\n#else\n#define SBUF_SNAP_DEFAULT 0\n#endif\n',
+                         r'#define SBUF_SNAP_DEFAULT 1\n(?:#elif [^\n]*GAME_OOT[^\n]*\n#define SBUF_SNAP_DEFAULT 16\n)?#else\n#define SBUF_SNAP_DEFAULT 0\n#endif\n',
             'Breath of the Wild must copy small read-only storage buffers at the encode by default while its sync lag is on: '
             'without the copy the Game Over / name-card glyphs show another frame (PR #2201, 12,909 races). Turning it off '
             'needs the wait made honest first (TOTK_SYNC_LAG off by default or a fence that keeps the frame rate) and '

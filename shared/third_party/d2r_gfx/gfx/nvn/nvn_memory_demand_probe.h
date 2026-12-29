@@ -81,6 +81,9 @@ static int gmem_list_gen_probe(void) {
     mtl_sub_commit();mtl_finish();mtl_pool_forget_address(&owner_a);mtl_pool_del(a);free(a);free(b);
     return checked;
 }
+#if !defined(GAME_OOT) && !defined(gpu_done)
+#define gpu_done() g_ev.signaledValue
+#endif
 int mtl_probe_memory_demand(void) {
     mtl_init();int checked=raw_write_domain_probe()+upstream_probe()+pool_ids_probe()+gmem_list_gen_probe(),negative=getenv("OOT_MEMORY_PROBE_NEGATIVE")?atoi(getenv("OOT_MEMORY_PROBE_NEGATIVE")):0;
     size_t page=(size_t)getpagesize();void *raw=NULL;
@@ -166,7 +169,7 @@ int mtl_probe_memory_demand(void) {
             ((uint32_t *)handles)[37]=2;cached=pool_input_get(&S.ssbo[5][0],4);
             if(cached->gpu==before||!(((const uint64_t *)cached->ids.bytes)[0]&4))MDIE("CPU write kept a stale descriptor snapshot");checked++;
             before=cached->gpu;tex_t host_write={0};host_write.mem=handles;host_write.L.size=handle_size;
-            if(!wb_target_lock(&host_write))MDIE("descriptor writeback fixture lost its pool");
+            if(!wb_target_lock(&host_write,UINT64_MAX))MDIE("descriptor writeback fixture lost its pool");
             void *token=nvn_dirty_gpu_write_begin(handles,handle_size);((uint32_t *)handles)[37]=3;nvn_dirty_gpu_write_end(token);pthread_mutex_unlock(&g_mu);
             cached=pool_input_get(&S.ssbo[5][0],4);
             if(cached->gpu==before||cached->cpu[37]!=3)MDIE("host GPU writeback kept a stale descriptor snapshot");checked++;
@@ -245,7 +248,7 @@ int mtl_probe_memory_demand(void) {
         pool_inputs_wait(needed);
         if(negative!=6){
             if(g_pool_wait_prior!=prior+1||g_pool_wait_current!=current)MDIE("descriptor wait did not target its prior writer");checked++;
-            if(g_ev.signaledValue<producer||g_ev.signaledValue>=unrelated||unrelated_hold.signaledValue)MDIE("descriptor wait consumed unrelated later work producer=%llu unrelated=%llu GPU-done=%llu CPU-done=%llu released=%llu wait-ms=%.3f",producer,unrelated,g_ev.signaledValue,g_done,unrelated_hold.signaledValue,(double)(g_pool_wait_ns-ns0)/1e6);checked++;
+            if(gpu_done()<producer||gpu_done()>=unrelated||unrelated_hold.signaledValue)MDIE("descriptor wait consumed unrelated later work producer=%llu unrelated=%llu GPU-done=%llu CPU-done=%llu released=%llu wait-ms=%.3f",producer,unrelated,gpu_done(),g_done,unrelated_hold.signaledValue,(double)(g_pool_wait_ns-ns0)/1e6);checked++;
         }
         // Take the same immutable snapshot before releasing the unrelated work.
         // Later texture preparation may itself need independent GPU resources.
@@ -287,7 +290,7 @@ int mtl_probe_memory_demand(void) {
         S.tex_base=0;S.tex_pool_n=4;S.ssbo[5][0]=(p_bind_buf){.addr=(uintptr_t)handles,.size=handle_size};sh->pool_reads=nil;sh->rf.b[1].pool_sources=1;
         uint64_t waits=g_writer_waits;if(negative==8)atomic_store(&g_writer_boundary,0);
         pool_inputs_wait_range(&S.ssbo[5][0]);
-        if(negative!=9){if(g_writer_waits!=waits+1||g_ev.signaledValue>=logical||later.signaledValue)MDIE("writer boundary waited for unrelated commands");checked++;}
+        if(negative!=9){if(g_writer_waits!=waits+1||gpu_done()>=logical||later.signaledValue)MDIE("writer boundary waited for unrelated commands");checked++;}
         pool_input *captured=pool_input_get(&S.ssbo[5][0],0);uint64_t gpu=captured->gpu;
         first.signaledValue=1;later.signaledValue=1;
         prepare_shader_pools(sh);registry_lock();uint64_t table=descriptor_pool_gpu_need(&sh->rf.b[1],pool_demand_for(sh,&sh->rf.b[1]));registry_unlock();

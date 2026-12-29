@@ -4,7 +4,7 @@
    usage: gob_order_probe cpu | gpu3 | gpu4   (exit 0 pass, 1 fail, 77 no Metal device / no Metal 4 here)
    cpu:  the device rule; both orders against hand formulas over a whole GOB; the Switch 2's is the X1's with offset bits
          5 and 6 exchanged; nvn_bl_offset is the X1's; nvn_swizzle / nvn_deswizzle place every byte where the texture's
-         order says and read it back, and the other order does not.
+         order says and read it back, and the other order does not; nvn_swizzle_rect_bytes follows the order too.
    gpu3: nvn_deswz_gpu_encode (the untiling kernel) and nvn_texels_gpu_encode (ReadTexels / WriteTexels regions) give the
          CPU's bytes in both orders.
    gpu4: nvn_deswz_gpu_encode_m4, the encoder the game's uploads use, gives the CPU's bytes in both orders. */
@@ -38,6 +38,7 @@ static const tcase k_cases[] = {
     {"BC7 512x512 level 2", 1, 0x4d, 512, 512, 1, 3, 2, 0},
     {"RGBA8 3D 64x64x4", 2, 0x25, 64, 64, 4, 1, 0, 0},
     {"RGBA8 array 128x96, layer 2", 4, 0x25, 128, 96, 3, 1, 0, 2},
+    {"RGBA8 4x4", 1, 0x25, 4, 4, 1, 1, 0, 0},   /* one GOB: Ocarina of Time NS2's white and black 4x4 textures */
 };
 
 static nvn_texdesc desc_of(const tcase *c, unsigned s2) {
@@ -99,6 +100,20 @@ static void cpu_checks(void) {
             diff = 0;
             for (size_t r = 0; r < (size_t)g.rows * g.slices; r++) diff += memcmp(back + r * g.pitch, lin + r * g.pitch, g.rb) != 0;
             CHECK(diff, "%s order %u: read in the other order it is the same, so the order is not used", c->name, s2);
+            /* WriteTexels: a rectangle written alone puts its bytes where a write of the whole level puts them */
+            const uint32_t rects[3][4] = {{0, 0, g.rb, g.rows}, {g.rb / 4, g.rows / 4, g.rb / 2, g.rows / 2}, {g.rb / 2, g.rows - 1, 1, 1}};
+            for (int r = 0; r < 3; r++) {
+                uint32_t x0 = rects[r][0], y0 = rects[r][1], w = rects[r][2], h = rects[r][3], z = g.slices - 1;
+                uint8_t *part = calloc(1, g.size), *want = calloc(1, g.size);
+                CHECK(nvn_swizzle_rect_bytes(&d, c->level, c->layer, x0, y0, z, w, h, lin + ((size_t)z * g.rows + y0) * g.pitch + x0, g.pitch, part) == 0,
+                      "%s order %u: rectangle %d refused", c->name, s2, r);
+                for (uint32_t y = y0; y < y0 + h; y++)
+                    for (uint32_t x = x0; x < x0 + w; x++) {
+                        uint64_t o = g.base + nvn_bl_offset_order(x, y, z, g.rb, g.rows, g.th, g.td, s2); want[o] = st[o];
+                    }
+                CHECK(!memcmp(part, want, g.size), "%s order %u: rectangle %d is not in the texture's order", c->name, s2, r);
+                free(part); free(want);
+            }
             free(lin); free(back); free(st);
         }
 }

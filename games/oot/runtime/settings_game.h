@@ -67,11 +67,17 @@ static void settings_window_for(int mode) {
 static int settingsPendingOutput = -1;
 #if defined(GAME_OOT) && !TARGET_OS_IPHONE
 static int settingsOotCanvas;   /* the resolution row: index in settings_oot_canvases */
-static const struct { unsigned w, h; } settings_oot_canvases[] = {{1280,720},{1280,720},{1920,1080},{1920,1080},{2560,1440},{2560,1440},{3840,2160},{3840,2160},{1280,720},{0,0}};   /* the canvas of each runtime_oot_canvas_set index */
+static const struct { unsigned w, h; } settings_oot_canvases[] = {{1280,720},{1280,720},{1920,1080},{1920,1080},{2560,1440},{2560,1440},{3840,2160},{3840,2160},{1280,720},{0,0},{0,0},{0,0},{0,0}};   /* the canvas of each runtime_oot_canvas_set index */
 extern void runtime_oot_canvas_set(int index, int live);
+extern void runtime_oot_screen_canvas(unsigned *w, unsigned *h);
+/* The screen's 16:9 size with the 3D at full size (game_patches_ns2.c OOT_CANVAS_SCREEN_NATIVE). */
+enum { SETTINGS_OOT_SCREEN_NATIVE = 12 };
+static void settings_oot_canvas_size(int index, unsigned *w, unsigned *h) {
+ if(index==SETTINGS_OOT_SCREEN_NATIVE)runtime_oot_screen_canvas(w,h);else{*w=settings_oot_canvases[index].w;*h=settings_oot_canvases[index].h;}
+}
 /* The window is the size of the picture (user 2026-11-09): the canvas. */
 static void settings_oot_window_sync(void) {
- unsigned w=settings_oot_canvases[settingsOotCanvas].w;
+ unsigned w,h;settings_oot_canvas_size(settingsOotCanvas,&w,&h);(void)h;
  if(!w)w=runtime_handheld_mode()?1920:2048;
  settings_window_size(w,w*9/16,runtime_aspect_ratio()>0?runtime_aspect_ratio():16.0/9);
 }
@@ -82,7 +88,13 @@ static NSTimer *settingsRestoreTimer;
 /* The saved resolution choice (graphics-canvas.txt), or the default. Also the size the window opens at (frontend.m): it
    used to open at 1920x1080 and take the choice's size 1.5 s later, larger first and then smaller once 720p became the
    default (user 2026-11-10: "窗口 为什么 先变大 后变小？"). */
-static int settings_oot_canvas_saved(void){int v;return settings_read_int("graphics-canvas.txt",&v)&&((v>=0&&v<=7)||v==8)?v==8?0:v:1;}   /* 6 and 7: 4K from 2K and native 4K, since 2026-11-18 */
+static int settings_oot_canvas_saved(void) {
+ /* 6 and 7: 4K from 2K and native 4K, since 2026-11-18; OOT_CANVAS=<entry>: another default */
+ int v;const char *e=getenv("OOT_CANVAS");
+ if(!settings_read_int("graphics-canvas.txt",&v))v=e&&*e?atoi(e):1;
+ if(v==8)return 0;
+ return (v>=0&&v<=7)||v==SETTINGS_OOT_SCREEN_NATIVE?v:1;
+}
 /* 自适应窗口分辨率 (user 2026-12-08: "自适应在哪？"; Tears of the Kingdom's switch, d352cfe6): on, the picture takes the window's
    shape and size. The aspect ratio is the window's (0.5..8; the 16:9 canvas with the 3D at that ratio, widened over the window
    as the Aspect ratio row does), so there are no bars; the canvas is the 16:9 size that covers the window's pixels both
@@ -161,7 +173,9 @@ static void settings_restore_begin(void) {
   else if(!strcmp(word,"off")||!strcmp(word,"off\n")){nvn_fps_lock_set(0);dm_gfx_set_flag("mfx_interp",MFX_OFF);}
  }
 #if defined(GAME_OOT) && !TARGET_OS_IPHONE
- else if(!getenv("TOTK_MFX"))nvn_fps_lock_set(30);   /* no frame mode saved: locked at 30 (user 2026-11-10: "游戏 默认 锁30 启动"); the panel's "off" is saved as a choice and stays off */
+ else if(!getenv("TOTK_MFX")){   /* no frame mode saved: locked at 30 (user 2026-11-10: "游戏 默认 锁30 启动"), or at OOT_FPS_LOCK; the panel's "off" is saved as a choice and stays off */
+  const char *e=getenv("OOT_FPS_LOCK");int n=e?atoi(e):0;nvn_fps_lock_set(n>0&&totk_fps_limit_valid(n)?n:30);
+ }
 #endif
 #if defined(GAME_OOT) && !TARGET_OS_IPHONE
  runtime_oot_touchpad_set(!settings_read_int("ocarina-touchpad.txt",&v)||v!=0);
@@ -704,10 +718,12 @@ static TOTKSettingRow *settings_oot_profile_row(void) {
 #if defined(GAME_OOT) && !TARGET_OS_IPHONE
 /* The resolution row: the canvas and the 3D picture together, in force at once. */
 static TOTKSettingRow *settings_oot_output_row(void) {
+ unsigned sw,sh;runtime_oot_screen_canvas(&sw,&sh);
  return settings_row(settings_text("分辨率","Resolution"),
   @[settings_text("720p（480p 放大）","720p (from 480p)"),settings_text("720p（原生，默认）","720p (native, default)"),settings_text("1080p（720p 放大）","1080p (from 720p)"),settings_text("1080p（原生）","1080p (native)"),settings_text("2K（1080p 放大）","2K (from 1080p)"),settings_text("2K（2560×1440 原生）","2K (2560×1440 native)"),
-    settings_text("4K（2K 放大）","4K (from 2K)"),settings_text("4K（3840×2160 原生）","4K (3840×2160 native)")],   /* user 2026-11-18: "设置里 添加 4k（2k放大）和 原生4k 分辨率支持"; the window textures are 3840x2160 and the render target pool has the room (game_patches_ns2.c patch_oot_window_textures, patch_oot_render_target_pool) */
-  @[@0,@1,@2,@3,@4,@5,@6,@7],^int{return settingsOotCanvas;},^(int v){
+    settings_text("4K（2K 放大）","4K (from 2K)"),settings_text("4K（3840×2160 原生）","4K (3840×2160 native)"),
+    [NSString stringWithFormat:settings_text("屏幕大小（%u×%u）","Screen size (%u×%u)"),sw,sh]],   /* user 2026-11-18: "设置里 添加 4k（2k放大）和 原生4k 分辨率支持"; the window textures are 3840x2160 and the render target pool has the room (game_patches_ns2.c patch_oot_window_textures, patch_oot_render_target_pool) */
+  @[@0,@1,@2,@3,@4,@5,@6,@7,@(SETTINGS_OOT_SCREEN_NATIVE)],^int{return settingsOotCanvas;},^(int v){
    settingsOotCanvas=v;runtime_oot_canvas_set(v,1);settings_save_int("graphics-canvas.txt",v,"resolution");dispatch_async(dispatch_get_main_queue(),^{settings_oot_window_sync();});});
 }
 #endif

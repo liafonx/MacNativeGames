@@ -34,6 +34,12 @@ extern void mtl_sub_snapshot_ubos_cap(const uint64_t *h, int n, void *cap);
 extern void mtl_sub_snapshot_ubos_rest(const uint64_t *h, int n, int ncur, uint64_t top, void *cap);
 extern void mtl_sub_index(const uint64_t *h, int n);
 
+#ifdef GAME_OOT
+void mtl_aq_sync(uint64_t fence);   // oot_async_queue.inc: what is replayed from now on comes after all work up to this fence
+#else
+#define mtl_aq_sync(fence) ((void)0)
+#endif
+
 typedef struct qo_q qo_q;
 typedef struct qo_item {
     struct qo_item *next; qo_q *Q;
@@ -318,7 +324,7 @@ static int qo_pump_n(int one_item) {
             free(best); qo_psync_resolve(); pthread_mutex_unlock(&g_qo_mu); runs++;
             if (one_item) break; else continue;
         }
-        if (best->wsync) { best->Q->head = best->next; if (!best->Q->head) best->Q->tail = NULL; best->Q->seq_done = best->qseq; free(best); qo_psync_resolve(); pthread_mutex_unlock(&g_qo_mu); continue; }
+        if (best->wsync) { mtl_aq_sync(best->wsync->fence); best->Q->head = best->next; if (!best->Q->head) best->Q->tail = NULL; best->Q->seq_done = best->qseq; free(best); qo_psync_resolve(); pthread_mutex_unlock(&g_qo_mu); continue; }
         if (best->started && best->wval && !best->force) { if (mtl_qo_event_gpu_projected(best->wval)) g_qo_gpu_resumes++; else g_qo_cpu_resumes++; }
         pthread_mutex_unlock(&g_qo_mu);
         qo_ev_add(QE_RUN, best->Q->q, best->seq, (uint64_t)best->started, (uint64_t)best->next_h);
@@ -684,9 +690,10 @@ static int qo_sync_wait(const sync_t *s, uint64_t timeout) {
     return ok;
 }
 static void qo_queue_wait_sync(const NVNqueue *q, const sync_t *s) {
-    if (!qo_on() || !(s->fenced & 8)) return;
+    if (!qo_on() || !(s->fenced & 8)) { mtl_aq_sync(s->fence); return; }
     pthread_mutex_lock(&g_qo_mu);
-    if (s->fenced & 8) {
+    if (!(s->fenced & 8)) mtl_aq_sync(s->fence);
+    else {
         qo_q *Q = qo_queue(q); qo_item *it = calloc(1, sizeof *it); if (!it) die("guest queue item");
         it->Q = Q; it->seq = ++g_qo_seq; it->qseq = ++Q->seq_in; it->wsync = s; it->parked_ns = now_ns(); it->flushed = 1;
         if (Q->head) { Q->tail->next = it; Q->tail = it; } else Q->head = Q->tail = it;
