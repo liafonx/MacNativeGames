@@ -190,7 +190,7 @@ class ResolutionRow(Compiled):
         self.assertEqual(self.offered, [0, 1, 2, 3, 4, 5, 6, 7, 12])
         self.assertEqual(len(self.labels), len(self.offered))
         label = dict(zip(self.offered, self.labels))
-        self.assertEqual(label[self.screen_native], ('屏幕大小（%u×%u 原生）', 'Screen size (%u×%u native)'))
+        self.assertEqual(label[self.screen_native], ('屏幕大小（%u×%u）', 'Screen size (%u×%u)'))
         self.assertEqual(label[6], ('4K（2K 放大）', '4K (from 2K)'))
         self.assertEqual(label[7], ('4K（3840×2160 原生）', '4K (3840×2160 native)'))
         self.assertEqual(self.canvases[6][:2], (3840, 2160))

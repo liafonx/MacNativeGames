@@ -722,7 +722,7 @@ static TOTKSettingRow *settings_oot_output_row(void) {
  return settings_row(settings_text("分辨率","Resolution"),
   @[settings_text("720p（480p 放大）","720p (from 480p)"),settings_text("720p（原生，默认）","720p (native, default)"),settings_text("1080p（720p 放大）","1080p (from 720p)"),settings_text("1080p（原生）","1080p (native)"),settings_text("2K（1080p 放大）","2K (from 1080p)"),settings_text("2K（2560×1440 原生）","2K (2560×1440 native)"),
     settings_text("4K（2K 放大）","4K (from 2K)"),settings_text("4K（3840×2160 原生）","4K (3840×2160 native)"),
-    [NSString stringWithFormat:settings_text("屏幕大小（%u×%u 原生）","Screen size (%u×%u native)"),sw,sh]],   /* user 2026-11-18: "设置里 添加 4k（2k放大）和 原生4k 分辨率支持"; the window textures are 3840x2160 and the render target pool has the room (game_patches_ns2.c patch_oot_window_textures, patch_oot_render_target_pool) */
+    [NSString stringWithFormat:settings_text("屏幕大小（%u×%u）","Screen size (%u×%u)"),sw,sh]],   /* user 2026-11-18: "设置里 添加 4k（2k放大）和 原生4k 分辨率支持"; the window textures are 3840x2160 and the render target pool has the room (game_patches_ns2.c patch_oot_window_textures, patch_oot_render_target_pool) */
   @[@0,@1,@2,@3,@4,@5,@6,@7,@(SETTINGS_OOT_SCREEN_NATIVE)],^int{return settingsOotCanvas;},^(int v){
    settingsOotCanvas=v;runtime_oot_canvas_set(v,1);settings_save_int("graphics-canvas.txt",v,"resolution");dispatch_async(dispatch_get_main_queue(),^{settings_oot_window_sync();});});
 }
