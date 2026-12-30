@@ -14,6 +14,7 @@ SWITCHES = ('TOTK_REALTIME', 'TOTK_HIGHFPS_FIX', 'TOTK_FADE_FIX', 'TOTK_EXCL_ACQ
             'TOTK_ROMFS_PATCHES_OUT', 'TOTK_ASPECT', 'TOTK_ASPECT_VERT', 'TOTK_LOD_SCALE', 'TOTK_FAR_SCALE',
             'TOTK_FOV_SCALE', 'TOTK_SHADOW_SCALE', 'TOTK_EXPORT_IOS', 'TOTK_VR_HEADLOOK', 'TOTK_VR_CONTROL',
             'TOTK_CAMERA_SETTINGS', 'TOTK_MOUSE_DIRECT')
+SCREEN_FRAMEWORKS = ['-framework', 'CoreFoundation', '-framework', 'CoreGraphics']   # runtime/native_screen.h asks for the screen's size
 
 
 @unittest.skipUnless(sys.platform == 'darwin', 'the native ARM64 harness builds and runs on macOS')
@@ -31,7 +32,7 @@ class Tk2MouseCameraTests(unittest.TestCase):
              '-DGAME_TOTK2=1', '-DGAME_NS2=1', '-I' + str(TOTK / 'runtime'),
              '-I' + str(TOTK / 'third_party/d2r_gfx/gfx/nvn/include'),
              str(ROOT / 'tests/test_tk2_mouse_camera.c'), str(TOTK / 'runtime/game_patches_ns2.c'),
-             '-o', str(cls.executable)],
+             *SCREEN_FRAMEWORKS, '-o', str(cls.executable)],
             capture_output=True, text=True)
         if build.returncode:
             cls.directory.cleanup()
@@ -268,7 +269,7 @@ int main(void) {
              ['-DGAME_TOTK2=1', '-DGAME_NS2=1', '-DLINK_REAL_PATCHES=1',
               '-I' + str(TOTK / 'runtime'),
               '-I' + str(TOTK / 'third_party/d2r_gfx/gfx/nvn/include'),
-              str(TOTK / 'runtime/game_patches_ns2.c')]),
+              str(TOTK / 'runtime/game_patches_ns2.c'), *SCREEN_FRAMEWORKS]),
             ('non-tk2-v143', 'OK non-tk2',
              ['-DGAME_TOTK_RT=1', '-DNON_TK2_TARGET=1']),
             ('non-tk2-bw2', 'OK non-tk2',

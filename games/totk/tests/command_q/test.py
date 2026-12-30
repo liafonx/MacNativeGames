@@ -8,7 +8,7 @@ source = pathlib.Path(__file__).with_name("probe.m")
 with tempfile.TemporaryDirectory(prefix="totk-command-q-") as work:
     binary = pathlib.Path(work) / "probe"
     subprocess.run([
-        "xcrun", "clang", "-std=c11", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+        "xcrun", "clang", "-std=c11", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-DGAME_TOTK_RT=1",
         "-Wno-deprecated-declarations", "-I" + str(source.parents[2] / "third_party/d2r_gfx/gfx/nvn/include"), str(source), "-framework", "Cocoa",
         "-framework", "QuartzCore", "-framework", "Metal", "-framework", "CoreVideo", "-framework", "IOKit",
         "-o", str(binary),

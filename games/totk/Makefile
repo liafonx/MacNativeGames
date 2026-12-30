@@ -410,7 +410,7 @@ probe-metalfx-interp:
 # CPU only: dirty-page tracker, "set read-only" racing "unprotect before a host write" (from D2R Mobile ef9b1ff), with a negative control.
 probe-dirty-race:
 	@mkdir -p build analysis
-	xcrun clang $(GAME_DEFINE) -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-function -Ithird_party/d2r_gfx/gfx/nvn tests/dirty_race/probe.c -o build/dirty-race-probe
+	xcrun clang $(GAME_DEFINE) -std=gnu11 -O1 -Wall -Wextra -Werror -Wno-unused-function -Ithird_party/d2r_gfx/gfx/nvn -Iruntime tests/dirty_race/probe.c -o build/dirty-race-probe
 	build/dirty-race-probe | tee analysis/dirty-race-probe.log
 
 .PHONY: probe-pool-index

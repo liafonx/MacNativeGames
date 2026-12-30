@@ -15,7 +15,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_nvn_dirty_reuse_race import variants   # noqa: E402
+from test_nvn_dirty_reuse_race import runtime_path, variants   # noqa: E402
 
 HARNESS = Path(__file__).with_name('nvn_dirty_retire_race.c')
 
@@ -25,7 +25,7 @@ def run_race(dirty, *defines):
     out = Path(tempfile.mkdtemp())
     try:
         exe = out / 'race'
-        subprocess.run(['xcrun', 'clang', '-std=gnu11', '-O1', '-g', '-Wall', f'-DDIRTY_C="{dirty}"', *defines,
+        subprocess.run(['xcrun', 'clang', '-std=gnu11', '-O1', '-g', '-Wall', f'-DDIRTY_C="{dirty}"', *runtime_path(dirty), *defines,
                         str(HARNESS), '-o', str(exe)], check=True, capture_output=True, text=True)
         r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
         return r.returncode, r.stdout + r.stderr

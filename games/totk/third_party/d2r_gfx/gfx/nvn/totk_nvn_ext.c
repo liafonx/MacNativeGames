@@ -92,7 +92,9 @@ NVN(nvnTextureGetTextureAddress, NVNtextureAddress, const NVNtexture *t) {
     const tex_t *o=CTX(t);
     if(o->pool){
         nvn_pool_mark_addressed(o->pool);
+#ifdef MTL_RANGE_ADDRESSED
         mtl_range_addressed(o->mem,(uint64_t)o->L.size);   // of a large pool only this picture's bytes (nvn_pool_parts.inc)
+#endif
     }
     return (NVNtextureAddress)(uintptr_t)o->mem;
 }

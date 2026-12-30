@@ -43,7 +43,7 @@ def entry(key):
 class EffectSwitches(unittest.TestCase):
     def test_the_editions_keys(self):
         table = branch(FX, '#else\nstatic const fx_effect k_fx[] = {', '\n};\n')   # Tears of the Kingdom's; Breath of the Wild has its own
-        self.assertIn('{"grass", "草", "Grass", {"585529d8feb23086"}, {0}},', branch(table, '#ifdef GAME_TOTK2', '#else'))
+        self.assertIn('{"grass", "草", "Grass", {"585529d8feb23086"}, {0}},', branch(table, '#elif defined(GAME_TOTK2)', '#else'))
         fog = branch(table[table.index('#endif'):], '#ifdef GAME_TOTK2', '#else')
         self.assertIn('{"vfog", "体积雾", "Volumetric fog", {"09580d2dc100914e"}, {0}},', fog)
         self.assertIn('{"fog", "雾效", "Fog", {"c0c7e790027dc8ec/852152c41dc0b7e0", "02f9ff22cd06b25e/98d33884371af567"}, {0}},', fog)

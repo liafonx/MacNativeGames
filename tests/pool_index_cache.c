@@ -7,6 +7,14 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 #define MLOG(...) ((void)0)
 #define MDIE(...) do { fprintf(stderr, __VA_ARGS__); abort(); } while (0)
 static void pool_res(pidx_ent *p, int mode) { assert(mode == 1); p->res = 1; }
+static pidx_ent *pool_query(uintptr_t addr, uint64_t len);
+/* nvn_pool_parts.inc's, for pools that enter the residency set whole */
+static pidx_ent *pool_find_resident(uintptr_t addr, uint64_t len, int origin, const pidx_ent **part) {
+    pidx_ent *p = pool_query(addr, len);
+    if (p) pool_res(p, origin);
+    *part = p;
+    return p;
+}
 #include "lookup.inc"
 
 static pidx_query_cache direct;
@@ -147,7 +155,7 @@ static void benchmark(void) {
             if (e) assert(e->buf == p->buf);
             else {
                 misses++;
-                pool_tls_keep(p, a);
+                pool_tls_keep(p, p, a);
                 assert(g_ptls[g_ptls_last].buf == p->buf);
             }
         }

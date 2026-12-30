@@ -96,7 +96,7 @@ class VariantLibs(unittest.TestCase):
                 patch.object(build_app.subprocess, 'run', side_effect=fake_metal):
             build_app.step_shader_libs(self.tree, self.logs, version='tk2')
         vf.assert_called_once_with('tk2')
-        libs = self.tree/'build/shader-libs'
+        libs = build_app.shader_lib_folder(self.tree, 'tk2')
         self.assertIn('-fbracket-depth=1024', calls[deep_digest])
         self.assertNotIn('-fbracket-depth=1024', calls[self.good])
         self.assertEqual(json.loads((libs/'variants-tk2.json').read_text()), sorted([self.good, deep_digest]))
@@ -111,7 +111,7 @@ class VariantLibs(unittest.TestCase):
         extra_digest = hashlib.sha256(extra_text.encode()).hexdigest()
         (archive_variants/f'{extra_digest}.metal').write_text(extra_text)
         self.build()
-        libs = self.tree/'build/shader-libs'
+        libs = build_app.shader_lib_folder(self.tree, 'v143')
         self.assertFalse((libs/f'{extra_digest}.metallib').exists())
         self.assertEqual(json.loads((libs/'variants-v143.json').read_text()), [self.good])
 
@@ -140,7 +140,7 @@ class VariantLibs(unittest.TestCase):
         with patch.object(build_app, 'metal_compiler', return_value=(str(self.compiler), 'fake 1', dict(os.environ))), \
                 patch.object(build_app, 'variant_folder', return_value=empty_player), patch.object(build_app, 'say'):
             build_app.step_shader_libs(self.tree, self.logs, version='tk2')
-        libs = self.tree/'build/shader-libs'
+        libs = build_app.shader_lib_folder(self.tree, 'tk2')
         self.assertEqual(json.loads((libs/'variants-tk2.json').read_text()), [])
         # mac_pipelines then records a patched variant during packaging; the next build or update_runtime --shader-libs picks it up.
         archive_variants = self.tree/'build/mac-pipelines/tk2/cache/variants'; archive_variants.mkdir(parents=True)
@@ -252,7 +252,7 @@ class Botw2VariantLibs(unittest.TestCase):
         startup = hashlib.sha256(b'// bw2 startup shader').hexdigest()
         report = {'version': 'bw2', 'chain': build_app.shader_chain(), 'shaders': 2000, 'files': {'a_b.metal': startup}}
         bundle = self.tree/'build/shader-bundles/ShaderData-bw2.bundle'
-        def fake_seal(b, seed, libs, version, logs, bundle_id):
+        def fake_seal(b, seed, libs, version, logs, bundle_id, lib_stamp=None):
             (b/'Contents/_CodeSignature').mkdir(parents=True, exist_ok=True)
             (b/'Contents/_CodeSignature/CodeResources').write_bytes(b'sig')
             return b

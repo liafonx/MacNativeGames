@@ -513,7 +513,7 @@ class Ns2ModInstall(unittest.TestCase):
     def _ns2_args(self, dump, **overrides):
         base = dict(game=dump, keys=None, platform='macos', update=None, dlc=None, mod=None, install_mod_romfs=False,
                     out=self.root/'Out.app', work=self.root/'work', shared_fonts=None, native_5k=False,
-                    mac_game_data='app', ios_game_data='app', device_gpu=None)
+                    mac_game_data='app', ios_game_data='app', device_gpu=None, button_icons=None)
         base.update(overrides)
         return types.SimpleNamespace(**base)
 

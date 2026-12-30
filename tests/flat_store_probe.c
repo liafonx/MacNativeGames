@@ -19,7 +19,8 @@ static void die(const char *fmt, ...) {
     exit(1);
 }
 
-enum { OP_BIND_UBO = 1, OP_CALL = 2 };
+enum { OP_BIND_UBO = 1, OP_CALL = 2, OP_BIND_SSBO = 3 };
+int nvn_ssbo_snap_lists(void) { return 0; }   /* nvn_mtl.m: storage buffer ranges are not copied */
 typedef struct { uint32_t op, size; } op_hdr;
 typedef struct { uint32_t stage, index; uint64_t addr, size; } p_bind_buf;
 typedef struct {

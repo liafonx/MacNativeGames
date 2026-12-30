@@ -23,8 +23,13 @@ HARNESS = Path(__file__).with_name('nvn_dirty_reuse_race.c')
 CLANG = ['xcrun', 'clang', '-std=gnu11']
 
 
+def runtime_path(tracker):
+    """The game's runtime/ on the include path, as its build has it."""
+    return ['-iquote', str(tracker.parents[4] / 'runtime')]
+
+
 def preprocessed(tracker, switches):
-    return subprocess.run([*CLANG, '-E', '-P', *switches, str(tracker)], check=True, capture_output=True, text=True).stdout
+    return subprocess.run([*CLANG, '-E', '-P', *runtime_path(tracker), *switches, str(tracker)], check=True, capture_output=True, text=True).stdout
 
 
 def switch_sets(makefile):
@@ -52,7 +57,7 @@ def run_race(tracker, switches, text, seconds=0.5):
     try:
         exe = out / 'race'
         built = subprocess.run([*CLANG, '-O1', '-g', '-Wall', '-Werror', f'-DDIRTY_C="{tracker}"', f'-DRANDOM_SECONDS={seconds}',
-                                *has, *switches, str(HARNESS), '-o', str(exe)], capture_output=True, text=True)
+                                *runtime_path(tracker), *has, *switches, str(HARNESS), '-o', str(exe)], capture_output=True, text=True)
         if built.returncode:
             return built.returncode, built.stderr
         r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)

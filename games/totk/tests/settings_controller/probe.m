@@ -1,5 +1,6 @@
 /* Actual settings view, shortcut latch and gamepad routing; no game files or player settings. */
 #define FRONTEND_REAL_GAMEPAD
+#define SETTINGS_TILT_HOOKS 1   /* gamepad.m below has the tilt functions of settings_panel.h */
 #define main command_q_main
 #include "../command_q/probe.m"
 #undef main

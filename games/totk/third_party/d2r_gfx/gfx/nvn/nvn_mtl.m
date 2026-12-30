@@ -126,7 +126,7 @@ extern __thread sigjmp_buf *runtime_fault_guard;   // runtime/loader.c: a guarde
 #include <stdio.h>
 #include <stdlib.h>
 #ifdef GAME_TOTK2
-#include "../../../../runtime/host_yield.h"   /* a yield that keeps the thread's priority */
+#include "host_yield.h"   /* a yield that keeps the thread's priority */
 #else
 #define host_yield sched_yield
 #endif

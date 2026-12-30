@@ -59,7 +59,7 @@ class Tk2ArchiveClose(unittest.TestCase):
     def test_the_limit_starts_when_the_warm_up_files_close(self):
         par = (NVN / 'totk_pipeline_archive.h').read_text()
         note = body(par, 'static void par_open_note(NSString *name) {')
-        self.assertTrue(note.split('\n', 1)[1].startswith('#ifdef GAME_TOTK2\n    if (!g_par_lru_live) return;\n#endif\n'), note)
+        self.assertTrue(note.split('\n', 1)[1].startswith('#if defined(GAME_TOTK2) || defined(GAME_BOTW2)\n    if (!g_par_lru_live) return;\n#endif\n'), note)
         close = body(par, 'static void par_close_all(const char *why) {')
         self.assertIn('if (par_close_off()) return;', close)
         # only the first call closes the files; later ones find the limit running
@@ -71,14 +71,14 @@ class Tk2ArchiveClose(unittest.TestCase):
         self.assertGreater(close.index('old = nil;'), close.rindex('pthread_mutex_unlock(&g_par_mu);'))
         before = par[:par.index('static void par_close_all(')]
         last_directive = [l for l in before.splitlines() if l.startswith('#')][-1]
-        self.assertEqual(last_directive, '#ifdef GAME_TOTK2')
+        self.assertEqual(last_directive, '#if defined(GAME_TOTK2) || defined(GAME_BOTW2)')
 
     def test_the_warm_up_and_the_start_up_fill_close_their_files(self):
         mtl = (NVN / 'nvn_mtl.m').read_text()
         for why in ('预热结束', '填充完成', '没有预热'):
             self.assertEqual(mtl.count(f'par_close_all("{why}")'), 1, why)
             before = mtl[:mtl.index(f'par_close_all("{why}")')]
-            self.assertEqual([l for l in before.splitlines() if l.startswith('#')][-1], '#ifdef GAME_TOTK2', why)
+            self.assertEqual([l for l in before.splitlines() if l.startswith('#')][-1], '#if defined(GAME_TOTK2) || defined(GAME_BOTW2)', why)
             self.assertIn(f'if (!g_compute_archive_tool) par_close_all("{why}");', mtl)
         start = body(mtl, 'static void warm_start(void) {')
         self.assertLess(start.index('par_close_all("没有预热")'), start.index('warm_light();'))

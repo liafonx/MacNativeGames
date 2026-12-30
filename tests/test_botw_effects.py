@@ -29,6 +29,12 @@ def branch(text, start, end):
     return text[i:text.index(end, i)]
 
 
+def page_rows(own):
+    """The page's row function as 1.9.0 and 1.6.0 (own) or the NS2 edition compile it."""
+    rows = branch(PAGE, 'settings_effect_rows(void) {', '\n}\n')
+    return re.sub(r'#ifdef SETTINGS_BOTW_PAGE\n(.*?)#else\n(.*?)#endif\n', lambda m: m[1 if own else 2], rows, flags=re.S)
+
+
 class AoSwitch(unittest.TestCase):
     def test_the_botw_helper_returns_unoccluded_first_when_bit_0_is_set(self):
         body = helper('k_ssao_helper_botw').split('static inline float totk_ssao_botw(')[1]
@@ -218,16 +224,18 @@ class Page(unittest.TestCase):
         self.assertIn('settings_botw_effects_reset();', branch(reset, '#if defined(SETTINGS_BOTW_PAGE) || defined(GAME_BOTW2)', '#endif'))
 
     def test_rows_in_the_order_of_143(self):
-        rows = branch(PAGE, 'settings_effect_rows(void) {', '\n}\n')
-        lut = branch(rows, ' NSString *lut=', '#endif')                     # ours, not 1.4.3's: the test below
-        rows = rows.replace(lut, '')
-        titles = re.findall(r'settings_text\("[^"]*","([^"]+)"\)|(settings_botw_(?:fov|shadow|dof)_row\(\)|settings_botw_distance_row\([01]\))', rows)
-        self.assertEqual([a or b for a, b in titles][1:12],                # [0] is "Not in this version"
-                         ['settings_botw_fov_row()', 'settings_botw_distance_row(1)', 'settings_botw_distance_row(0)',
-                          'settings_botw_shadow_row()', 'Anti-aliasing method', 'Anti-aliasing quality', 'MetalFX replaces it',
-                          'Off', 'Original', 'settings_botw_dof_row()', 'Sharpening'])   # 1.4.3's anti-aliasing rows in 1.4.3's place
-        self.assertIn('if(!strcmp(dm_gfx_fx_id(i),"shadow"))continue;', rows)
-        self.assertIn('if(!dm_gfx_fx_available(i)){[rows addObject:settings_fixed(t,none)];continue;}', rows)
+        for own, lod, far, dof in ((1, 'settings_botw_distance_row(1)', 'settings_botw_distance_row(0)', 'settings_botw_dof_row()'),
+                                   (0, 'Model detail distance (LOD)', 'Render distance', 'Depth of field')):
+            with self.subTest(game='1.9.0 and 1.6.0' if own else 'NS2'):
+                rows = page_rows(own)
+                lut = branch(rows, ' NSString *lut=', '#endif')             # ours, not 1.4.3's: the test below
+                rows = rows.replace(lut, '')
+                titles = re.findall(r'settings_text\("[^"]*","([^"]+)"\)|(settings_botw_(?:fov|shadow|dof)_row\(\)|settings_botw_distance_row\([01]\))', rows)
+                self.assertEqual([a or b for a, b in titles][1:12],        # [0] is "Not in this version"
+                                 ['settings_botw_fov_row()', lod, far, 'settings_botw_shadow_row()', 'Anti-aliasing method',
+                                  'Anti-aliasing quality', 'MetalFX replaces it', 'Off', 'Original', dof, 'Sharpening'])   # 1.4.3's anti-aliasing rows in 1.4.3's place
+                self.assertIn('if(!strcmp(dm_gfx_fx_id(i),"shadow"))continue;', rows)
+                self.assertIn('if(!dm_gfx_fx_available(i)){[rows addObject:settings_fixed(t,none)];continue;}', rows)
 
     def test_the_view_rows_are_working_rows(self):
         dist = branch(PAGE, 'static TOTKSettingRow *settings_botw_distance_row(int lod) {', '\n}\n')
@@ -242,7 +250,7 @@ class Page(unittest.TestCase):
         dof = branch(PAGE, 'static TOTKSettingRow *settings_botw_dof_row(void) {', '\n}\n')
         self.assertIn('if(!runtime_dof_available())return settings_fixed(t,settings_text("这个版本没有","Not in this version"));', dof)
         self.assertIn('runtime_setting_save("graphics-dof.txt",v?"on":"off","depth of field")', dof)
-        self.assertNotIn('settings_fixed(settings_text("景深"', PAGE)
+        self.assertNotIn('settings_fixed(settings_text("景深"', page_rows(1))
 
     def test_the_view_files_are_restored_unless_locked_and_reset(self):
         restore = branch(PAGE, 'static void settings_effects_restore(void) {', '\n}\n')

@@ -23,6 +23,7 @@ void mtl_pool_forget_address(const void *owner);
 void mtl_pool_code_address(const void *mem, uint64_t size);   // a shader-code pool's own address: kept out of the raw pool table
 uint64_t mtl_pool_part_min(void);   // nvn_pool_parts.inc: a pool of this many bytes or more enters the residency set in parts (0: none does)
 void mtl_range_addressed(const void *mem, uint64_t size);   // the game knows the GPU address of these bytes of a large pool
+#define MTL_RANGE_ADDRESSED 1   // for totk_nvn_ext.c, which games/cp77 builds with its own nvn_mtl.h
 void mtl_pool_addressed_whole(const void *mem, uint64_t size);   // ... of the pool itself
 #ifdef GAME_OOT
 int mtl_frame_wait(uint64_t fence, uint64_t timeout_ns);   // the game's frame wait (oot_frame_wait.inc): 1 when it ended before `fence` was done
