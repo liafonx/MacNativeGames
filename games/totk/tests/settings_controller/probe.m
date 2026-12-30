@@ -10,11 +10,12 @@
 void runtime_feedback_attach(GCController *c){(void)c;}
 void runtime_feedback_detach(GCController *c){(void)c;}
 void runtime_feedback_quiet(void){}
-int runtime_gyro_enabled(void){return 0;}
+static int probeGyro,probeTilt;
+int runtime_gyro_enabled(void){return probeGyro;}
 void runtime_motion_mouse(int on){(void)on;}
 int runtime_motion_controller_live(void) { return 0; }   /* tilt mode's gate (runtime/gamepad.m) */
 int runtime_motion_read(RuntimeMotionState *out, int max) { (void)out; (void)max; return 0; }   /* tilt mode reads the pose shown */
-void runtime_motion_tilt(int on) { (void)on; }
+void runtime_motion_tilt(int on) { probeTilt = on; }
 void runtime_motion_feed_tilt(const double a[3], const double g[3], uint64_t t) { (void)a; (void)g; (void)t; }
 void runtime_motion_feed_mouse(const double a[3],const double g[3],uint64_t n){(void)a;(void)g;(void)n;}
 uint64_t runtime_keyboard_buttons(void){return 0;}
@@ -44,6 +45,12 @@ int main(int argc,char **argv){@autoreleasepool{
  hidPad.buttons=1ull<<4;refresh_gamepads();hidPad.buttons=(1ull<<4)|(1ull<<5);refresh_gamepads();
  CHECK(!runtime_gamepad_settings_requested());runtime_gamepad_read(&out);CHECK(!out.buttons&&textCapture==2);
  hidPad.buttons=0;refresh_gamepads();runtime_gamepad_read(&out);CHECK(textCapture==0);
+ probeGyro=1;   /* a game with a six-axis device: the click turns tilt mode on, the next one off */
+ for(int on=1;on>=0;on--){
+  hidPad.buttons=1ull<<4;refresh_gamepads();hidPad.buttons=(1ull<<4)|(1ull<<5);refresh_gamepads();CHECK(runtime_tilt_active()==on&&probeTilt==on);
+  hidPad.buttons=0;refresh_gamepads();runtime_gamepad_read(&out);CHECK(runtime_tilt_active()==on);
+ }
+ probeGyro=0;
  NSString *saved=[@(argv[1]) stringByAppendingPathComponent:@"controller-settings.txt"];
  runtime_gamepad_settings_button_set(10);CHECK(runtime_gamepad_settings_button()==-1&&![NSFileManager.defaultManager fileExistsAtPath:saved]);
  CHECK([@"menu\n" writeToFile:saved atomically:YES encoding:NSUTF8StringEncoding error:nil]);

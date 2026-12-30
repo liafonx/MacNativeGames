@@ -13,7 +13,7 @@ TOTK = ROOT / 'games/totk'
 SWITCHES = ('TOTK_REALTIME', 'TOTK_HIGHFPS_FIX', 'TOTK_FADE_FIX', 'TOTK_EXCL_ACQUIRE', 'TOTK_OUTPUT_RES',
             'TOTK_ROMFS_PATCHES_OUT', 'TOTK_ASPECT', 'TOTK_ASPECT_VERT', 'TOTK_LOD_SCALE', 'TOTK_FAR_SCALE',
             'TOTK_FOV_SCALE', 'TOTK_SHADOW_SCALE', 'TOTK_EXPORT_IOS', 'TOTK_VR_HEADLOOK', 'TOTK_VR_CONTROL',
-            'TOTK_CAMERA_SETTINGS', 'TOTK_MOUSE_DIRECT')
+            'TOTK_CAMERA_SETTINGS', 'TOTK_MOUSE_DIRECT', 'TOTK_FIXED_RES')
 SCREEN_FRAMEWORKS = ['-framework', 'CoreFoundation', '-framework', 'CoreGraphics']   # runtime/native_screen.h asks for the screen's size
 
 

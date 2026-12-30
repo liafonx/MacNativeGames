@@ -20,7 +20,8 @@ static void die(const char *fmt, ...) {
 }
 
 enum { OP_BIND_UBO = 1, OP_CALL = 2, OP_BIND_SSBO = 3 };
-int nvn_ssbo_snap_lists(void) { return 0; }   /* nvn_mtl.m: storage buffer ranges are not copied */
+static int storage_copies;
+int nvn_ssbo_snap_lists(void) { return storage_copies; }   /* nvn_mtl.m: storage buffer ranges are copied as uniforms are */
 typedef struct { uint32_t op, size; } op_hdr;
 typedef struct { uint32_t stage, index; uint64_t addr, size; } p_bind_buf;
 typedef struct {
@@ -117,6 +118,31 @@ static void run_case(const char *name, const rec_item *items, size_t n) {
     free(ref_triples);
     free(ref_last);
     printf("ok: %s (in=%zu unique=%u)\n", name, n, ref_m);
+}
+
+/* A list that binds storage buffers only: with the copies on, each range is kept with its last bind (a text's glyph buffer
+   is filled again for the next frame before the list is replayed); with them off there is nothing to copy. */
+static void run_storage(void) {
+    static const rec_item items[] = {{0x9000, 256, 16}, {0x9000, 256, 48}, {0x5000, 64, 80}};
+    static const uint64_t want[] = {0x5000, 0x5040, 0x9000, 0x9100};
+    for (storage_copies = 1; storage_copies >= 0; storage_copies--) {
+        flat_lists fl = {0};
+        for (size_t i = 0; i < sizeof items / sizeof *items; i++) {
+            uint8_t buf[8 + sizeof(p_bind_buf)];
+            op_hdr h = {OP_BIND_SSBO, (uint32_t)sizeof buf};
+            p_bind_buf b = {0, 0, items[i].addr, items[i].size};
+            memcpy(buf, &h, 8);
+            memcpy(buf + 8, &b, sizeof b);
+            flat_note(&fl, &h, buf, items[i].off);
+        }
+        copy_prefix c = {0};
+        flat_store(&c, &fl, 128);
+        if (c.nubo != (storage_copies ? 2u : 0u)) die("FAIL [storage]: copies %d, nubo=%u", storage_copies, c.nubo);
+        if (storage_copies && (memcmp(c.ubo, want, sizeof want) || c.ubo_last[0] != 80 || c.ubo_last[1] != 48)) die("FAIL [storage]: ranges or last binds");
+        free_prefix(&c);
+    }
+    storage_copies = 0;
+    puts("ok: storage buffers");
 }
 
 static uint64_t now_ns(void) {
@@ -225,6 +251,8 @@ static void *mt_worker(void *arg) {
 
 int main(int argc, char **argv) {
     int bench = argc > 1 && !strcmp(argv[1], "--bench");
+
+    run_storage();
 
     /* 1. Empty */
     run_case("empty", NULL, 0);
