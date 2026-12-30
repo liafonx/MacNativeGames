@@ -39,6 +39,11 @@
 #include <unistd.h>
 #include <mach/mach_time.h>
 #include <sched.h>
+#ifdef GAME_TOTK2
+#include "../../../../runtime/host_yield.h"   /* a yield that keeps the thread's priority */
+#else
+#define host_yield sched_yield
+#endif
 
 // 页状态与 mprotect 的次序（改保护的一方先把状态改成 BUSY，mprotect 落地后才改成终态；别的线程见 BUSY 就等）：
 //   设只读：NONE → BUSY → mprotect(只读) → PROT；解保护：PROT → BUSY → mprotect(可写) → NONE。
@@ -135,7 +140,7 @@ static int busy_wait(range_t *r, uintptr_t p, int site) {
                 LOG("【红】脏页跟踪：页 %p 停在「忙」超过 %llu 毫秒，不再等 | dirty page %p stayed BUSY over %llu ms (%s #%llu, total #%llu)", (void *)(r->base + (p << g_shift)), (unsigned long long)waited_ms, (void *)(r->base + (p << g_shift)), (unsigned long long)waited_ms, sn, (unsigned long long)sk, (unsigned long long)k);
             }
             return 0; }
-        sched_yield();
+        host_yield();
     }
     return 1;
 }
@@ -155,7 +160,7 @@ static uint64_t rd_wait(uint64_t fence) {   // returns the wait in ns
         if (__atomic_load_n(g_rd_done, __ATOMIC_ACQUIRE) >= fence) break;
         if (!(n & 0x3f)) { uint64_t now = mach_absolute_time();
             if ((now - t0) * g_tb.numer / g_tb.denom > (uint64_t)RD_WAIT_MS * 1000000ull) { atomic_fetch_add(&g_rd_timeouts, 1); break; } }
-        if (n < 64) sched_yield(); else { struct timespec ts = { 0, 20000 }; nanosleep(&ts, NULL); }
+        if (n < 64) host_yield(); else { struct timespec ts = { 0, 20000 }; nanosleep(&ts, NULL); }
     }
     uint64_t ns = (mach_absolute_time() - t0) * g_tb.numer / g_tb.denom;
     atomic_fetch_add(&g_rd_waits, 1); atomic_fetch_add(&g_rd_wait_ns, ns);

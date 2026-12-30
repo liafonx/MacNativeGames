@@ -92,6 +92,12 @@ static int triage_on(void) { static int v = -1; if (v < 0) { const char *e = get
 #endif
 #endif
 
+#ifdef GAME_TOTK2
+#include "host_yield.h"   /* a yield that keeps the thread's priority */
+#else
+#define host_yield sched_yield
+#endif
+
 #define R_TIMEOUT     0xEA01u   // 内核模块 1，描述 117 | Kernel module 1, description 117
 #define R_CANCELLED   0xEC01u   // 118
 #define R_BAD_HANDLE  0xE401u   // 114
@@ -2396,7 +2402,7 @@ void runtime_spin_wait(unsigned module, uint64_t head) {
     if (now - sw_t0 < spin_handoff_ns() || !__atomic_load_n(&g_core_wait, __ATOMIC_RELAXED)) return;   // a racy look: a waiter missed now is seen at the next pass
     atomic_fetch_add_explicit(&g_spin_handoffs, 1, memory_order_relaxed);
     int away = runtime_core_away();
-    sched_yield();
+    host_yield();
     runtime_core_back(&away);
     sw_last = now_ns();
 }
@@ -7657,7 +7663,7 @@ int svc_thread(int num, uint64_t *regs) {
                 pthread_mutex_lock(&G); core_put(me); pthread_mutex_unlock(&G);
                 struct timespec ts = {0, (long)backoff}; nanosleep(&ts, 0);
                 pthread_mutex_lock(&G); core_take(me); pthread_mutex_unlock(&G);
-            } else if (!give) sched_yield();
+            } else if (!give) host_yield();
 #if defined(GAME_ALC) || defined(GAME_BY3) || defined(GAME_DREAD) || defined(GAME_EOW) || defined(GAME_XCX)
             if (me && me->handle == 0x1001) { g_main_yield_ns += now_ns() - y0; g_main_yield_n++; }
 #else
