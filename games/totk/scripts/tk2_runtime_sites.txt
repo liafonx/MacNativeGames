@@ -2,6 +2,10 @@
 # (tests/test_tk2_patches.py writes it with TK2_SITES_WRITE=1; scripts/patch_sites.py reads it)
 0xfbe0
 0x880f4
+0xe04c0
+0xe04c4
+0xe04c8
+0xe04cc
 0xf2390
 0x28e16c
 0x28e170
