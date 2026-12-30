@@ -44,6 +44,8 @@ from pathlib import Path
 GAME_DIR = Path(__file__).resolve().parents[1]
 if str(GAME_DIR.parents[1]) not in sys.path:   # the repository root, after this folder's own modules
     sys.path.append(str(GAME_DIR.parents[1]))
+from tools import work_env  # noqa: E402  whether the work folder's Python can be used
+from tools.failure_reason import failure_reason, last_lines  # noqa: E402  the last error of a failed step, on its ERROR line
 from tools.port_app import adapter, bundle as port_bundle  # noqa: E402  what every port's build shares
 from tools.port_app.make_path import make_path  # noqa: E402  every port's make WORK= (issue #2284)
 VERSIONS = {v: json.loads((GAME_DIR / f'assets/expected-{name}.json').read_text())
@@ -99,9 +101,9 @@ def run(cmd, log, cwd=GAME_DIR, env=None):
     finally:
         done.set()
     if p.returncode:
-        tail = log.read_text(errors='replace').splitlines()[-25:]
+        tail = last_lines(log, 25)
         raise BuildError(f'{Path(cmd[1] if Path(cmd[0]).name.startswith("python") else cmd[0]).name} failed '
-                         f'(exit {p.returncode}); full output: {log}\n' + '\n'.join(tail))
+                         f'(exit {p.returncode}){failure_reason(tail)}; full output: {log}\n' + '\n'.join(tail))
 
 
 def sha256(path):
@@ -174,7 +176,7 @@ def running_from(work):
 
 def step_environment(work, python, logs):
     venv = work / 'venv'
-    if not (venv / 'bin/python').exists():
+    if not work_env.usable(venv):
         say('1. Python environment for the build tools')
         run([python, '-m', 'venv', '--clear', venv], logs / 'venv.log')
     run([venv / 'bin/python', '-m', 'pip', 'install', '-q', '-r', GAME_DIR / 'requirements.txt'], logs / 'pip.log')
@@ -549,6 +551,10 @@ def main(argv):
     out = (a.out.expanduser().resolve() if a.out else game.parent / f'{APP_NAME}.app')
     if out.suffix != '.app':
         raise BuildError(f'the output must end in .app: {out}')
+    try:
+        adapter.metal_env()   # step 5 compiles the startup shaders (make shader-libs): said now, before the work (reports 1725, 1726)
+    except ValueError as error:
+        raise BuildError(str(error)) from None
     pinned_deps(*DEPS)
     work.mkdir(parents=True, exist_ok=True)
     logs = work / 'logs/build'

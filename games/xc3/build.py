@@ -36,6 +36,8 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+from tools import work_env  # noqa: E402  whether the work folder's Python can be used
+from tools.failure_reason import failure_reason, last_lines  # noqa: E402  the last error of a failed step, on its ERROR line
 from tools.port_app import adapter, bundle  # noqa: E402  MNG Launcher's side every port's build.py shares
 
 GAME = json.loads((HERE / 'game.json').read_text())
@@ -110,9 +112,9 @@ def run(cmd, log, cwd=HERE, env=None):
     finally:
         done.set()
     if p.returncode:
-        tail = log.read_text(errors='replace').splitlines()[-25:]
+        tail = last_lines(log, 25)
         tool = Path(cmd[1] if Path(cmd[0]).name.startswith('python') else cmd[0]).name
-        raise BuildError(f'{tool} failed (exit {p.returncode}); full output: {log}\n' + '\n'.join(tail), log=log)
+        raise BuildError(f'{tool} failed (exit {p.returncode}){failure_reason(tail)}; full output: {log}\n' + '\n'.join(tail), log=log)
 
 
 def sha256(path):
@@ -318,7 +320,7 @@ def build_info(version, inputs, work):
 def prepare_venv(work, logs):
     """<work>/venv with requirements.txt: the Python packages the scripts import."""
     venv = work / 'venv'
-    if not (venv / 'bin/python').exists():
+    if not work_env.usable(venv):
         say(f'creating the Python environment in {venv}')
         run([sys.executable, '-m', 'venv', '--clear', venv], logs / 'venv.log')
     run([venv / 'bin/python', '-m', 'pip', 'install', '-q', '-r', HERE / 'requirements.txt'], logs / 'pip.log')

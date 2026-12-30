@@ -11,23 +11,22 @@
 #include "gamepad_prompts.h"
 
 /* ---- the ability wheel: L held (keys or controller) opens it, and the mouse points at an ability (mouse_look.h).
-   Breath of the Wild has no such wheel. ---- */
+   Breath of the Wild (Switch 1 and Switch 2 Edition) has no such wheel. ---- */
 #define GAMEPAD_GAME_POINTING 1
 static inline int gamepad_game_mouse_points(void) {
-#ifndef GAME_BOTW
+#if !defined(GAME_BOTW) && !defined(GAME_BOTW2)
     return (int)(((runtime_keyboard_buttons() | gamepadState.buttons) >> 6) & 1);
 #else
     return 0;
 #endif
 }
 
-/* ---- tilt mode (gamepad_late.h, gyro_tilt.h): L3 + R3 clicked together turns it on and off, so no controller button opens
-   the settings panel (key 1 on the Mac does) ---- */
+/* ---- tilt mode (the shared runtime/gamepad.m, gyro_tilt.h): L3 + R3 clicked together turns it on and off, so no controller
+   button opens the settings panel (key 1 on the Mac does). Breath of the Wild and its NS2 Edition keep the shared chord
+   (LB + LT) and the panel's own button choice. Other games that link to this file (no GAME_TOTK_RT) have no tilt mode. ---- */
+#if defined(GAME_TOTK_RT) && !defined(GAME_BOTW) && !defined(GAME_BOTW2)
 #define GAMEPAD_GAME_TILT 1
-#include "gyro_tilt.h"        // tilt mode: the sticks as a tilted and turned controller
-static _Atomic int tiltMode;                   /* tilt mode owns the sensor while on */
-static GyroTiltChord tiltChord;                /* main queue (refresh_gamepads) */
-static inline int gamepad_game_tilt_on(void) { return atomic_load(&tiltMode); }
+#endif
 
 /* ---- the button icons the launcher loaded: the report of a new pick (gamepad_late.h) ---- */
 #define GAMEPAD_GAME_ICONS 1

@@ -106,6 +106,9 @@ static struct {
     id<MTL4FXTemporalScaler> sc; NSUInteger w, h; MTLPixelFormat fmt;
     id<MTLTexture> out, mv, react, dh[2]; int dh_i;   // dh: the depth of this and of the last frame (reactive mask)
     id<MTLComputePipelineState> mv_ps; id<MTL4ArgumentTable> args[TAA_SLOTS]; id<MTLBuffer> par[TAA_SLOTS]; int slot;
+#ifdef GAME_OOT
+    __unsafe_unretained id<MTLTexture> scene;   // the colour target of the pass depth was found in, only compared
+#endif
     __unsafe_unretained id<MTLTexture> depth;   // this frame's G-buffer depth (the game's texture, alive for the frame)
     double cam[84], prev[84]; int cam_ok, prev_ok, jit_pass, failed;
     int active, jit_ok, jit_used;   // active: latched from key 5 at frame end; jit_ok: this frame may jitter (see taa_frame_end)
@@ -168,7 +171,12 @@ int taa_fast_enabled(void) {
 #ifdef GAME_SPLR
         const char *e = getenv("TOTK_TAA_FAST"); on = e ? *e && strcmp(e, "0") != 0 : TAA_DEFAULT_FAST;
 #else
-        const char *e = getenv("TOTK_TAA_FAST"); on = e && *e && strcmp(e, "0");
+        const char *e = getenv("TOTK_TAA_FAST");
+#ifdef GAME_OOT   /* the compute resolve unless TOTK_TAA_FAST=0 asks for MetalFX's network: it adds nothing of its own to the picture (PR #2633) */
+        on = !(e && !strcmp(e, "0"));
+#else
+        on = e && *e && strcmp(e, "0");
+#endif
 #endif
         atomic_store(&g_fast_on, on);
         if (on) TLOG("edge smoothing resolve: fast (TOTK_TAA_FAST)");
@@ -198,6 +206,8 @@ static int layer_on(void) {
         /* Breath of the Wild 1.9.0 on the Mac only: its pass layout is the one examined; TotK, iOS and zeldaVR
            keep their picture unless TOTK_TAA_LAYER=1 asks for it. TOTK_TAA_LAYER=0 turns it off for A/B. */
 #if defined(GAME_BOTW190) && !TARGET_OS_IPHONE
+        int def = 1;
+#elif defined(GAME_BOTW2) && !TARGET_OS_IPHONE
         int def = 1;
 #else
         int def = 0;
@@ -234,7 +244,7 @@ int taa_pass(MTL4RenderPassDescriptor *pd) {
     if (!g.depth && dt && c0 && dt.pixelFormat == MTLPixelFormatDepth32Float && dt.textureType == MTLTextureType2D &&
         dt.width == c0.width && dt.height == c0.height && dt.width >= 320) {
         int nc = 0; for (int i = 0; i < 8; i++) nc += pd.colorAttachments[i].texture != nil;
-#ifdef GAME_SPLR
+#if defined(GAME_SPLR) || defined(GAME_OOT)   /* Ocarina of Time is a forward renderer too */
         /* Forward HDR renderer: the main prepass has one HDR attachment, unlike TotK's G-buffer.
            Shadow maps are square/depth-only; probe views are below this extent. */
         int scene = nc == 1 && (c0.pixelFormat == MTLPixelFormatRG11B10Float || c0.pixelFormat == MTLPixelFormatRGBA16Float) &&
@@ -244,10 +254,16 @@ int taa_pass(MTL4RenderPassDescriptor *pd) {
         if (nc >= 3) {
 #endif
             if (g.up && !up_known(dt.width, dt.height)) g.jit_ok = 0;   // a new scene size: its scaler is built in the background, the frame goes without
+#ifdef GAME_OOT
+            g.scene = c0;
+#endif
             g.depth = dt; g.jit_pass = g.jit_ok; return 2;
         }
     }
     g.jit_pass = g.jit_ok && dt && dt == g.depth;
+#ifdef GAME_OOT   /* the colour pass tests against a second depth texture of the scene: the same scene target, so the same jitter */
+    if (g.jit_ok && dt && g.depth && c0 && c0 == g.scene && dt.width == g.depth.width && dt.height == g.depth.height) g.jit_pass = 1;
+#endif
     return g.jit_pass;
 }
 int taa_jittered(void) { return g.jit_pass; }
@@ -680,7 +696,7 @@ int tup_enabled(void) {
     int on = atomic_load_explicit(&g_up_on, memory_order_relaxed);
     if (on < 0) {
         const char *e = getenv("TOTK_MFX_TEMPORAL"); on = e && strcmp(e, "0");
-#ifdef GAME_BOTW
+#if defined(GAME_BOTW) || defined(GAME_BOTW2)
         if (on) TLOG("MetalFX temporal upscaling (TOTK_MFX_TEMPORAL) is wired for Tears of the Kingdom's upscale draw only");
         on = 0;
 #endif
@@ -692,7 +708,7 @@ int tup_enabled(void) {
 /* flag mfx_temporal: taken at the next frame end, like key 5 (a frame is jittered for one temporal pass or none). */
 void tup_set(int on) {
     (void)tup_enabled();
-#ifdef GAME_BOTW
+#if defined(GAME_BOTW) || defined(GAME_BOTW2)
     on = 0;
 #endif
     atomic_store(&g_up_on, !!on); TLOG("[flag] mfx_temporal = %d", !!on);

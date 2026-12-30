@@ -366,7 +366,6 @@ def main():
         return digest, parser_depth, None, fell_back
 
     failed, done, fell, stale = [], 0, 0, set()
-    os.environ.setdefault('TOTK_GAME_SLOT_DIR', str(Path.home() / 'Library/Application Support/MacNativeGames/TOTK/game-slot'))
     with GameSlot(owner='build', purpose='OOT offline Metal libraries', expect_seconds=1800):
         if os.environ.get('OOT_SHADER_OPT') != '0':
             found, parts, stages, summary = prepare_optimized(folder, by_sha, relaxed, a.jobs)

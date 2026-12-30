@@ -33,6 +33,7 @@ C_TESTS = \
 	audio_ramp \
 	bow_state \
 	botw_fog \
+	auto_attach_state \
 	oot_bow_state \
 	oot_async_queue \
 	oot_deswizzle_rows \

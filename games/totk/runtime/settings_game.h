@@ -23,10 +23,17 @@
                                                              graphics-mfx-target.txt (window or WxH; missing: window). A
                                                              larger render the pick is not larger than drops it to window.
                                                              The VR page keeps the one pop-up of picture modes
-     aspect ratio         16:9 / 16:10 / 21:9 / 32:9         runtime_aspect_set_ratio (aspect_patch.h, game_patches_botw.c);
+     aspect ratio         Auto / 16:9 / 16:10 / 21:9 / 32:9  runtime_aspect_set_ratio (aspect_patch.h, game_patches_botw.c);
                                                              the window takes that shape at once, its height kept
                                                              (runtime_front_resize_aspect; user 2026-10-25: no fitting the
-                                                             window any more); TOTK_ASPECT's ratio is offered too
+                                                             window any more); TOTK_ASPECT's ratio is offered too.
+                                                             Auto (Tears of the Kingdom, runtime_aspect_set_auto; PR #2280
+                                                             by @oxyp1e): the screen's shape in full screen, 16:9 in a
+                                                             window; the start without TOTK_ASPECT; saved as "auto"
+     full screen around   switch, default off                front_notch_set (frontend.m; PR #2281 by @oxyp1e),
+     the notch                                               fullscreen-notch.txt; on a screen with a camera housing full
+                                                             screen covers the whole panel; TOTK_NOTCH decides first
+                                                             (greyed out)
    Input
      controller type      auto / Xbox / PlayStation / Switch runtime_gamepad_type_set (gamepad.m), saved
      background controller switch, default off              runtime_gamepad_background_set, controller-background.txt
@@ -119,7 +126,9 @@
 #define SETTINGS_HAS_BOARD 1
 #define SETTINGS_HAS_SHOTS 1
 #define SETTINGS_HAS_VR 1
-#define SETTINGS_HAS_TILT 1   /* tilt mode's two menus on the key bindings page, and no controller button for the panel (gamepad_game.h GAMEPAD_GAME_TILT) */
+#if !defined(GAME_BOTW) && !defined(GAME_BOTW2)
+#define SETTINGS_PANEL_KEY_ONLY 1   /* no controller button opens the panel: L3 + R3 is tilt mode (gamepad_game.h GAMEPAD_GAME_TILT) */
+#endif
 #if defined(GAME_TOTK)
 /* Tears of the Kingdom: the 金手指 page (runtime/cheats.c runs Atmosphère cheat files) and the 角色替换 page (user
    2026-12-04). 下载 fetches this build's file from MyNXCheats, the one public collection with 1.4.3's (277178B7DBA1B6D4,
@@ -166,14 +175,26 @@
    (blueprint_live.h BL_MGR_AT); shared into Tears of the Kingdom's list (blueprint_site.h BLUEPRINT_GAME) */
 #define SETTINGS_HAS_BLUEPRINTS 1
 #endif
-#if defined(TOTK_GAME_V143) || defined(GAME_BOTW190) || defined(GAME_BOTW160) || defined(GAME_TOTK2)
+#if defined(GAME_BOTW2) && !TARGET_OS_IPHONE
+/* the 金手指 page on Breath of the Wild NS2 Edition: the app's own durability cheat for its build (417ADA05F4C747CD,
+   cheats_mng.h under GAME_BOTW2, scripts/make_mng_cheats.py BUILDS['bw2']); 下载 asks the same collection as 1.9.0 for
+   this build's file, which it has none of yet (the page says so cleanly) */
+#define SETTINGS_HAS_CHEATS 1
+#define SETTINGS_CHEATS_SOURCE "https://raw.githubusercontent.com/banwe1/Switch1-cheats/main/%%E9%%87%%91%%E6%%89%%8B%%E6%%8C%%87%%20AI%%E6%%95%%B4%%E7%%90%%86/cheats/%%E5%%A1%%9E%%E5%%B0%%94%%E8%%BE%%BE%%E4%%BC%%A0%%E8%%AF%%B4%%E6%%97%%B7%%E9%%87%%8E%%E4%%B9%%8B%%E6%%81%%AF_%%E7%%BE%%8E%%E7%%89%%88v1.9.0_%%E9%%87%%91%%E6%%89%%8B%%E6%%8C%%87_01007EF00011E000_%s.txt"
+/* Breath of the Wild NS2 Edition: the 角色替换 page (GameBanana 6386, the Switch 1 game's Skins > Link and Skins;
+   its base RomFS is 1.9.0 and aoc_romfs.c overlays TOTK_ROMFS_MODS onto aocup: too). */
+#define SETTINGS_HAS_CHARACTERS 1
+#define SETTINGS_GAMEBANANA_GAME 6386
+#define SETTINGS_GAMEBANANA_CHARACTERS 10051
+#define SETTINGS_GAMEBANANA_MODELS 10047
+#endif
+#if defined(TOTK_GAME_V143) || defined(GAME_BOTW190) || defined(GAME_BOTW160) || defined(GAME_BOTW2) || defined(GAME_TOTK2)
 #define SETTINGS_HAS_AA_ROWS 1   /* the effects page's quality row follows the method (settings_aa_rebuild, part 2) */
 #endif
 #include "totk_fps_limit.h"   /* totk_fps_limits: the frame lock choices */
 #include "aspect_math.h"     /* aspect_near, ASPECT_GAME */
 #include "../zeldaVR/runtime/vr_camera.h"   /* runtime_camera_distance_*: 1.4.3's camera hook, a default elsewhere */
 #include "input_prompts.h"
-#include "gyro_tilt.h"        /* TILT_INVERT_*: the reverse tilt choices */
 #include "feedback_settings.h"   /* feedback_word: ssao.txt */
 #include "../third_party/d2r_gfx/gfx/nvn/totk_taa.h"   /* the game's edge smoothing defaults */
 #include "users.h"           /* the local users (runtime/account.c): the User page */
@@ -189,6 +210,10 @@ void dm_gfx_keepalive_start(int on); int dm_gfx_keepalive_locked(void); int dm_g
 #if defined(GAME_BOTW190) || defined(GAME_BOTW160)
 #define SETTINGS_BOTW_PAGE 1   /* Breath of the Wild 1.9.0 and 1.6.0 have the same effects page: shadow size, FOV, FXAA, sharpening, AO */
 #endif
+#if defined(SETTINGS_BOTW_PAGE) || defined(GAME_BOTW2)
+int dm_gfx_smaa_quality(void); void dm_gfx_smaa_quality_set(int q);   /* gfx/nvn/totk_aa_config.h: 1.4.3's rows (botw_effects.h) */
+int dm_gfx_aa_method(void); void dm_gfx_aa_method_set(int method);
+int dm_gfx_fxaa_quality(void); void dm_gfx_fxaa_quality_set(int q);
 #ifdef SETTINGS_BOTW_PAGE
 int runtime_shadow_res_available(void); int runtime_shadow_res_locked(void); int runtime_shadow_res_saved(void);
 void runtime_shadow_res_save(int size);   /* game_patches_botw.c */
@@ -196,9 +221,34 @@ double runtime_fov_scale(void); void runtime_fov_scale_set(double k); int runtim
 double runtime_lod_scale(void); void runtime_lod_scale_set(double k); int runtime_lod_scale_locked(void); int runtime_lod_available(void);   /* botw_view_patches.h */
 double runtime_far_scale(void); void runtime_far_scale_set(double k); int runtime_far_scale_locked(void); int runtime_far_available(void);
 void runtime_dof_set(int on); int runtime_dof_on(void); int runtime_dof_available(void);
-int dm_gfx_smaa_quality(void); void dm_gfx_smaa_quality_set(int q);   /* gfx/nvn/totk_aa_config.h: 1.4.3's rows (botw_effects.h) */
-int dm_gfx_aa_method(void); void dm_gfx_aa_method_set(int method);
-int dm_gfx_fxaa_quality(void); void dm_gfx_fxaa_quality_set(int q);
+static inline int settings_botw_shadow_res_available(void) { return runtime_shadow_res_available(); }
+static inline int settings_botw_shadow_res_locked(void) { return runtime_shadow_res_locked(); }
+static inline int settings_botw_shadow_res_saved(void) { return runtime_shadow_res_saved(); }
+static inline void settings_botw_shadow_res_save(int size) { runtime_shadow_res_save(size); }
+static inline double settings_botw_fov_scale(void) { return runtime_fov_scale(); }
+static inline void settings_botw_fov_scale_set(double k) { runtime_fov_scale_set(k); }
+static inline int settings_botw_fov_scale_locked(void) { return runtime_fov_scale_locked(); }
+static inline int settings_botw_fov_available(void) { return runtime_fov_available(); }
+#else
+/* Weak-import declarations (zero function bodies in this header so same-TU strong defs never conflict);
+   separate-TU weak fallbacks in nvn_mtl.m satisfy standalone links and yield to bw2_patches.h once merged. */
+extern int runtime_shadow_res_available(void) __attribute__((weak_import));
+extern int runtime_shadow_res_locked(void) __attribute__((weak_import));
+extern int runtime_shadow_res_saved(void) __attribute__((weak_import));
+extern void runtime_shadow_res_save(int size) __attribute__((weak_import));
+extern double runtime_fov_scale(void) __attribute__((weak_import));
+extern void runtime_fov_scale_set(double k) __attribute__((weak_import));
+extern int runtime_fov_scale_locked(void) __attribute__((weak_import));
+extern int runtime_fov_available(void) __attribute__((weak_import));
+static inline int settings_botw_shadow_res_available(void) { return &runtime_shadow_res_available != NULL ? runtime_shadow_res_available() : 0; }
+static inline int settings_botw_shadow_res_locked(void) { return &runtime_shadow_res_locked != NULL ? runtime_shadow_res_locked() : 0; }
+static inline int settings_botw_shadow_res_saved(void) { return &runtime_shadow_res_saved != NULL ? runtime_shadow_res_saved() : 0; }
+static inline void settings_botw_shadow_res_save(int size) { if (&runtime_shadow_res_save != NULL) runtime_shadow_res_save(size); }
+static inline double settings_botw_fov_scale(void) { return &runtime_fov_scale != NULL ? runtime_fov_scale() : 1.0; }
+static inline void settings_botw_fov_scale_set(double k) { if (&runtime_fov_scale_set != NULL) runtime_fov_scale_set(k); }
+static inline int settings_botw_fov_scale_locked(void) { return &runtime_fov_scale_locked != NULL ? runtime_fov_scale_locked() : 0; }
+static inline int settings_botw_fov_available(void) { return &runtime_fov_available != NULL ? runtime_fov_available() : 0; }
+#endif
 #endif
 void nvn_fps_lock_set(int fps);   /* gfx/nvn/hle_nvn.c: the shared totk_fps_limits choices */
 /* The effects page (effects_patch.h's game-code rows and the shader rows): 1.4.3 and its NS2 Edition, whose shader rows
@@ -279,7 +329,7 @@ static uint32_t settings_mfx_target_read(void) {
 /* Picking a resolution sizes the window to it at once (user 2026-10-25): 720p 1280x720, 1080p and 720p + MetalFX 1920x1080, MetalFX 2560x1440, native its own size (2K), 2K + MetalFX and native 4K 3840x2160, in the window's points as the first window (frontend.m runtime_front_run), the picture's shape kept
    (the aspect ratio picked) and shrunk to fit the screen's visible area. Full screen stays as it is. */
 static void settings_window_size(unsigned w,unsigned h,double ratio) {
- if(!window||(window.styleMask&NSWindowStyleMaskFullScreen))return;
+ if(!window||win_full())return;   /* full screen, or the full panel around the notch */
  NSScreen *screen=window.screen?:NSScreen.mainScreen;if(!screen||!(ratio>0)||!w||!h)return;
  NSRect visible=screen.visibleFrame,content=[window contentRectForFrameRect:visible];
  CGFloat ch=round(fmin(h,fmin(content.size.height,content.size.width/ratio))),cw=round(ch*ratio);
@@ -293,7 +343,7 @@ static void settings_window_size(unsigned w,unsigned h,double ratio) {
 static void settings_window_for(int mode) {
  unsigned w=1920,h=1080;uint32_t target=settings_mfx_target_now(mode);
  if(target)mfx_target_unpack(target,&w,&h);   /* MetalFX to a fixed size: the window takes that size */
- else if(mode==OUTPUT_MODE_METALFX){w=2560;h=1440;}
+ else if(mode==OUTPUT_MODE_METALFX||mode==OUTPUT_MODE_1080P_METALFX){w=2560;h=1440;}
  else if(mode==OUTPUT_MODE_NATIVE_METALFX||mode==OUTPUT_MODE_NATIVE_4K||mode==OUTPUT_MODE_NATIVE_4K_METALFX||mode==OUTPUT_MODE_NATIVE_6K){w=3840;h=2160;}
  else if(mode==OUTPUT_MODE_NATIVE_5K||mode==OUTPUT_MODE_4K_TO_5K_METALFX){w=5120;h=2880;}
  else if(mode==OUTPUT_MODE_720P){w=1280;h=720;}
@@ -335,7 +385,7 @@ static void settings_window_res_apply(void){
  CGSize px=settings_window_px();unsigned w,h;
  if(px.width>=1&&px.height>=1&&runtime_aspect_ratio()>0){   /* the window's shape, not saved as the Aspect ratio row's pick */
   float r=(float)fmin(8,fmax(0.5,px.width/px.height));
-  if(fabsf(runtime_aspect_ratio()-r)>1e-3f)runtime_aspect_set_ratio(r);
+  if(runtime_aspect_auto()||fabsf(runtime_aspect_ratio()-r)>1e-3f)runtime_aspect_set_ratio(r);
  }
  if(!settings_window_res_fit(px.width,px.height,&w,&h))return;
  if(runtime_output_size_current()==((uint64_t)h<<32|w)&&settings_mode_plain(runtime_output_mode())==runtime_output_mode())return;   /* a MetalFX mode at that size still turns it off */
@@ -352,9 +402,18 @@ static void settings_window_res_set(int on){
  settingsWindowRes=on!=0;settingsPendingWindowRes=0;
  runtime_setting_save("graphics-window-res.txt",settingsWindowRes?"on":"off","window resolution");
  if(settingsWindowRes){settings_window_res_apply();return;}
- char word[32];float ratio=16.0f/9;   /* the saved aspect ratio (settings_restore_begin's reading), else the game's own */
- if(runtime_setting_word("graphics-aspect.txt",word,sizeof word)){char *end;float r=strtof(word,&end);if(end!=word&&isfinite(r)&&r>=0.5f&&r<=8)ratio=r;}
- if(runtime_aspect_ratio()>0)runtime_aspect_set_ratio(ratio);
+ const char *ae=getenv("TOTK_ASPECT");
+ float ratio=runtime_aspect_start();
+ if(ae&&*ae){double p=aspect_parse(ae);ratio=p>0?(float)p:16.0f/9;}
+ else if(!(ratio>0))ratio=16.0f/9;
+ int wantAuto=0;   /* only the saved word: with none the game's 16:9 */
+ char word[32];
+ if(!(ae&&*ae)&&runtime_setting_word("graphics-aspect.txt",word,sizeof word)){
+  char *end;float r=strtof(word,&end);while(*end==' '||*end=='\n'||*end=='\r'||*end=='\t')end++;
+  if(end!=word&&!*end&&isfinite(r)&&r>=0.5f&&r<=8){ratio=r;wantAuto=0;}
+  else{word[strcspn(word," \t\r\n")]=0;if(!strcmp(word,"auto"))wantAuto=1;}
+ }
+ if(runtime_aspect_ratio()>0){if(!wantAuto||!runtime_aspect_set_auto())runtime_aspect_set_ratio(ratio);}
  int v=OUTPUT_MODE_OFF;   /* no pick saved: 1080p */
  if(!(settings_read_int("graphics-output.txt",&v)&&v>=0&&v<=OUTPUT_MODE_LAST&&runtime_output_mode_set(v))&&!runtime_output_mode_set(v=OUTPUT_MODE_OFF))return;
  settings_mfx_wanted_sync();settings_mfx_target_apply();settings_window_for(v);   /* the saved pick with its Upscale to target */
@@ -368,6 +427,8 @@ static void settings_window_res_view(void){}
    patches become available later, so restore those on the main thread when the guest has installed them. */
 static int settingsPendingOutput = -1;
 static float settingsPendingAspect;
+static int settingsPendingAuto;   /* graphics-aspect.txt says "auto" (the aspect row's Auto) */
+#define SETTINGS_ASPECT_AUTO -2   /* the aspect row's Auto: its value beside the ratios' indexes */
 static NSTimer *settingsRestoreTimer;
 static void settings_save_frame(void) {
  char word[32];int fps=nvn_fps_lock(),mfx=mfx_requested();
@@ -378,7 +439,7 @@ static void settings_save_frame(void) {
 }
 /* Ambient occlusion (PR #1316): ssao.txt holds off or the strength and radius in percent, read before the guest starts
    because the shaders are patched as they load. The levels the row offers; a hand-written percent is kept too. */
-#if defined(TOTK_GAME_V143) || defined(SETTINGS_BOTW_PAGE) || defined(TOTK_GAME_V121) || defined(GAME_TOTK2)
+#if defined(TOTK_GAME_V143) || defined(SETTINGS_BOTW_PAGE) || defined(GAME_BOTW2) || defined(TOTK_GAME_V121) || defined(GAME_TOTK2)
 #define SETTINGS_SSAO 1
 #endif
 static int settingsSsao;   /* the saved choice: 0 off, else percent */
@@ -431,7 +492,7 @@ static void settings_effects_restore(void) {
  if(runtime_setting_word("graphics-dof.txt",word,sizeof word)&&!strncmp(word,"off",3))runtime_dof_set(0);
  if(!runtime_far_scale_locked()&&settings_read_number("graphics-far.txt",0.1,1000,&d))runtime_far_scale_set(d/100);
 }
-#elif defined(SETTINGS_BOTW_PAGE)
+#elif defined(SETTINGS_BOTW_PAGE) || defined(GAME_BOTW2)
 static void settings_effects_restore(void);   /* botw_effects.h */
 #else
 static void settings_effects_restore(void) {}
@@ -470,7 +531,7 @@ static void settings_restore_begin(void) {
     !vr_enabled()&&
 #endif
     (!output||!*output||!strcmp(output,"auto"))&&runtime_setting_word("graphics-window-res.txt",word,sizeof word)&&!strncmp(word,"on",2)){
-  settingsWindowRes=1;settingsPendingWindowRes=1;settingsPendingOutput=-1;settingsPendingAspect=0;   /* the window decides, not the saved picks */
+  settingsWindowRes=1;settingsPendingWindowRes=1;settingsPendingOutput=-1;settingsPendingAspect=0;settingsPendingAuto=0;   /* the window decides, not the saved picks */
  }
 #endif
  if(
@@ -480,9 +541,10 @@ static void settings_restore_begin(void) {
     !getenv("TOTK_ASPECT")&&runtime_setting_word("graphics-aspect.txt",word,sizeof word)){
   char *end;float ratio=strtof(word,&end);while(*end==' '||*end=='\n'||*end=='\r'||*end=='\t')end++;
   if(end!=word&&!*end&&isfinite(ratio)&&ratio>=0.5f&&ratio<=8)settingsPendingAspect=ratio;
+  else{word[strcspn(word," \t\r\n")]=0;if(!strcmp(word,"auto"))settingsPendingAuto=1;}   /* Auto, as the row saves it */
  }
 #if !defined(GAME_DKB) && !defined(GAME_POKOPIA) && !defined(GAME_SPLR)
- if(settingsWindowRes)settingsPendingAspect=0;   /* 自适应窗口分辨率: the window's shape, not the saved ratio */
+ if(settingsWindowRes){settingsPendingAspect=0;settingsPendingAuto=0;}   /* 自适应窗口分辨率: the window's shape, not the saved ratio */
 #endif
 }
 static void settings_restore_ready(void) {
@@ -490,6 +552,7 @@ static void settings_restore_ready(void) {
   float r=settingsPendingAspect;settingsPendingAspect=0;
   if(runtime_aspect_set_ratio(r))runtime_front_resize_aspect(r);
  }
+ if(settingsPendingAuto&&runtime_aspect_ratio()>0){settingsPendingAuto=0;runtime_aspect_set_auto();}   /* 0 where there is no Auto */
  int outputModes=runtime_output_modes();
 #ifdef GAME_BOTW
  /* BotW advertises 1080p / MetalFX before its patches are installed. Wait for those patches before deciding whether
@@ -507,17 +570,17 @@ static void settings_restore_ready(void) {
  }
 #if !defined(GAME_DKB) && !defined(GAME_POKOPIA) && !defined(GAME_SPLR)
  if(settingsPendingWindowRes&&outputModes){settingsPendingWindowRes=0;settings_window_res_apply();}
- if(settingsPendingOutput<0&&settingsPendingAspect<=0&&!settingsPendingWindowRes){[settingsRestoreTimer invalidate];settingsRestoreTimer=nil;}
+ if(settingsPendingOutput<0&&settingsPendingAspect<=0&&!settingsPendingAuto&&!settingsPendingWindowRes){[settingsRestoreTimer invalidate];settingsRestoreTimer=nil;}
 #else
- if(settingsPendingOutput<0&&settingsPendingAspect<=0){[settingsRestoreTimer invalidate];settingsRestoreTimer=nil;}
+ if(settingsPendingOutput<0&&settingsPendingAspect<=0&&!settingsPendingAuto){[settingsRestoreTimer invalidate];settingsRestoreTimer=nil;}
 #endif
 }
 static void settings_restore_start(void) {
  settings_restore_begin();
 #if !defined(GAME_DKB) && !defined(GAME_POKOPIA) && !defined(GAME_SPLR)
- if(settingsPendingOutput<0&&settingsPendingAspect<=0&&!settingsPendingWindowRes)return;
+ if(settingsPendingOutput<0&&settingsPendingAspect<=0&&!settingsPendingAuto&&!settingsPendingWindowRes)return;
 #else
- if(settingsPendingOutput<0&&settingsPendingAspect<=0)return;
+ if(settingsPendingOutput<0&&settingsPendingAspect<=0&&!settingsPendingAuto)return;
 #endif
  settingsRestoreTimer=[NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t){(void)t;settings_restore_ready();}];
  [NSRunLoop.mainRunLoop addTimer:settingsRestoreTimer forMode:NSRunLoopCommonModes];
@@ -852,8 +915,8 @@ static NSArray<TOTKSettingRow *> *settings_effect_rows(void) {
 #else
 static TOTKSettingRow *settings_botw_shadow_row(void);   /* below: Breath of the Wild 1.9.0's, greyed elsewhere */
 static TOTKSettingRow *settings_botw_fov_row(void);      /* below: Breath of the Wild 1.9.0's, greyed elsewhere */
-#ifdef SETTINGS_BOTW_PAGE
-#include "botw_effects.h"   /* Breath of the Wild 1.9.0's and 1.6.0's page: the effect switches its shaders allow (PR #1602) */
+#if defined(SETTINGS_BOTW_PAGE) || defined(GAME_BOTW2)
+#include "botw_effects.h"   /* Breath of the Wild 1.9.0, 1.6.0 and NS2's page: the effect switches its shaders allow (PR #1602) */
 #else
 static NSArray<TOTKSettingRow *> *settings_effect_rows(void) {   /* other versions: the page says so */
  NSString *none=settings_text("这个版本没有","Not in this version");
@@ -894,9 +957,9 @@ static void settings_effects_reset(void) {
  for(const char *const *f=(const char *const[]){"graphics-fov.txt","graphics-lod.txt","graphics-far.txt","graphics-fxaa.txt","graphics-smaa-quality.txt","graphics-aa-method.txt","graphics-fxaa-quality.txt","graphics-sharpen.txt","graphics-effects.txt","graphics-shadow.txt","graphics-dof.txt",NULL};*f;f++)
   runtime_setting_remove(*f);
 #endif
-#ifdef SETTINGS_BOTW_PAGE
- if(runtime_shadow_res_available()&&!runtime_shadow_res_locked()){runtime_shadow_res_save(0);runtime_setting_remove("shadows.txt");}
- if(runtime_fov_available()&&!runtime_fov_scale_locked()){runtime_fov_scale_set(1);runtime_setting_remove("graphics-fov.txt");}
+#if defined(SETTINGS_BOTW_PAGE) || defined(GAME_BOTW2)
+ if(settings_botw_shadow_res_available()&&!settings_botw_shadow_res_locked()){settings_botw_shadow_res_save(0);runtime_setting_remove("shadows.txt");}
+ if(settings_botw_fov_available()&&!settings_botw_fov_scale_locked()){settings_botw_fov_scale_set(1);runtime_setting_remove("graphics-fov.txt");}
  settings_botw_effects_reset();
 #endif
  fprintf(stderr,"[totk] settings: the effects page back to the defaults\n");
@@ -908,7 +971,7 @@ static void settings_effects_reset(void) {
 #ifndef SETTINGS_EFFECTS_PATCHED
 static TOTKSettingRow *settings_botw_shadow_row(void) {
  NSString *t=settings_text("阴影分辨率","Shadow resolution");
-#ifndef SETTINGS_BOTW_PAGE
+#if !defined(SETTINGS_BOTW_PAGE) && !defined(GAME_BOTW2)
  return settings_fixed(t,settings_text("这个版本没有","Not in this version"));
 #else
  return settings_botw190_shadow_row(t);   /* botw_effects.h */
@@ -918,17 +981,17 @@ static TOTKSettingRow *settings_botw_shadow_row(void) {
    1x up only (1x to 1.5x is the useful range, PR #1575). A file or TOTK_FOV_SCALE value outside it is still shown. */
 static TOTKSettingRow *settings_botw_fov_row(void) {
  NSString *t=settings_text("视野（FOV）","Field of view (FOV)");
-#ifndef SETTINGS_BOTW_PAGE
+#if !defined(SETTINGS_BOTW_PAGE) && !defined(GAME_BOTW2)
  return settings_fixed(t,settings_text("这个版本没有","Not in this version"));
 #else
- if(!runtime_fov_available())return settings_fixed(t,settings_text("这个版本没有","Not in this version"));
+ if(!settings_botw_fov_available())return settings_fixed(t,settings_text("这个版本没有","Not in this version"));
  NSString *(^text)(int)=^NSString *(int v){return v==100?settings_text("1×（游戏原样）","1x (as the game has it)"):[NSString stringWithFormat:@"%g×",v/100.0];};
- int now=(int)lround(runtime_fov_scale()*100);
- if(runtime_fov_scale_locked())return settings_fixed(t,text(now));
+ int now=(int)lround(settings_botw_fov_scale()*100);
+ if(settings_botw_fov_scale_locked())return settings_fixed(t,text(now));
  NSMutableArray<NSNumber *> *values=[@[@100,@110,@120,@130,@140,@150] mutableCopy];
  if(![values containsObject:@(now)])[values addObject:@(now)];
  NSMutableArray<NSString *> *choices=[NSMutableArray array];for(NSNumber *v in values)[choices addObject:text(v.intValue)];
- return settings_row(t,choices,values,^int{return (int)lround(runtime_fov_scale()*100);},^(int v){runtime_fov_scale_set(v/100.0);settings_save_int("graphics-fov.txt",v,"field of view");});
+ return settings_row(t,choices,values,^int{return (int)lround(settings_botw_fov_scale()*100);},^(int v){settings_botw_fov_scale_set(v/100.0);settings_save_int("graphics-fov.txt",v,"field of view");});
 #endif
 }
 #endif
@@ -1015,13 +1078,14 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
    ^(int v){dm_gfx_keepalive_set(v);runtime_shared_setting_save("gpu-keepalive.txt",v?"on":"off","GPU keep-alive");})];}
  int modes=runtime_output_modes();
  NSMutableArray<NSString *> *res=[NSMutableArray array];NSMutableArray<NSNumber *> *resModes=[NSMutableArray array];
- static const int order[]={OUTPUT_MODE_720P,OUTPUT_MODE_720P_METALFX,OUTPUT_MODE_OFF,OUTPUT_MODE_METALFX,OUTPUT_MODE_NATIVE,OUTPUT_MODE_NATIVE_METALFX,OUTPUT_MODE_NATIVE_SCREEN,OUTPUT_MODE_NATIVE_4K,OUTPUT_MODE_4K_TO_5K_METALFX,OUTPUT_MODE_NATIVE_5K,
+ static const int order[]={OUTPUT_MODE_720P,OUTPUT_MODE_720P_METALFX,OUTPUT_MODE_1080P,OUTPUT_MODE_1080P_METALFX,OUTPUT_MODE_OFF,OUTPUT_MODE_METALFX,OUTPUT_MODE_NATIVE,OUTPUT_MODE_NATIVE_METALFX,OUTPUT_MODE_NATIVE_SCREEN,OUTPUT_MODE_NATIVE_4K,OUTPUT_MODE_4K_TO_5K_METALFX,OUTPUT_MODE_NATIVE_5K,
   OUTPUT_MODE_NATIVE_4K_METALFX,OUTPUT_MODE_NATIVE_6K};   /* the last two: VR only (game_patches_v143.c vr_big_mode) */
  for(unsigned i=0;i<sizeof order/sizeof *order;i++){
   int m=order[i];if(!(modes&1<<m))continue;unsigned nw=0,nh=0;runtime_output_native(m,&nw,&nh);
   /* OFF / METALFX: 1080p, or the game's own canvas where runtime_output_native gives one (Tears of the Kingdom NS2's
-     2048x1152, tk2_canvas.h) */
+     2048x1152, tk2_canvas.h; Breath of the Wild NS2's 2560x1440, bw2_canvas.h) */
   [res addObject:m==OUTPUT_MODE_720P?@"720p":m==OUTPUT_MODE_720P_METALFX?settings_text("720p + MetalFX 放大","720p + MetalFX upscaling"):
+   m==OUTPUT_MODE_1080P?@"1080p":m==OUTPUT_MODE_1080P_METALFX?settings_text("1080p + MetalFX 放大","1080p + MetalFX upscaling"):
    m==OUTPUT_MODE_OFF&&nw&&nh?[NSString stringWithFormat:@(TOTK_UI("游戏原尺寸（%u×%u）","The game's own (%u×%u)")),nw,nh]:
    m==OUTPUT_MODE_METALFX&&nw&&nh?[NSString stringWithFormat:@(TOTK_UI("%u×%u + MetalFX 放大","%u×%u + MetalFX upscaling")),nw,nh]:
    m==OUTPUT_MODE_OFF?@"1080p":m==OUTPUT_MODE_METALFX?settings_text("1080p + MetalFX 放大","1080p + MetalFX upscaling"):
@@ -1073,10 +1137,15 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
   for(NSNumber *r in ratios)listed|=aspect_near(start,r.doubleValue);
   if(start>0&&!listed)[ratios addObject:@(start)];
   NSMutableArray<NSString *> *choices=[NSMutableArray array];NSMutableArray<NSNumber *> *values=[NSMutableArray array];
+  /* Auto (aspect_patch.h, PR #2280 by @oxyp1e): the screen's shape in full screen, 16:9 in a window; Tears of the Kingdom on the Mac only */
+  if(runtime_aspect_auto_available()){[choices addObject:settings_text("自动","Auto")];[values addObject:@(SETTINGS_ASPECT_AUTO)];}
   for(NSUInteger i=0;i<ratios.count;i++){[choices addObject:settings_ratio_text(ratios[i].floatValue)];[values addObject:@((int)i)];}
   [rows addObject:settings_row(aspect,choices,values,^int{
+    if(runtime_aspect_auto())return SETTINGS_ASPECT_AUTO;
     float now=runtime_aspect_ratio();for(NSUInteger i=0;i<ratios.count;i++)if(aspect_near(now,ratios[i].doubleValue))return (int)i;return -1;},
-   ^(int v){float r=ratios[(NSUInteger)v].floatValue;settingsPendingAspect=0;if(runtime_aspect_set_ratio(r)){
+   ^(int v){settingsPendingAspect=0;settingsPendingAuto=0;
+   if(v==SETTINGS_ASPECT_AUTO){if(runtime_aspect_set_auto())runtime_setting_save("graphics-aspect.txt","auto","aspect ratio");return;}
+   float r=ratios[(NSUInteger)v].floatValue;if(runtime_aspect_set_ratio(r)){
 #if defined(GAME_DKB) || defined(GAME_POKOPIA)
     settings_ns2_save_size();dispatch_async(dispatch_get_main_queue(),^{settings_rebuild();});
 #else
@@ -1088,6 +1157,10 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
 #endif
   }
  }
+ /* Full screen around the notch (frontend.m, PR #2281 by @oxyp1e): off by default; takes effect at the next full screen. */
+ NSString *notch=settings_text("全屏覆盖刘海两侧","Full screen around the notch");
+ if(front_notch_locked())[rows addObject:settings_fixed(notch,settings_text("由 TOTK_NOTCH 设置","Set by TOTK_NOTCH"))];
+ else [rows addObject:settings_row(notch,nil,nil,^int{return front_notch_enabled();},^(int v){front_notch_set(v);})];
  NSUInteger display=rows.count;
  settings_phone_rows(rows);   /* first on the input page: phone_settings_rows.h */
  /* Input */
@@ -1102,8 +1175,16 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
   @[@(PROMPT_AUTO),@(PROMPT_KEYBOARD),@(PROMPT_XBOX),@(PROMPT_PLAYSTATION),@(PROMPT_SWITCH),@(PROMPT_STYLE_OFF)],
   ^int{return runtime_prompt_style();},^(int v){runtime_prompt_style_set(v);})];
 #endif
+#if TARGET_OS_OSX && defined(MNG_SWITCH2_PRO)
+ settings_switch2_pro_rows(rows);
+#endif
  [rows addObject:settings_row(settings_text("后台手柄输入","Controller input in background"),nil,nil,
   ^int{return runtime_gamepad_background_enabled();},^(int v){runtime_gamepad_background_set(v);})];
+ NSString *autoArrow=settings_text("箭矢自动附加上次素材","Auto-attach last item to arrow");
+ if(runtime_auto_attach_available()) {
+  if(runtime_auto_attach_locked())[rows addObject:settings_fixed(autoArrow,settings_on_off(runtime_auto_attach_choice()))];
+  else [rows addObject:settings_row(autoArrow,nil,nil,^int{return runtime_auto_attach_choice();},^(int v){runtime_auto_attach_choose(v);})];
+ }
  NSString *bow=settings_text("DualSense 拉弓扳机（R2）","DualSense bow trigger (R2)");
  if(!runtime_triggers_available())[rows addObject:settings_fixed(bow,settings_text("这个版本没有","Not in this version"))];
  else if(runtime_triggers_locked())[rows addObject:settings_fixed(bow,settings_on_off(runtime_triggers_choice()))];
@@ -1159,18 +1240,6 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
  [rows addObject:settings_aniso_row()];
  [rows addObjectsFromArray:settings_effect_rows()];
  for(NSUInteger i=0;i<rows.count;i++)rows[i].page=i<display?SETTINGS_PAGE_DISPLAY:i<input?SETTINGS_PAGE_INPUT:i<users?SETTINGS_PAGE_USERS:SETTINGS_PAGE_EFFECTS;
- /* Tilt mode (L3 + R3 on a controller without a gyro, gamepad.m), on the key bindings page under the controller (user
-    2026-10-30): its top speed and which stick axis it reverses (one or all three); both in force at the next tick, also
-    while it is on, and saved in tilt.txt. */
- NSUInteger tilt=rows.count;
- [rows addObject:settings_row(settings_text("倾斜速度","Tilt speed"),
-  @[settings_text("60°/秒（默认）","60°/s (default)"),settings_text("90°/秒","90°/s"),settings_text("180°/秒","180°/s"),settings_text("360°/秒","360°/s")],@[@60,@90,@180,@360],
-  ^int{return runtime_tilt_speed();},^(int v){runtime_tilt_speed_set(v);})];
- [rows addObject:settings_row(settings_text("反转倾斜","Reverse tilt"),
-  @[settings_on_off(0),settings_text("全部","All"),settings_text("左摇杆左右","Left stick left / right"),settings_text("左摇杆上下","Left stick up / down"),
-    settings_text("右摇杆左右","Right stick left / right")],@[@0,@(TILT_INVERT_ALL),@(TILT_INVERT_LX),@(TILT_INVERT_LY),@(TILT_INVERT_RX)],
-  ^int{return runtime_tilt_invert();},^(int v){runtime_tilt_invert_set(v);})];
- for(NSUInteger i=tilt;i<rows.count;i++)rows[i].page=SETTINGS_PAGE_BINDINGS;
 #if SETTINGS_HAS_CLARITY
  {NSUInteger clarity=rows.count;settings_clarity_rows(rows);for(NSUInteger i=clarity;i<rows.count;i++)rows[i].page=SETTINGS_PAGE_CLARITY;}
 #endif
@@ -1201,7 +1270,7 @@ static const SettingsAction *settings_actions(int *count) {
   {KEYMAP_Y,"攻击","Attack","Y"},
   {KEYMAP_ZR,"弓（按住拉弓）","Bow (hold to draw)","ZR"},
   {KEYMAP_ZL,"锁定 / 举盾","Lock on / Shield","ZL"},
-#ifdef GAME_BOTW
+#if defined(GAME_BOTW) || defined(GAME_BOTW2)
   {KEYMAP_L,"希卡石能力","Rune","L"},
 #else
   {KEYMAP_L,"能力","Ability","L"},

@@ -40,6 +40,8 @@ from pathlib import Path
 
 GAME_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(GAME_DIR.parents[1]))
+from tools import work_env  # noqa: E402  whether the work folder's Python can be used
+from tools.failure_reason import failure_reason, last_lines  # noqa: E402  the last error of a failed step, on its ERROR line
 from tools.port_app import adapter, bundle as port_bundle  # noqa: E402  what every port's build shares
 # runtime/game_version.h TOTK_GAME_DIR (extracted/<version>, rewritten/<version>) -> the pinned hashes of that version
 VERSIONS = {'wonder': json.loads((GAME_DIR / 'assets/expected-v1.0.0.json').read_text()),
@@ -98,9 +100,9 @@ def run(cmd, log, cwd=GAME_DIR, env=None):
     finally:
         done.set()
     if p.returncode:
-        tail = log.read_text(errors='replace').splitlines()[-25:]
+        tail = last_lines(log, 25)
         raise BuildError(f'{Path(cmd[1] if Path(cmd[0]).name.startswith("python") else cmd[0]).name} failed '
-                         f'(exit {p.returncode}); full output: {log}\n' + '\n'.join(tail))
+                         f'(exit {p.returncode}){failure_reason(tail)}; full output: {log}\n' + '\n'.join(tail))
 
 
 def sha256(path):
@@ -174,7 +176,7 @@ def git_fetch(url, commit, dst, log):
         shutil.rmtree(dst)
     dst.mkdir(parents=True)
     run(['git', '-C', dst, 'init', '-q'], log)
-    run(['git', '-C', dst, 'fetch', '-q', '--depth', '1', url, commit], log)
+    run(['git', '-C', dst, '-c', 'http.version=HTTP/1.1', 'fetch', '-q', '--depth', '1', url, commit], log)
     run(['git', '-C', dst, 'checkout', '-q', 'FETCH_HEAD'], log)
 
 
@@ -198,7 +200,7 @@ def prepare_work(work, python, logs):
     say('1. fetching the pinned SPIRV-Cross sources')
     git_fetch(*SPIRV_CROSS, work / 'src/SPIRV-Cross', logs / 'fetch-spirv-cross.log')
     venv = work / 'venv'
-    if not (venv / 'bin/python').exists():
+    if not work_env.usable(venv):
         say('1. Python environment for the build tools')
         run([python, '-m', 'venv', '--clear', venv], logs / 'venv.log')
     run([venv / 'bin/python', '-m', 'pip', 'install', '-q', '-r', tree / 'requirements.txt'], logs / 'pip.log')

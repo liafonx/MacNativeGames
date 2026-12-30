@@ -32,8 +32,10 @@ from tools.builder import game_state, mod_botw, mod_shared, mod_tkmm, mod_tools,
 MARKER, STATE, IMPORTED = '.made-by-builder', 'library.json', 'installed-before-the-builder'
 ICONS = 'builder-button-icons'      # E6 S6.3: the builder's icons mod, reserved, always last (its size table wins)
 CLARITY = 'builder-clarity'         # the 画面清晰度 mod (clarity_mod), reserved
-# tk2: the Nintendo Switch 2 Edition plays the Switch 1 game's data, and the mods players have sit under its title
-TITLE_IDS = {'v143': '0100F2C0115B6000', 'botw190': '01007EF00011E000', 'oot': '0400486024DEC000', 'tk2': '0100F2C0115B6000'}
+# tk2 / bw2: the Nintendo Switch 2 Editions play the Switch 1 game's data, and the mods players have sit under its title
+TITLE_IDS = {'v143': '0100F2C0115B6000', 'botw190': '01007EF00011E000', 'oot': '0400486024DEC000', 'tk2': '0100F2C0115B6000',
+             'bw2': '01007EF00011E000',
+             'acnh121': '01006F8002326000', 'acnh301': '01006F8002326000', 'acnh303': '01006F8002326000'}
 MARGIN = 1 << 30                    # free space kept beyond the composed size
 COPY_S = 1800.0
 
@@ -339,11 +341,12 @@ def apply(repo, spec, app, version, library, data_dir, stage=False):
         shutil.copytree(romfs, staging / 'romfs', dirs_exist_ok=True, copy_function=clone_file)
     try:
         lines = []
-        if mod_tkmm.TOTK.match(version):             # several size tables: one, merged (issue #2510)
+        if restbl_merge.GAMES.match(version):        # several size tables: one, merged (issue #2510)
             try:
                 lines = restbl_merge.merge_into(repo, app, version, sources, staging / 'romfs')
                 # the Nintendo Switch 2 Edition reads its own platform's table: the mods' changes carried into it
                 lines += restbl_merge.carry_into(repo, app, version, staging / 'romfs')
+                lines += restbl_merge.grow_into(repo, app, version, staging / 'romfs')   # files larger than the game's
             except restbl_merge.TableError as e:
                 return ApplyResult(False, 'table_failed', (str(e),))
         library.load.parent.mkdir(parents=True, exist_ok=True)

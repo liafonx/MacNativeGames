@@ -1,5 +1,5 @@
 /* Tears of the Kingdom NS2 (GAME_TOTK2): the game's dynamic resolution on the Mac, as on 1.4.3 (game_patches_v143.c
-   patch_fixed_res, patch_drs_sensor, drs_levels_install). Included once, by tk2_patches.h.
+   patch_drs, patch_drs_sensor, drs_levels_install). Included once, by tk2_patches.h.
 
    The controller is 1.4.3's (main+0x6b8580, 1.4.3's 0x584300; its only call main+0x6b7140, the renderer's per-frame
    update): it predicts the next frame's cost from a GPU-time input and steps through the levels of its list. The NS2

@@ -52,12 +52,14 @@ static void settings_effects_restore(void) {
   dm_gfx_aa_method_set(method);
  }
  if(settings_read_number("graphics-sharpen.txt",0,100,&pct))dm_gfx_sharpen_set((int)pct);   /* as 1.4.3 reads it */
+#ifdef SETTINGS_BOTW_PAGE   /* the distances and depth of field are code patches of 1.9.0 and 1.6.0 (game_patches_botw.c); the NS2 Edition has none */
  if(!runtime_lod_scale_locked()){   /* as 1.4.3 reads them; the render distance's file, in percent, is taken from 10 (0.1x) to 150 (1.5x) */
   if(runtime_setting_word("graphics-lod.txt",word,sizeof word)&&!strncmp(word,"max",3))runtime_lod_scale_set(SETTINGS_LOD_MAX);
   else if(settings_read_number("graphics-lod.txt",100,10000,&pct))runtime_lod_scale_set(pct/100);
  }
  if(!runtime_far_scale_locked()&&settings_read_number("graphics-far.txt",10,150,&pct))runtime_far_scale_set(pct/100);
  if(runtime_setting_word("graphics-dof.txt",word,sizeof word)&&!strncmp(word,"off",3))runtime_dof_set(0);
+#endif
 #ifdef SETTINGS_BOTW_LUT
  if(settings_read_number("graphics-lut.txt",0,100,&pct))dm_gfx_lut_set((int)pct);   /* the colour filter's strength; its file is read at the first switch-on */
 #endif
@@ -67,9 +69,11 @@ static void settings_effects_restore(void) {
 static void settings_botw_effects_reset(void) {
  for(int i=0;i<dm_gfx_fx_count();i++)if(!dm_gfx_fx_on(i))dm_gfx_fx_set(i,1);
  dm_gfx_fxaa_quality_set(0);dm_gfx_aa_method_set(1);dm_gfx_smaa_quality_set(2);dm_gfx_sharpen_set(0);
+#ifdef SETTINGS_BOTW_PAGE
  if(runtime_lod_available()&&!runtime_lod_scale_locked()){runtime_lod_scale_set(1);runtime_setting_remove("graphics-lod.txt");}
  if(runtime_far_available()&&!runtime_far_scale_locked()){runtime_far_scale_set(1);runtime_setting_remove("graphics-far.txt");}
  if(runtime_dof_available()){runtime_dof_set(1);runtime_setting_remove("graphics-dof.txt");}
+#endif
 #ifdef SETTINGS_BOTW_LUT
  dm_gfx_lut_set(0);   /* the filter file stays; only its strength goes */
 #endif
@@ -80,19 +84,25 @@ static void settings_botw_effects_reset(void) {
    The sizes are the next launch's (botw_shadow_res.h); off is the effect switch "shadow" and acts at once (P9, 2026-11-05:
    on the Great Plateau the shadows of Link, rocks and cliffs go, with no other evident fault in that scene; AO and other conditions not checked). Without that switch, the sizes only. */
 static TOTKSettingRow *settings_botw190_shadow_row(NSString *t) {
- if(!runtime_shadow_res_available())return settings_fixed(t,settings_text("这个版本没有","Not in this version"));
- if(runtime_shadow_res_locked())return settings_fixed(t,settings_text("由 TOTK_SHADOW_RES 设置","Set by TOTK_SHADOW_RES"));
+ int fx=-1;for(int i=0;i<dm_gfx_fx_count();i++)if(!strcmp(dm_gfx_fx_id(i),"shadow"))fx=i;
+ if(!settings_botw_shadow_res_available()){
+  if(fx>=0&&dm_gfx_fx_available(fx))
+   return settings_row(t,@[settings_text("关（无阴影，立即生效）","Off (no shadows, at once)"),settings_text("游戏原样","As the game has it")],@[@-1,@0],
+    ^int{return dm_gfx_fx_on(fx)?0:-1;},^(int v){dm_gfx_fx_set(fx,v>=0);settings_effects_save();});
+  return settings_fixed(t,settings_text("这个版本没有","Not in this version"));
+ }
+ if(settings_botw_shadow_res_locked())return settings_fixed(t,settings_text("由 TOTK_SHADOW_RES 设置","Set by TOTK_SHADOW_RES"));
  t=[t stringByAppendingString:settings_text("（下次启动生效）"," (from the next launch)")];
  /* Off (the effect switch "shadow", totk_fx.h: every shadow-map comparison reads lit) acts at once and is saved in
     graphics-effects.txt; the resolution keeps its own file and its next-launch rule. -1 = off in this row. */
- int fx=-1;for(int i=0;i<dm_gfx_fx_count();i++)if(!strcmp(dm_gfx_fx_id(i),"shadow"))fx=i;
  if(fx<0||!dm_gfx_fx_available(fx))
   return settings_row(t,@[settings_text("游戏原样","As the game has it"),settings_text("2048（每级）","2048 per cascade")],@[@0,@2048],
-   ^int{return runtime_shadow_res_saved();},^(int v){runtime_shadow_res_save(v);});
+   ^int{return settings_botw_shadow_res_saved();},^(int v){settings_botw_shadow_res_save(v);});
  return settings_row(t,@[settings_text("关（无阴影，立即生效）","Off (no shadows, at once)"),settings_text("游戏原样","As the game has it"),settings_text("2048（每级）","2048 per cascade")],@[@-1,@0,@2048],
-  ^int{return dm_gfx_fx_on(fx)?runtime_shadow_res_saved():-1;},
-  ^(int v){dm_gfx_fx_set(fx,v>=0);if(v>=0)runtime_shadow_res_save(v);settings_effects_save();});
+  ^int{return dm_gfx_fx_on(fx)?settings_botw_shadow_res_saved():-1;},
+  ^(int v){dm_gfx_fx_set(fx,v>=0);if(v>=0)settings_botw_shadow_res_save(v);settings_effects_save();});
 }
+#ifdef SETTINGS_BOTW_PAGE
 /* The two distances as 1.4.3's settings_distance_row: the model detail distance x100 (1x .. 100x, "Always the finest"),
    the render distance (here the object and actor display distance, which sets how many actors are alive) x1000, offered
    up to 1.5x only (1.4.3's 10x would exhaust the actor heaps, and 2x and 3x crashed the 1.9.0 world load); a file or TOTK_*_SCALE value outside the offered ones is
@@ -122,10 +132,16 @@ static TOTKSettingRow *settings_botw_dof_row(void) {
  if(!runtime_dof_available())return settings_fixed(t,settings_text("这个版本没有","Not in this version"));
  return settings_row(t,nil,nil,^int{return runtime_dof_on();},^(int v){runtime_dof_set(v);runtime_setting_save("graphics-dof.txt",v?"on":"off","depth of field");});
 }
+#endif
 static NSArray<TOTKSettingRow *> *settings_effect_rows(void) {
  NSString *none=settings_text("这个版本没有","Not in this version");
  NSMutableArray<TOTKSettingRow *> *rows=[NSMutableArray arrayWithObjects:settings_botw_fov_row(),
+#ifdef SETTINGS_BOTW_PAGE
   settings_botw_distance_row(1),settings_botw_distance_row(0),settings_botw_shadow_row(),nil];
+#else
+  settings_fixed(settings_text("模型细节距离（LOD）","Model detail distance (LOD)"),none),settings_fixed(settings_text("渲染距离","Render distance"),none),
+  settings_botw_shadow_row(),nil];
+#endif
 #ifdef SETTINGS_BOTW_LUT
  /* The colour filter, the page's first row (user 2026-12-10: "放在第一行"): color-filter.cube in this game's settings folder (botw_finish.h); without it the row says so. */
  NSString *lut=settings_text("调色滤镜（color-filter.cube）","Colour filter (color-filter.cube)");
@@ -150,7 +166,11 @@ static NSArray<TOTKSettingRow *> *settings_effect_rows(void) {
    [rows addObject:settings_row(quality,@[@"Low",@"Medium",@"High",@"Ultra"],@[@0,@1,@2,@3],
     ^int{return dm_gfx_smaa_quality();},^(int v){dm_gfx_smaa_quality_set(v);settings_aa_save();})];
  }
+#ifdef SETTINGS_BOTW_PAGE
  [rows addObject:settings_botw_dof_row()];
+#else
+ [rows addObject:settings_fixed(settings_text("景深","Depth of field"),none)];
+#endif
  [rows addObject:settings_row(settings_text("锐化","Sharpening"),@[settings_text("关（游戏原样）","Off (as the game has it)"),@"25%",@"50%",@"75%",@"100%"],@[@0,@25,@50,@75,@100],
   ^int{return dm_gfx_sharpen();},^(int v){dm_gfx_sharpen_set(v);settings_save_int("graphics-sharpen.txt",v,"sharpening");})];
  for(int i=0;i<dm_gfx_fx_count();i++){

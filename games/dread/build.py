@@ -32,6 +32,8 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 if str(REPO) not in sys.path:   # the repository root, after this folder's own modules
     sys.path.append(str(REPO))
+from tools import work_env  # noqa: E402  whether the work folder's Python can be used
+from tools.failure_reason import failure_reason, last_lines  # noqa: E402  the last error of a failed step, on its ERROR line
 from tools.port_app.make_path import make_path  # noqa: E402  every port's make WORK= (issue #2284)
 GAME = json.loads((HERE / 'game.json').read_text())
 EXPECTED = json.loads((HERE / 'assets/expected-v2.1.0.json').read_text())
@@ -118,9 +120,9 @@ def run(cmd, log, cwd=HERE, env=None):
     finally:
         done.set()
     if p.returncode:
-        tail = log.read_text(errors='replace').splitlines()[-25:]
+        tail = last_lines(log, 25)
         tool = Path(cmd[1] if Path(cmd[0]).name.startswith('python') else cmd[0]).name
-        raise BuildError(f'{tool} failed (exit {p.returncode}); full output: {log}\n' + '\n'.join(tail), log=log)
+        raise BuildError(f'{tool} failed (exit {p.returncode}){failure_reason(tail)}; full output: {log}\n' + '\n'.join(tail), log=log)
 
 
 def sha256(path):
@@ -262,6 +264,17 @@ def prerequisites():
             raise BuildError(f'{tool} not found: xcode-select --install', code='toolchain')
 
 
+def metal_compiler():
+    """Xcode's Metal compiler for `make shader-libs`, said before the build when there is none; Xcode's own when the
+    selected developer folder (the command line tools) has none."""
+    sys.path.insert(0, str(REPO))
+    from tools.port_app.adapter import metal_env
+    try:
+        os.environ.update(metal_env())
+    except ValueError as error:
+        raise BuildError(str(error), code='toolchain') from None
+
+
 def checkout_commit():
     release = REPO / 'release.json'   # a Builder release's sources: no git (build_app.checkout_commit)
     if release.is_file():
@@ -292,7 +305,7 @@ def build_info(inputs, work):
 def prepare_venv(work, logs):
     """<work>/venv with requirements.txt: the Python packages the scripts import."""
     venv = work / 'venv'
-    if not (venv / 'bin/python').exists():
+    if not work_env.usable(venv):
         say(f'creating the Python environment in {venv}')
         run([sys.executable, '-m', 'venv', '--clear', venv], logs / 'venv.log')
     run([venv / 'bin/python', '-m', 'pip', 'install', '-q', '-r', HERE / 'requirements.txt'], logs / 'pip.log')
@@ -560,6 +573,7 @@ def main(argv):
             say(f'{APP_NAME} {EXPECTED["display_version"]} ({kind}); work folder {work}; output {out}')
         return
     prerequisites()
+    metal_compiler()
     if ios:
         ios_prerequisites()
     t0 = time.time()

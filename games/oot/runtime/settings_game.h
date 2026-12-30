@@ -1,6 +1,3 @@
-#if defined(GAME_OOT) && TARGET_OS_OSX && defined(MNG_SWITCH2_PRO)
-#include "switch2_pro.h"
-#endif
 /* Ocarina of Time's part of the settings panel (shared/runtime/settings_panel.h reads it, SETTINGS_GAME_PART 1 and 2).
    Its rows are those of the Tears of the Kingdom runtime it was made from, as they were then (no GPU keep-alive switch,
    edge smoothing a plain switch), with the branches of the other games left out; and its own (the GAME_OOT blocks): the
@@ -34,6 +31,7 @@
 void dm_gfx_set_flag(const char *name, int value);
 void dm_gfx_ssao_start(int pct); int dm_gfx_ssao_locked(void); int dm_gfx_ssao_live(void); void dm_gfx_ssao_set(int pct);   /* totk_ssao.h */
 void dm_gfx_aniso_start(int n); int dm_gfx_aniso_locked(void); int dm_gfx_aniso(void); void dm_gfx_aniso_set(int n);   /* gfx/nvn/nvn_mtl.m */
+void dm_gfx_keepalive_start(int on); int dm_gfx_keepalive_locked(void); int dm_gfx_keepalive(void); void dm_gfx_keepalive_set(int on);   /* gfx/nvn/nvn_mtl.m */
 void nvn_fps_lock_set(int fps);   /* gfx/nvn/hle_nvn.c: the shared totk_fps_limits choices */
 int nvn_fps_lock(void);
 
@@ -188,6 +186,7 @@ static void settings_restore_begin(void) {
  if(!getenv("TOTK_TAA")&&settings_read_int("graphics-taa.txt",&v)&&(v==0||v==1))taa_set(v);
  settings_ssao_restore();
  if(!dm_gfx_aniso_locked()&&settings_read_int("graphics-aniso.txt",&v)&&v<=16)dm_gfx_aniso_start(v);
+ if(!dm_gfx_keepalive_locked()&&runtime_shared_setting_word("gpu-keepalive.txt",word,sizeof word))dm_gfx_keepalive_start(!strncmp(word,"on",2));
  settings_effects_restore();
  const char *output=getenv("TOTK_OUTPUT_RES");
  if((!output||!*output||!strcmp(output,"auto"))&&!getenv("TOTK_MFX_OUTPUT")&&!getenv("TOTK_MFX_UPSCALE")&&
@@ -790,6 +789,12 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
   @[settings_on_off(0),@"30+30",@"40+40",@"50+50",@"60+60",settings_text("不限帧","Unlimited")],
   @[@(MFX_OFF),@(MFX_30),@(MFX_40),@(MFX_50),@(MFX_60),@(MFX_MAX)],
   ^int{return mfx_requested();},^(int v){dm_gfx_set_flag("mfx_interp",v);if(v!=MFX_OFF)nvn_fps_lock_set(0);settings_save_frame();})];   /* HDR stays as it is: MetalFX makes HDR frames then (totk_mfx.m) */
+ /* GPU keep-alive, the Tears of the Kingdom panel's row and file (gpu-keepalive.txt, shared by the games): an M4 Max keeps
+    60+60 with it off, its GPU 63 to 70 % busy instead of 94 %. */
+ {NSString *t=settings_text("GPU 保活（防降频，更热更耗电）","GPU keep-alive (holds the clock up; hotter, more power)");
+  if(dm_gfx_keepalive_locked())[rows addObject:settings_fixed(t,settings_on_off(dm_gfx_keepalive()))];
+  else [rows addObject:settings_row(t,nil,nil,^int{return dm_gfx_keepalive();},
+   ^(int v){dm_gfx_keepalive_set(v);runtime_shared_setting_save("gpu-keepalive.txt",v?"on":"off","GPU keep-alive");})];}
  int modes=runtime_output_modes();
  NSMutableArray<NSString *> *res=[NSMutableArray array];NSMutableArray<NSNumber *> *resModes=[NSMutableArray array];
  static const int order[]={OUTPUT_MODE_720P,OUTPUT_MODE_720P_METALFX,OUTPUT_MODE_OFF,OUTPUT_MODE_METALFX,OUTPUT_MODE_NATIVE,OUTPUT_MODE_NATIVE_METALFX,OUTPUT_MODE_NATIVE_4K,OUTPUT_MODE_NATIVE_5K,
@@ -845,15 +850,8 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
   @[settings_text("自动","Auto"),@"Xbox",@"PlayStation",@"Switch",settings_text("关闭（游戏原图标）","Off (the game's icons)")],
   @[@(PROMPT_AUTO),@(PROMPT_XBOX),@(PROMPT_PLAYSTATION),@(PROMPT_SWITCH),@(PROMPT_STYLE_OFF)],
   ^int{return runtime_prompt_style();},^(int v){runtime_prompt_style_set(v);})];
-#if defined(GAME_OOT) && TARGET_OS_OSX && defined(MNG_SWITCH2_PRO)
- NSString *sw2=settings_text("Switch 2 Pro \u624b\u67c4\uff08\u91cd\u542f\u751f\u6548\uff09","Switch 2 Pro Controller (next launch)");
- if(getenv("DM_SW2"))[rows addObject:settings_fixed(sw2,settings_on_off(switch2_pro_enabled()))];
- else [rows addObject:settings_row(sw2,nil,nil,^int{return switch2_pro_enabled();},
-    ^(int v){settings_save_int("switch2-pro.txt",!!v,"Switch 2 Pro Controller");})];
- if(switch2_pro_connected()){
-  unsigned iv=switch2_pro_interval_ms();
-  [rows addObject:settings_fixed(@"Switch 2 Pro",iv?[NSString stringWithFormat:@"%u ms / %.1f Hz",iv,1000.0/iv]:settings_text("\u5df2\u8fde\u63a5","Connected"))];
- }
+#if TARGET_OS_OSX && defined(MNG_SWITCH2_PRO)
+ settings_switch2_pro_rows(rows);
 #endif
  [rows addObject:settings_row(settings_text("后台手柄输入","Controller input in background"),nil,nil,
   ^int{return runtime_gamepad_background_enabled();},^(int v){runtime_gamepad_background_set(v);})];
@@ -871,6 +869,10 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
  if(!runtime_haptics_available())[rows addObject:settings_fixed(grips,settings_text("这个版本没有","Not in this version"))];
  else if(runtime_haptics_locked())[rows addObject:settings_fixed(grips,settings_on_off(runtime_haptics_choice()))];
  else [rows addObject:settings_row(grips,nil,nil,^int{return runtime_haptics_choice();},^(int v){runtime_haptics_choose(v);})];
+ NSString *speaker=settings_text("DualSense 扬声器（有线）","DualSense speaker (cable)");
+ if(!runtime_haptics_available())[rows addObject:settings_fixed(speaker,settings_text("这个版本没有","Not in this version"))];
+ else if(runtime_speaker_locked())[rows addObject:settings_fixed(speaker,settings_on_off(runtime_speaker_choice()))];
+ else [rows addObject:settings_row(speaker,nil,nil,^int{return runtime_speaker_choice();},^(int v){runtime_speaker_choose(v);})];
  [rows addObject:settings_feedback_row(1)];
  NSUInteger input=rows.count;
  /* User (runtime/users.h, docs/users.md): the user this run opened with, and the one the next launch gets — the save
@@ -891,7 +893,7 @@ static NSArray<TOTKSettingRow *> *settings_rows(void) {
    dispatch_async(dispatch_get_main_queue(),^{settings_rebuild();});})];
  NSUInteger users=rows.count;
  /* Effects (user 2026-10-30: edge smoothing, stronger AO and anisotropy moved here from the display page) */
- [rows addObject:settings_row(settings_text("边缘平滑（MetalFX 时间性）","Edge smoothing (MetalFX Temporal)"),nil,nil,
+ [rows addObject:settings_row(settings_text("边缘平滑（时间性）","Edge smoothing (temporal)"),nil,nil,
   ^int{return taa_enabled();},^(int v){taa_set(v);settings_save_int("graphics-taa.txt",v,"edge smoothing");})];
  [rows addObject:settings_ssao_row()];
  [rows addObject:settings_aniso_row()];

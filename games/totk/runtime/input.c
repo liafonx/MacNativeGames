@@ -7,7 +7,8 @@
 #include "keyboard_map.h"
 #include "input_prompts.h"
 #include "input_tape.h"   /* the user's route recorded and replayed (TOTK_INPUT_RECORD / TOTK_INPUT_REPLAY, shared with Ocarina of Time) */
-/* Input-only probes do not link the platform renderer. */
+/* Input-only probes do not link optional gameplay features or the platform renderer. */
+extern uint64_t runtime_auto_attach_input(uint64_t) __attribute__((weak_import));
 extern void runtime_prompt_keyboard(const KeyMap *) __attribute__((weak_import));
 extern void runtime_prompt_note_input(PromptDevice) __attribute__((weak_import));
 #include "../zeldaVR/gfx/vr_labo.h"
@@ -183,6 +184,7 @@ static uint64_t cheatButtons;   /* the buttons of the pad in use, read last by t
 uint64_t runtime_input_buttons(void){return __atomic_load_n(&cheatButtons,__ATOMIC_RELAXED);}
 static int pad_states(NpadState *out,int max,const uint32_t *id,uint32_t want_style);
 __attribute__((weak)) int runtime_vr_stick_pitch_locked(void){return 0;}   /* zeldaVR: game_patches_v143.c's when VR locks the pitch */
+__attribute__((weak)) int runtime_tilt_active(void){return 0;}   /* tilt mode (runtime/gamepad.m): weak fallback for unit probes without gamepad.m */
 static int full_states(NpadState *out,int max,const uint32_t *id){return pad_states(out,max,id,1);}
 static int handheld_states(NpadState *out,int max,const uint32_t *id){return pad_states(out,max,id,2);}
 static int pad_states(NpadState *out,int max,const uint32_t *id,uint32_t want_style){if(max<=0)return 0;if(id)input_log(want_style==2?"handheld state":"full-key state",*id);if(!out||!id)runtime_fail("controller output pointer");pthread_mutex_lock(&inputLock);NpadState state={.sampling=++sample};if(enabled&&allowed&&*id==pad_id()&&want_style==pad_style()&&(styles&want_style)){
@@ -196,6 +198,7 @@ static int pad_states(NpadState *out,int max,const uint32_t *id,uint32_t want_st
  if(runtime_vr_stick_pitch_locked())state.ry=0;   /* zeldaVR: up / down is the headset's (game_patches_v143.c) */
  if(runtime_tilt_active())state.lx=state.ly=state.rx=state.ry=0;   /* tilt mode: the sticks tilt and turn the controller (runtime/gamepad.m) */
  input_tape(&state.buttons,&state.lx,&state.ly,&state.rx,&state.ry);   /* TOTK_INPUT_RECORD / TOTK_INPUT_REPLAY (input_tape.h): the pad in use only, so a read of another id in the same frame neither adds a line of zeros to the recording nor takes the route in a replay */
+ if(runtime_auto_attach_input)state.buttons=runtime_auto_attach_input(state.buttons);
 #ifdef GAME_BOTW160
  atomic_store(&zrFrames,state.buttons&512?atomic_load(&zrFrames)+1:0);   /* ZR (bit 9) in the state the game reads */
 #endif
@@ -427,5 +430,10 @@ static int input_game_command(char *line) {
     return 1;
 }
 /* "flag <name> <v>": none of this game's own here (the scheduler's are threads.c's runtime_thread_flag). */
-static int input_game_flag(const char *name, int v) { (void)name; (void)v; return 0; }
+static int input_game_flag(const char *name, int v) {
+#if RUNTIME_AMIIBO
+    if (!strcmp(name, "amiibo_key")) { runtime_front_amiibo_key(v); return 1; }   /* a key code pressed in the open amiibo picker */
+#endif
+    (void)name; (void)v; return 0;
+}
 #include "input_file.h"   /* TOTK_INPUT_SCRIPT and TOTK_INPUT_FILE (shared/runtime) */

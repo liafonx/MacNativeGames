@@ -1,6 +1,8 @@
 /* The production Mac settings panel (key 1, runtime/settings_panel.h), its keyboard handling and the calls each row makes.
    No guest, save files, game data or GPU commands are used. */
 #import <Foundation/Foundation.h>
+#define SETTINGS_TILT_HOOKS 1
+#include "../shared/runtime/gyro_tilt.h"
 #include "../games/totk/runtime/frontend.m"
 #include "../games/totk/runtime/input.c"
 #include "../games/totk/third_party/d2r_gfx/gfx/nvn/fps_overlay.h"
@@ -167,7 +169,7 @@ int vr_snap_ms(void) { return 0; }
 void vr_set_snap_ms(int ms) { (void)ms; }
 void vr_set_mirror_mode(int on) { (void)on; }
 void vr_set_offset_cm(int axis, int cm) { (void)axis; (void)cm; }
-#if !defined(TOTK_GAME_V143) && !defined(GAME_BOTW)   /* 1.2.1 has no camera hook (1.4.3's and Breath of the Wild's are their own) */
+#if !defined(TOTK_GAME_V143) && !defined(GAME_BOTW) && !defined(GAME_TOTK2)   /* 1.2.1 has no camera hook (1.4.3's and Breath of the Wild's are their own) */
 int runtime_camera_distance_available(void) { return 0; }
 #endif
 void runtime_mouse_set_hook(void (*hook)(void)) { (void)hook; }
@@ -225,10 +227,10 @@ static uint16_t fakeMap[CONTROLLER_BUTTONS]; static uint8_t fakeModes[CONTROLLER
 void runtime_controller_map_get(uint16_t *map, uint8_t *modes) { memcpy(map, fakeMap, sizeof fakeMap); memcpy(modes, fakeModes, sizeof fakeModes); }
 void runtime_controller_map_set(const uint16_t *map, const uint8_t *modes) { memcpy(fakeMap, map, sizeof fakeMap); memcpy(fakeModes, modes, sizeof fakeModes); }
 void runtime_controller_map_reset(void) { controller_map_default(fakeMap, fakeModes); }
-static int fakeSettingsButton = -1;   /* gamepad.m's settings panel button (-1 L3 + R3) */
+static int fakeSettingsButton = CONTROLLER_SETTINGS_CHORD;   /* gamepad.m's settings panel button (-1 L3 + R3, -2 off) */
 int runtime_gamepad_settings_button(void) { return fakeSettingsButton; }
-void runtime_gamepad_settings_button_set(int physical) { fakeSettingsButton = physical < 0 ? -1 : physical; }
-static int fakeShotButton = CONTROLLER_SCREENSHOT_DEFAULT;   /* gamepad.m's screenshot button (held 3 s; -1 none) */
+void runtime_gamepad_settings_button_set(int physical) { fakeSettingsButton = physical < CONTROLLER_SETTINGS_NONE ? CONTROLLER_SETTINGS_CHORD : physical; }
+static int fakeShotButton = CONTROLLER_SCREENSHOT_DEFAULT;   /* gamepad.m's screenshot button (-1 none) */
 int runtime_gamepad_screenshot_button(void) { return fakeShotButton; }
 void runtime_gamepad_screenshot_button_set(int physical) { fakeShotButton = physical < 0 ? -1 : physical; }
 /* The capture button's request: runtime/input.c's screenshot key (gamepad.m runtime_capture_press), and the 截图分享
@@ -257,10 +259,10 @@ void runtime_feedback_choose(int gyro, int on) { fakeFeedback[gyro] = !!on; }
 int runtime_rumble_gain_locked(void) { return fakeGainLocked; }
 float runtime_rumble_gain(void) { return fakeGain; }
 void runtime_rumble_gain_set(float gain) { fakeGain = gain; }
-/* gamepad.m's tilt mode rows. */
-static int fakeMotionLive;   /* motion_fusion.c: a controller with a gyro of its own */
-int runtime_motion_controller_live(void) { return fakeMotionLive; }
-static int fakeTiltSpeed = 60, fakeTiltInvert;
+/* gamepad.m's tilt mode rows (BotW / BotW NS2 only; off during the base TOTK assertions unless enabled in tilt_probe). */
+static int fakeTiltAvailable = 1, fakeMotionLive, fakeTiltSpeed = 60, fakeTiltInvert;   /* on, as in the games that build tilt mode (the NS2 Edition, 1.4.3, BotW); the tilt probe switches it off and on */
+int runtime_tilt_available(void) { return fakeTiltAvailable; }
+int runtime_tilt_allowed(void) { return gyro_tilt_allowed(getenv("TOTK_GYRO_EMU"), fakeFeedbackPresent[1] && fakeFeedback[1], fakeMotionLive); }
 int runtime_tilt_speed(void) { return fakeTiltSpeed; }
 void runtime_tilt_speed_set(int speed) { fakeTiltSpeed = speed; }
 int runtime_tilt_invert(void) { return fakeTiltInvert; }
@@ -272,6 +274,11 @@ int nvn_fps_lock(void) { return fakeLock; }
 /* runtime/gamepad_feedback.m's DualSense bow trigger switch without a controller. */
 static int fakeTriggers = 1, fakeTriggersLocked;
 static int fakeTriggersAvailable = 1;
+static int fakeAutoAvailable, fakeAutoChoice, fakeAutoLocked;
+int runtime_auto_attach_available(void){return fakeAutoAvailable;}
+int runtime_auto_attach_choice(void){return fakeAutoChoice;}
+int runtime_auto_attach_locked(void){return fakeAutoLocked;}
+void runtime_auto_attach_choose(int on){assert(!fakeAutoLocked);fakeAutoChoice=!!on;}
 int runtime_triggers_available(void) { return fakeTriggersAvailable; }
 int runtime_triggers_locked(void) { return fakeTriggersLocked; }
 int runtime_triggers_choice(void) { return fakeTriggers; }
@@ -466,6 +473,19 @@ static void persistence_probe(const char *action) {
 #endif
     }
 #endif
+    if (!strcmp(action, "auto")) {   /* graphics-aspect.txt "auto" (the row's Auto) comes back once the patch is in */
+        assert(settingsPendingAuto && settingsPendingAspect == 0);
+        settings_restore_ready(); assert(settingsPendingAuto);   /* not yet: no aspect patch */
+        settings_test_output_init(); settings_test_aspect_init(16.0 / 9); assert(!runtime_aspect_auto());
+        settings_restore_ready(); assert(!settingsPendingAuto);
+#ifdef GAME_BOTW
+        assert(!runtime_aspect_auto());   /* no Auto there: the word is dropped */
+#else
+        assert(runtime_aspect_auto() && runtime_aspect_now() == 0);
+#endif
+        return;
+    }
+    assert(!settingsPendingAuto);
     if (!strcmp(action, "corrupt")) {
         assert(settingsPendingOutput == -1 && settingsPendingAspect == 0 && fakeLock == 0 && mfx_requested() == MFX_OFF);
         assert(fps_overlay_hud_mode() == HUD_MODE_ALL && !taa_enabled()); return;
@@ -1418,7 +1438,24 @@ static void window_res_probe(void) {
     flip(follow, NO);
     assert(runtime_output_mode() == OUTPUT_MODE_METALFX && mfxup_output_enabled() && !switched(follow));   /* the saved pick */
     assert(fakeMfxTarget == mfx_target_pack(3840, 2160)); stopped(@"Upscale to", @"3840×2160");   /* and its Upscale to target */
-    assert(fabsf(runtime_aspect_ratio() - 16.0f / 9) < 0.01f);   /* no ratio saved: the game's own 16:9 again */
+    assert(fabsf(runtime_aspect_ratio() - 16.0f / 9) < 0.01f);   /* no ratio saved: the game's 16:9, not Auto */
+    assert(!runtime_aspect_auto());
+    /* With TOTK_ASPECT=21:9 set BEFORE init (g_aspect_named=1), toggling Follow-window on in a non-16:9 window overwrites
+       g_aspect_wide, and toggling it back off must still restore 21:9 (immutable runtime_aspect_start()). */
+    setenv("TOTK_ASPECT", "21:9", 1);
+    settings_test_aspect_init(16.0 / 9);
+    assert(fabsf(runtime_aspect_start() - 21.0f / 9) < 0.001f && fabsf(runtime_aspect_ratio() - 21.0f / 9) < 0.001f);
+    [window setContentSize:NSMakeSize(1280, 800)];   /* 16:10 window (1.6) */
+    flip(follow, YES);
+    assert(fabsf(runtime_aspect_ratio() - 1.6f) < 0.01f && fabsf(runtime_aspect_start() - 21.0f / 9) < 0.001f);
+    flip(follow, NO);
+    assert(!runtime_aspect_auto() && fabsf(runtime_aspect_ratio() - 21.0f / 9) < 0.01f && fabsf(runtime_aspect_start() - 21.0f / 9) < 0.001f);
+    setenv("TOTK_ASPECT", "0", 1);
+    settings_test_aspect_init(16.0 / 9);
+    flip(follow, YES); flip(follow, NO);
+    assert(!runtime_aspect_auto() && fabsf(runtime_aspect_ratio() - 16.0f / 9) < 0.01f);
+    unsetenv("TOTK_ASPECT");
+    settings_test_aspect_init(16.0 / 9);
     [settingsPanel.timer fire]; assert(row(@"Aspect ratio").control.enabled);
     [settingsPanel.timer fire]; assert(row(@"Resolution").control.enabled);
     assert(runtime_setting_word("graphics-window-res.txt", word, sizeof word) && !strncmp(word, "off", 3));
@@ -1886,6 +1923,38 @@ int main(int argc, const char **argv) { @autoreleasepool {
     setenv("TOTK_SHOT_URL", "http://127.0.0.1:9/v1/shots", 1);    /* nor the 截图分享 page real pictures */
     setenv("TOTK_NAME_URL", "http://127.0.0.1:9/v1/name", 1);     /* nor a real nickname */
     setenv("TOTK_STATS_URL", "http://127.0.0.1:9", 1);            /* nor the 着色器贡献 page the real contributors */
+    if (argc==2 && !strcmp(argv[1],"auto-attach-rows")) {
+        setenv("TOTK_UI_LANG","en",1);
+#ifdef GAME_BOTW2
+        const int modes=1;   /* the real bw2 runtime never offers auto-attach */
+#else
+        const int modes=3;
+#endif
+#ifdef GAME_TOTK2
+        const NSUInteger inputBase=16;   /* includes the Edition's button-prompt row */
+#else
+        const NSUInteger inputBase=15;
+#endif
+        NSUInteger baseline[SETTINGS_PAGES]={0};
+        for(int mode=0;mode<modes;mode++){
+            fakeAutoAvailable=mode!=0;fakeAutoLocked=mode==2;fakeAutoChoice=0;
+            NSArray<TOTKSettingRow *> *rows=settings_rows();
+            TOTKSettingRow *found=nil;NSUInteger counts[SETTINGS_PAGES]={0};
+            for(TOTKSettingRow *r in rows){
+                assert(r.page>=0 && r.page<SETTINGS_PAGES);counts[r.page]++;
+                if([r.title isEqualToString:@"Auto-attach last item to arrow"])found=r;
+            }
+            assert(counts[SETTINGS_PAGE_INPUT]==inputBase+(mode!=0));
+            if(!mode)memcpy(baseline,counts,sizeof baseline);
+            for(int page=0;page<SETTINGS_PAGES;page++)
+                assert(counts[page]==baseline[page]+(page==SETTINGS_PAGE_INPUT && mode!=0));
+            if(!mode)assert(!found);
+            else if(mode==1){assert(found.get && found.set && !found.get());found.set(1);assert(fakeAutoChoice && found.get());found.set(0);assert(!fakeAutoChoice);}
+            else assert(found && !found.set && [found.choices isEqualToArray:@[@"Off"]]);
+            printf("auto-attach rows mode=%d input=%lu total=%lu\n",mode,(unsigned long)counts[SETTINGS_PAGE_INPUT],(unsigned long)rows.count);
+        }
+        puts("PASS: auto-attach rows unavailable, off/on toggle and environment lock");return 0;
+    }
     if (argc==2 && !strcmp(argv[1],"vr-rows")) {
         /* Exercise production row construction without NSApplication, a game,
            a window, or GPU work. Unsupported settings must not be offered. */
@@ -1943,6 +2012,88 @@ int main(int argc, const char **argv) { @autoreleasepool {
     if (argc == 2 && !strcmp(argv[1], "nick")) { nick_probe(); puts(getenv("NICK_TEST_URL") ? "pass: nickname with the server" : "pass: nickname"); return 0; }
     if (argc == 2 && !strcmp(argv[1], "contrib")) { contrib_probe(); puts(getenv("CONTRIB_TEST_URL") ? "pass: contribution page with the server" : "pass: contribution page"); return 0; }
     if (argc == 2 && !strcmp(argv[1], "phone")) { phone_rows_probe(); puts("pass: phone controller on the input page"); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "tilt")) {
+        window = probe_window();
+        window.contentView = [[TOTKInputView alloc] initWithFrame:NSMakeRect(0, 0, 1280, 720)];
+        /* With tilt mode unavailable (non-BotW builds): no tilt rows and no tiltStrip. */
+        fakeTiltAvailable = 0; fakeMotionLive = 0; fakeTiltSpeed = 60; fakeTiltInvert = 0;
+        g_settings_bindings_list = YES; g_settings_page = SETTINGS_PAGE_BINDINGS;
+        settings_show(1); tick();
+        assert(!settingsPanel.tiltStrip && settingsPanel.rows.count == 0);
+        NSUInteger baseAllRows = settingsPanel.allRows.count;
+        NSUInteger baseListTargets = settingsPanel.controllerTargets.count;
+        settings_show(0);
+
+        /* With tilt mode available (BotW / BotW NS2): two menus on Key bindings under the list and controller drawing. */
+        fakeTiltAvailable = 1;
+        g_settings_bindings_list = YES; g_settings_page = SETTINGS_PAGE_BINDINGS;
+        settings_show(1); tick();
+        assert(settingsPanel.allRows.count == baseAllRows + 2);
+        assert(settingsPanel.rows.count == 2 && settingsPanel.tiltStrip && !settingsPanel.tiltStrip.hidden);
+        assert(settingsPanel.controllerTargets.count == baseListTargets + 2);
+        NSUInteger speedIdx = settingsPanel.bindingTargets.count;
+        assert(settingsPanel.controllerTargets[speedIdx] == menu(@"Tilt speed").superview);
+        assert(settingsPanel.controllerTargets[speedIdx + 1] == menu(@"Reverse tilt").superview);
+        shows(@"Tilt speed", @"60°/s (default)");
+        pick(@"Tilt speed", @"90°/s"); assert(fakeTiltSpeed == 90); shows(@"Tilt speed", @"90°/s");
+        pick(@"Tilt speed", @"180°/s"); assert(fakeTiltSpeed == 180);
+        pick(@"Tilt speed", @"360°/s"); assert(fakeTiltSpeed == 360);
+        pick(@"Tilt speed", @"60°/s (default)"); assert(fakeTiltSpeed == 60);
+        shows(@"Reverse tilt", @"Off");
+        pick(@"Reverse tilt", @"Left stick up / down"); assert(fakeTiltInvert == SETTINGS_TILT_INVERT_LY);
+        pick(@"Reverse tilt", @"All"); assert(fakeTiltInvert == SETTINGS_TILT_INVERT_ALL);
+        pick(@"Reverse tilt", @"Off"); assert(fakeTiltInvert == 0);
+
+        /* Controller left/right/A cycling on the tilt menus. */
+        settingsPanel.controllerIndex = (NSInteger)speedIdx;
+        [settingsPanel controllerChange:1 select:NO]; assert(fakeTiltSpeed == 90);
+        [settingsPanel controllerChange:-1 select:NO]; assert(fakeTiltSpeed == 60);
+        settingsPanel.controllerIndex = (NSInteger)speedIdx + 1;
+        [settingsPanel controllerChange:-1 select:NO]; assert(fakeTiltInvert == SETTINGS_TILT_INVERT_RX);
+        [settingsPanel controllerChange:1 select:YES]; assert(fakeTiltInvert == 0);
+
+        /* A controller with a real gyro hides the strip and gives its height back to the list. */
+        unsetenv("TOTK_GYRO_EMU");
+        CGFloat listH = settingsPanel.bindingsScroll.frame.size.height;
+        fakeMotionLive = 1; [settingsPanel refresh];
+        assert(settingsPanel.tiltStrip.hidden && settingsPanel.controllerTargets.count == baseListTargets);
+        assert(fabs(settingsPanel.bindingsScroll.frame.size.height - (listH + SETTINGS_ROW_H + 6)) < 0.5);
+        /* Canonical predicate parity: TOTK_GYRO_EMU=1 shows menus even while a real-gyro controller is live. */
+        setenv("TOTK_GYRO_EMU", "1", 1); [settingsPanel refresh];
+        assert(!settingsPanel.tiltStrip.hidden && settingsPanel.controllerTargets.count == baseListTargets + 2);
+        assert(fabs(settingsPanel.bindingsScroll.frame.size.height - listH) < 0.5);
+        /* Six-axis device off (gyro disabled): menus stay hidden even with TOTK_GYRO_EMU=1. */
+        fakeFeedback[1] = 0; [settingsPanel refresh];
+        assert(settingsPanel.tiltStrip.hidden && settingsPanel.controllerTargets.count == baseListTargets);
+        fakeFeedback[1] = 1;
+        /* TOTK_GYRO_EMU=0 hides menus even with no real-gyro controller connected. */
+        fakeMotionLive = 0; setenv("TOTK_GYRO_EMU", "0", 1); [settingsPanel refresh];
+        assert(settingsPanel.tiltStrip.hidden && settingsPanel.controllerTargets.count == baseListTargets);
+        unsetenv("TOTK_GYRO_EMU"); [settingsPanel refresh];
+        assert(!settingsPanel.tiltStrip.hidden && settingsPanel.controllerTargets.count == baseListTargets + 2);
+        assert(fabs(settingsPanel.bindingsScroll.frame.size.height - listH) < 0.5);
+
+        /* Drawings view: hidden on Keyboard & mouse tab, visible under Controller diagram, hidden when real gyro connects. */
+        g_settings_bindings_list = NO; g_settings_bindings_device = 0;
+        settings_rebuild(); tick();
+        assert(settingsPanel.drawings && settingsPanel.tiltStrip && settingsPanel.tiltStrip.hidden);
+        settingsPanel.deviceTabs.selectedSegment = 1; [settingsPanel deviceChanged:settingsPanel.deviceTabs];
+        assert(!settingsPanel.tiltStrip.hidden);
+        CGFloat padH = settingsPanel.padDiagram.frame.size.height;
+        fakeMotionLive = 1; [settingsPanel refresh];
+        assert(settingsPanel.tiltStrip.hidden && fabs(settingsPanel.padDiagram.frame.size.height - (padH + SETTINGS_ROW_H + 6)) < 0.5);
+        fakeMotionLive = 0; [settingsPanel refresh];
+        assert(!settingsPanel.tiltStrip.hidden && fabs(settingsPanel.padDiagram.frame.size.height - padH) < 0.5);
+
+        /* Chinese localization. */
+        setenv("TOTK_UI_LANG", "zh", 1);
+        settings_rebuild(); tick();
+        shows(@"倾斜速度", @"60°/秒（默认）");
+        shows(@"反转倾斜", @"关");
+        [settingsPanel.timer invalidate];
+        puts("pass: tilt mode settings menus");
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "dsu")) {
         window=probe_window();window.contentView=[[TOTKInputView alloc] initWithFrame:NSMakeRect(0,0,1280,720)];
         g_settings_page=SETTINGS_PAGE_INPUT;settings_show(1);
@@ -2026,7 +2177,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     runtime_input_key_synthetic(18, 1); runtime_input_key_synthetic(18, 1); tick(); runtime_input_key_synthetic(18, 0); tick();
     assert(settingsOpen && fakeSettingsCapture && settingsPanel && !settingsPanel.hidden && settingsPanel.superview == window.contentView);
     assert(NSContainsRect(window.contentView.bounds, settingsPanel.frame));
-    assert(settingsPanel.allRows.count == 40 + 4*TOTK_V143 + 3*BOTW_V190 + 4*SETTINGS_HAS_CLARITY + ((TOTK_V143 || BOTW_V190) && totk_hdr_available() ? SETTINGS_HDR_ROWS : 0));   /* + the HDR rows (PR #1129; BotW 1.9.0), + the 画面清晰度 page's four (1.4.3) */   /* 18 (anisotropy last on the display page, the phone controller and
+    assert(settingsPanel.allRows.count == 41 + 4*TOTK_V143 + 3*BOTW_V190 + 4*SETTINGS_HAS_CLARITY + ((TOTK_V143 || BOTW_V190) && totk_hdr_available() ? SETTINGS_HDR_ROWS : 0));   /* + the HDR rows (PR #1129; BotW 1.9.0), + the 画面清晰度 page's four (1.4.3) */   /* 18 (anisotropy last on the display page, the phone controller and
                                                                  controller background input on the input page), the user page's
                                                                  two, then the effects page: FOV, two distances, shadows,
                                                                  depth of field, FXAA, sharpening and effect switches
@@ -2163,8 +2314,24 @@ int main(int argc, const char **argv) { @autoreleasepool {
     settings_test_aspect_init(1.6);
     key_event(53, YES); key_event(53, NO); assert(!settingsOpen && settingsPanel.hidden);   /* Esc closes it */
     press(18); assert(settingsOpen);
-    /* 16:9, 16:10, 21:9, 32:9 (no fitting the window any more); the window takes each shape at once. */
-    assert(menu(@"Aspect ratio").enabled && menu(@"Aspect ratio").numberOfItems == 4 && [menu(@"Aspect ratio") indexOfItemWithTitle:@"Fit to window"] < 0);
+    /* 16:9, 16:10, 21:9, 32:9 (no fitting the window any more); the window takes each shape at once. Tears of the Kingdom
+       has Auto first: the screen's shape in full screen, 16:9 in a window (aspect_patch.h); Breath of the Wild has none. */
+    int hasAuto = runtime_aspect_auto_available();
+#ifdef GAME_BOTW
+    assert(!hasAuto);
+#else
+    assert(hasAuto && [[menu(@"Aspect ratio") itemTitleAtIndex:0] isEqualToString:@"Auto"]);
+#endif
+    assert(menu(@"Aspect ratio").enabled && menu(@"Aspect ratio").numberOfItems == 4 + hasAuto && [menu(@"Aspect ratio") indexOfItemWithTitle:@"Fit to window"] < 0);
+    if (hasAuto) {
+        pick(@"Aspect ratio", @"Auto"); assert(runtime_aspect_auto() && runtime_aspect_now() == 0);   /* a window: 16:9 */
+        shows(@"Aspect ratio", @"Auto");
+        runtime_aspect_fullscreen(1); assert(fabsf(runtime_aspect_now() - 1.6f) < 0.001f && fabsf(runtime_aspect_ratio() - 1.6f) < 0.001f);   /* the screen's 16:10 */
+        runtime_aspect_view(16.0 * 1080 / 9, 1080); assert(runtime_aspect_now() == 0);   /* a 16:9 screen: the game's own */
+        runtime_aspect_view(1.6 * 1080, 1080); assert(fabsf(runtime_aspect_now() - 1.6f) < 0.001f);
+        runtime_aspect_fullscreen(0); assert(runtime_aspect_now() == 0 && runtime_aspect_auto());
+        shows(@"Aspect ratio", @"Auto");
+    }
     pick(@"Aspect ratio", @"16:10"); assert(fabsf(runtime_aspect_ratio() - 1.6f) < 0.001f && fabsf(runtime_aspect_now() - 1.6f) < 0.001f);
     tick(); shaped(16.0 / 10);
     pick(@"Aspect ratio", @"32:9"); assert(fabsf(runtime_aspect_now() - 32.0f / 9) < 0.001f);
@@ -2173,6 +2340,9 @@ int main(int argc, const char **argv) { @autoreleasepool {
     tick(); shaped(21.0 / 9);
     pick(@"Aspect ratio", @"16:9"); assert(runtime_aspect_now() == 0 && fabsf(runtime_aspect_ratio() - 16.0f / 9) < 0.001f);
     tick(); shaped(16.0 / 9);
+    if (hasAuto) {   /* 16:9 picked: full screen does not follow the screen */
+        assert(!runtime_aspect_auto()); runtime_aspect_fullscreen(1); assert(runtime_aspect_now() == 0); runtime_aspect_fullscreen(0);
+    }
     /* 2K + MetalFX for a 4K screen: the 2K canvas, the MetalFX output stage on, a 3840x2160 window (as far as the screen holds). */
     if (nativeResolution) {
     slide(@"Resolution", @"2K (2560×1440)"); metalfx(YES);
@@ -2403,8 +2573,9 @@ int main(int argc, const char **argv) { @autoreleasepool {
     press(18); fakeL2Locked = 1; press(18); assert(!menu(@"L2 (ZL) deadzone").enabled);
     press(18); fakeL2Locked = 0; fakeL2 = 10; press(18); shows(@"L2 (ZL) deadzone", @"10%");
 
-    /* The DualSense haptics switch, likewise; without the feature (iPhone, iPad) the row says so. */
+    /* The DualSense haptics switch, likewise (and stays off across settings_show(0) -> settings_show(1), issue #2672); without the feature (iPhone, iPad) the row says so. */
     assert(switched(@"DualSense haptics")); flip(@"DualSense haptics", NO); assert(!fakeHaptics && !switched(@"DualSense haptics"));
+    press(18); assert(!settingsOpen); press(18); assert(settingsOpen && !fakeHaptics && !switched(@"DualSense haptics"));
     flip(@"DualSense haptics", YES); assert(fakeHaptics);
     press(18); fakeHapticsLocked = 1; fakeHaptics = 0; press(18);
     assert(!menu(@"DualSense haptics").enabled && [menu(@"DualSense haptics").titleOfSelectedItem isEqualToString:@"Off"]);
@@ -2566,9 +2737,13 @@ int main(int argc, const char **argv) { @autoreleasepool {
     /* Pages: Display, Input, User and Key bindings; the page shown last opens again. */
     press(18); assert(settingsOpen);
     [settingsPanel selectPage:SETTINGS_PAGE_DISPLAY];
-    assert(settingsPanel.rows.count == 10 && [settingsPanel.rows[0].title isEqualToString:@"Overlay"]);
+    assert(settingsPanel.rows.count == 11 && [settingsPanel.rows[0].title isEqualToString:@"Overlay"]);
     {NSUInteger up = NSNotFound; for (NSUInteger i = 0; i < settingsPanel.rows.count; i++) if ([settingsPanel.rows[i].title isEqualToString:@"Upscale to"]) up = i;
      assert(up != NSNotFound && up + 1 < settingsPanel.rows.count && [settingsPanel.rows[up + 1].title isEqualToString:@"Resolution follows the window"]);}   /* the window switch under the three picture rows */   /* resolution as three rows (render size, MetalFX, upscale to); edge smoothing, AO and anisotropy are on the effects page; the GPU keep-alive switch is on this one */
+    /* Full screen around the notch, last on the page: off by default, and the window is not over the panel. */
+    assert([settingsPanel.rows.lastObject.title isEqualToString:@"Full screen around the notch"] && !front_notch_enabled() && !fullPanel);
+    flip(@"Full screen around the notch", YES); assert(front_notch_enabled() && !fullPanel);   /* the next full screen; the window stays */
+    flip(@"Full screen around the notch", NO); assert(!front_notch_enabled() && !fullPanel);
     /* Every page's bottom right: 访问主页 (user 2026-11-11, was the display page's star), after the rows for a controller;
        the version stays clear of it; a result shows for a moment where the version is. */
     NSButton *starButton = settingsPanel.homeButton;
@@ -2602,6 +2777,11 @@ int main(int argc, const char **argv) { @autoreleasepool {
     assert([settingsPanel.versionLabel.stringValue isEqualToString:@"Ver. " TOTK_GAME_VERSION]);
     press(18); setenv("TOTK_SOURCE_COMMIT", "abc1234", 1); press(18); assert(settingsOpen);
     assert([settingsPanel.versionLabel.stringValue isEqualToString:@"Ver. " TOTK_GAME_VERSION " · build abc1234"]);
+    /* the code's number once the app records it (user 2026-12-29: "显示 代码的 version"), whole in its room */
+    press(18); setenv("TOTK_CODE_NUMBER", "3460", 1); press(18); assert(settingsOpen);
+    assert([settingsPanel.versionLabel.stringValue isEqualToString:@"Ver. " TOTK_GAME_VERSION " · code 3460"]);
+    assert(settingsPanel.versionLabel.intrinsicContentSize.width <= settingsPanel.versionLabel.frame.size.width);
+    unsetenv("TOTK_CODE_NUMBER");
     /* The overlay keeps its build line too (user 2026-10-25; after PR #1210). */
     if (hudBox) { [(TOTKHudBox *)hudBox refresh]; assert([((TOTKHudBox *)hudBox).label.stringValue containsString:@"abc1234"]); }
     /* The Launcher that built the app comes first (user 2026-11-18: "版本号 旁边 显示 launcher的版本号（launcher版本号放第一）"). */
@@ -2655,17 +2835,31 @@ int main(int argc, const char **argv) { @autoreleasepool {
        back leaves the panel on L3 + R3. */
     [settingsPanel refreshBindings];
     assert(titled(box(SETTINGS_BIND_PANEL, 0), @"1") && !box(SETTINGS_BIND_PANEL, 0).enabled && !box(SETTINGS_BIND_PANEL, 1).enabled);
+#if SETTINGS_PANEL_KEY_ONLY
     /* Local (owner 2026-11-14): no controller button opens the panel; L3 + R3 is tilt mode. */
     assert(titled(box(SETTINGS_BIND_PANEL, 2), @"—") && !box(SETTINGS_BIND_PANEL, 2).enabled && fakeSettingsButton == -1);
     /* The screenshot row (user 2026-11-11), the last: P and a free second box on the keyboard, the touchpad held 3 s on a
        controller; each box changes, saves and clears like the others; a controller button taken for it keeps its game
        action (the hold is added); the resets bring back P and the touchpad. */
+#else
+    assert(titled(box(SETTINGS_BIND_PANEL, 2), @"LS + RS") && box(SETTINGS_BIND_PANEL, 2).enabled);
+    [settingsPanel beginCapture:box(SETTINGS_BIND_PANEL, 2)]; assert(!fakeSettingsShortcut); [settingsPanel bindPad:16];
+    assert(fakeSettingsShortcut && fakeSettingsButton == 16 && !settingsPanel.capturing && titled(box(SETTINGS_BIND_PANEL, 2), @"Touchpad"));
+    [settingsPanel clearBinding:box(SETTINGS_BIND_PANEL, 2)]; assert(fakeSettingsButton == -1 && titled(box(SETTINGS_BIND_PANEL, 2), @"LS + RS"));
+    [settingsPanel clearBinding:box(SETTINGS_BIND_PANEL, 2)]; assert(fakeSettingsButton == CONTROLLER_SETTINGS_NONE && titled(box(SETTINGS_BIND_PANEL, 2), @"—"));
+    [settingsPanel clearBinding:box(SETTINGS_BIND_PANEL, 2)]; assert(fakeSettingsButton == CONTROLLER_SETTINGS_CHORD && titled(box(SETTINGS_BIND_PANEL, 2), @"LS + RS"));
+    [settingsPanel beginCapture:box(SETTINGS_BIND_PANEL, 2)]; [settingsPanel bindPad:10]; assert(fakeSettingsButton == 10);
+    [settingsPanel beginCapture:box(KEYMAP_PLUS, 2)]; [settingsPanel bindPad:10]; assert(fakeSettingsButton == -1);
+    [settingsPanel beginCapture:box(SETTINGS_BIND_PANEL, 2)]; [settingsPanel bindPad:16]; [settingsPanel resetController:nil]; assert(fakeSettingsButton == -1);
+    /* The screenshot row (user 2026-11-11), the last: P and a free second box on the keyboard, the touchpad held
+       3 s on a controller. */
+#endif
     {
         int count; const SettingsAction *all = settings_actions(&count);
         assert(all[count - 1].action == KEYMAP_SCREENSHOT && !strcmp(all[count - 1].en, "Screenshot") && !strcmp(all[count - 1].zh, "截图"));
         assert(settingsPanel.controllerTargets[17] == box(KEYMAP_SCREENSHOT, 0).superview);   /* the last row a controller reaches */
     }
-    assert(titled(box(KEYMAP_SCREENSHOT, 0), @"P") && titled(box(KEYMAP_SCREENSHOT, 1), @"—") && titled(box(KEYMAP_SCREENSHOT, 2), @"Touchpad held 3 s"));
+    assert(titled(box(KEYMAP_SCREENSHOT, 0), @"P") && titled(box(KEYMAP_SCREENSHOT, 1), @"—") && titled(box(KEYMAP_SCREENSHOT, 2), @"Touchpad (hold 3 s)"));
     assert(box(KEYMAP_SCREENSHOT, 0).enabled && box(KEYMAP_SCREENSHOT, 1).enabled && box(KEYMAP_SCREENSHOT, 2).enabled);
     {
         KeyMap shotKeys; runtime_keymap_get(&shotKeys); char text[8192]; assert(keymap_format(&shotKeys, text, sizeof text) > 0 && strstr(text, "\nscreenshot = p\n"));
@@ -2678,10 +2872,10 @@ int main(int argc, const char **argv) { @autoreleasepool {
         [settingsPanel clearBinding:box(KEYMAP_SCREENSHOT, 1)]; runtime_keymap_get(&shotKeys); assert(shotKeys.slot[KEYMAP_SCREENSHOT][1] == KEYMAP_NONE);
     }
     [settingsPanel beginCapture:box(KEYMAP_SCREENSHOT, 2)]; assert(!fakeSettingsShortcut); [settingsPanel bindPad:10];
-    assert(fakeSettingsShortcut && fakeShotButton == 10 && fakeMap[10] == 1u << KEYMAP_PLUS && fakeSettingsButton == -1 && titled(box(KEYMAP_SCREENSHOT, 2), @"Menu held 3 s"));
+    assert(fakeSettingsShortcut && fakeShotButton == 10 && fakeMap[10] == 1u << KEYMAP_PLUS && fakeSettingsButton == -1 && titled(box(KEYMAP_SCREENSHOT, 2), @"Menu (hold 3 s)"));
     assert(titled(box(KEYMAP_PLUS, 2), @"Menu"));   /* the menu button still opens the game's menu */
     [settingsPanel clearBinding:box(KEYMAP_SCREENSHOT, 2)]; assert(fakeShotButton == -1 && titled(box(KEYMAP_SCREENSHOT, 2), @"—") && fakeMap[10] == 1u << KEYMAP_PLUS);
-    [settingsPanel resetController:nil]; assert(fakeShotButton == CONTROLLER_SCREENSHOT_DEFAULT && titled(box(KEYMAP_SCREENSHOT, 2), @"Touchpad held 3 s"));
+    [settingsPanel resetController:nil]; assert(fakeShotButton == CONTROLLER_SCREENSHOT_DEFAULT && titled(box(KEYMAP_SCREENSHOT, 2), @"Touchpad (hold 3 s)"));
     /* P takes the screenshot and nothing of it reaches the game; while the panel is open keys other than 1 and Esc do nothing. */
     press(18); assert(!settingsOpen);
     capturePresses = 0; key_event(35, YES); assert(capturePresses == 1 && heldOut.buttons == 0 && !heldOut.lx && !heldOut.ly && !heldOut.rx && !heldOut.ry);
@@ -2784,25 +2978,46 @@ int main(int argc, const char **argv) { @autoreleasepool {
     TOTKControllerDiagram *pd = settingsPanel.padDiagram; NSRect north = [pd rectOfPhysical:3];
     assert([pd physicalAt:NSMakePoint(NSMidX(north), NSMidY(north)) rect:NULL] == 3 && [pd order].count == 16 && [pd order][0].intValue == 8);
     actions = [settingsPanel menuForInput:3 pad:YES]; int choices = 0; ticked = nil;
-    for (NSMenuItem *i in actions.itemArray) if (i.action) { choices++; assert(i.tag < KEYMAP_SWITCH_BUTTONS || i.tag == KEYMAP_SCREENSHOT); if (i.state == NSControlStateValueOn) ticked = i; }
-    assert(choices == 18 && ticked.tag == KEYMAP_X);   /* 16 buttons, the screenshot hold and none: no stick directions, no settings panel (local 2026-11-14) */
-    /* The screenshot hold on the top button: its own tick beside Jump, which the button keeps; None takes both away. */
-    for (NSMenuItem *i in actions.itemArray) if (i.tag == KEYMAP_SCREENSHOT) { assert([i.title isEqualToString:@"Screenshot (hold 3 s)"] && i.state == NSControlStateValueOff); [settingsPanel menuPicked:i]; }
-    assert(fakeShotButton == 3 && fakeMap[3] == 1u << KEYMAP_X);
-    actions = [settingsPanel menuForInput:3 pad:YES]; int on = 0;
-    for (NSMenuItem *i in actions.itemArray) if (i.state == NSControlStateValueOn) { on++; assert(i.tag == KEYMAP_X || i.tag == KEYMAP_SCREENSHOT); }
-    assert(on == 2);
-    for (NSMenuItem *i in actions.itemArray) if (i.action && i.tag == -1) [settingsPanel menuPicked:i];
-    assert(fakeShotButton == -1 && fakeMap[3] == 0);
+#if SETTINGS_PANEL_KEY_ONLY
+    for (NSMenuItem *i in actions.itemArray) if (i.action) { choices++; assert(i.tag < KEYMAP_SWITCH_BUTTONS); if (i.state == NSControlStateValueOn) ticked = i; }
+    assert(choices == 17 && ticked.tag == KEYMAP_X);   /* 16 game buttons and none: no stick directions, settings panel or screenshot */
+    /* Function-to-button controls below the controller diagram: Settings panel and Screenshot. */
+    assert(!settingsPanel.padPanelPop && !settingsPanel.padPanelBand && settingsPanel.padShotPop && !settingsPanel.padShotBand.hidden);   /* no controller button opens the panel: only the screenshot band */
+    assert([settingsPanel.padShotPop.selectedItem.title isEqualToString:@"Default (PS touchpad only)"]);
+    fakePadType = GAMEPAD_TYPE_PLAYSTATION; [settingsPanel refreshBindings];
+    assert([settingsPanel.padShotPop.selectedItem.title isEqualToString:@"Touchpad (hold 3 s)"]);
+    fakePadType = GAMEPAD_TYPE_AUTO; [settingsPanel refreshBindings];
+    [settingsPanel.padShotPop selectItemWithTag:10]; [settingsPanel padShotChanged:settingsPanel.padShotPop];
+    assert(fakeShotButton == 10 && [[settingsPanel.padShotPop.menu itemWithTag:10].title isEqualToString:@"Menu (hold 3 s)"]);
+    [settingsPanel assignPad:10 action:-1]; [settingsPanel refreshBindings];
+    assert(fakeShotButton == 10 && [[settingsPanel.padShotPop.menu itemWithTag:10].title isEqualToString:@"Menu (hold 3 s)"]);
     [settingsPanel.resetButtons[1] performClick:nil]; assert(fakeShotButton == CONTROLLER_SCREENSHOT_DEFAULT && fakeMap[3] == 1u << KEYMAP_X);
-    actions = [settingsPanel menuForInput:16 pad:YES]; on = 0;   /* the touchpad: drives nothing, takes the screenshot */
-    for (NSMenuItem *i in actions.itemArray) if (i.state == NSControlStateValueOn) { on++; assert(i.tag == KEYMAP_SCREENSHOT); }
-    assert(on == 1);
     actions = [settingsPanel menuForInput:3 pad:YES];
     for (NSMenuItem *i in actions.itemArray) assert(i.tag != SETTINGS_BIND_PANEL);   /* local 2026-11-14 */
     [settingsPanel assignPad:3 action:KEYMAP_X]; assert(fakeSettingsButton == -1 && fakeMap[3] == 1u << KEYMAP_X);
+#else
+    for (NSMenuItem *i in actions.itemArray) if (i.action) { choices++; assert(i.tag < KEYMAP_SWITCH_BUTTONS); if (i.state == NSControlStateValueOn) ticked = i; }
+    assert(choices == 17 && ticked.tag == KEYMAP_X);   /* 16 game buttons and none: no stick directions, settings panel or screenshot */
+    /* Function-to-button controls below the controller diagram: Settings panel and Screenshot. */
+    assert(settingsPanel.padPanelPop && settingsPanel.padShotPop && !settingsPanel.padPanelBand.hidden && !settingsPanel.padShotBand.hidden);
+    assert([settingsPanel.padShotPop.selectedItem.title isEqualToString:@"Default (PS touchpad only)"]);
+    fakePadType = GAMEPAD_TYPE_PLAYSTATION; [settingsPanel refreshBindings];
+    assert([settingsPanel.padShotPop.selectedItem.title isEqualToString:@"Touchpad (hold 3 s)"]);
+    fakeSettingsButton = 16; fakePadType = GAMEPAD_TYPE_AUTO; [settingsPanel refreshBindings];
+    assert([settingsPanel.padPanelPop.selectedItem.title isEqualToString:@"PS touchpad only"]);
+    fakeSettingsButton = CONTROLLER_SETTINGS_CHORD; [settingsPanel refreshBindings];
+    [settingsPanel.padPanelPop selectItemWithTag:CONTROLLER_SETTINGS_NONE]; [settingsPanel padPanelChanged:settingsPanel.padPanelPop];
+    assert(fakeSettingsButton == CONTROLLER_SETTINGS_NONE && settingsPanel.padPanelPop.selectedTag == CONTROLLER_SETTINGS_NONE);
+    [settingsPanel.padPanelPop selectItemWithTag:3]; [settingsPanel padPanelChanged:settingsPanel.padPanelPop];
+    assert(fakeSettingsButton == 3); [settingsPanel assignPad:3 action:KEYMAP_X]; assert(fakeSettingsButton == CONTROLLER_SETTINGS_CHORD && fakeMap[3] == 1u << KEYMAP_X);
+    [settingsPanel.padShotPop selectItemWithTag:10]; [settingsPanel padShotChanged:settingsPanel.padShotPop];
+    assert(fakeShotButton == 10 && [[settingsPanel.padShotPop.menu itemWithTag:10].title isEqualToString:@"Menu (hold 3 s)"]);
+    [settingsPanel assignPad:10 action:-1]; [settingsPanel refreshBindings];
+    assert(fakeShotButton == 10 && [[settingsPanel.padShotPop.menu itemWithTag:10].title isEqualToString:@"Menu (hold 3 s)"]);
+    [settingsPanel.resetButtons[1] performClick:nil]; assert(fakeShotButton == CONTROLLER_SCREENSHOT_DEFAULT && fakeSettingsButton == CONTROLLER_SETTINGS_CHORD && fakeMap[3] == 1u << KEYMAP_X);
+#endif
     [settingsPanel assignPad:3 action:KEYMAP_ZR]; assert(fakeMap[3] == 1u << KEYMAP_ZR && fakeMap[9] == 1u << KEYMAP_ZR && [diagram_missing(1) isEqualToString:@"No button: Jump"]);
-    assert(settingsPanel.controllerTargets.count == 22 && pd.selected == -1 && !settingsPanel.tiltStrip.hidden);   /* tilt mode's menus under the controller */
+    assert(settingsPanel.controllerTargets.count == (SETTINGS_PANEL_KEY_ONLY ? 23 : 24) && pd.selected == -1);   /* the 20 buttons, tilt mode's two menus, the screenshot band and (BotW) the settings panel band */
     [settingsPanel controllerPad:(RuntimeGamepadState){.connected = 1} time:200 active:YES];
     [settingsPanel controllerPad:(RuntimeGamepadState){.connected = 1, .buttons = 1u << 15} time:200.1 active:YES];   /* shows where it is */
     assert(settingsPanel.controllerIndex == 0 && settingsPanel.deviceTabs.layer.borderWidth == 2 && pd.selected == -1);
@@ -2812,6 +3027,12 @@ int main(int argc, const char **argv) { @autoreleasepool {
     [settingsPanel controllerPad:(RuntimeGamepadState){.connected = 1} time:202 active:YES];
     [settingsPanel controllerPad:(RuntimeGamepadState){.connected = 1, .buttons = 1u << 14} time:202.1 active:YES];
     assert(fakeMap[8] == 1u << KEYMAP_ZR);   /* right: the next action, after lock on the bow */
+#if !SETTINGS_PANEL_KEY_ONLY
+    settingsPanel.controllerIndex = 17; [settingsPanel controllerHighlight];   /* padPanelBand */
+    [settingsPanel controllerPad:(RuntimeGamepadState){.connected = 1} time:203 active:YES];
+    [settingsPanel controllerPad:(RuntimeGamepadState){.connected = 1, .buttons = 1u << 14} time:203.1 active:YES];
+    assert(fakeSettingsButton == 0);   /* cycled past LS + RS to first button (A / south) */
+#endif
     settings_pointer_used(); assert(pd.selected == -1);
     [settingsPanel.resetButtons[1] performClick:nil]; assert(!memcmp(fakeMap, defaultMap, sizeof defaultMap) && diagram_missing(1) == nil);
     [settingsPanel.listToggle performClick:nil]; tick(); assert(g_settings_bindings_list && !settingsPanel.drawings && settingsPanel.page == SETTINGS_PAGE_BINDINGS);

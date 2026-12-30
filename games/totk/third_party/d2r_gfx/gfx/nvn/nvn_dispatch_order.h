@@ -25,6 +25,7 @@
    for Ocarina of Time on the Mac (where OOT_DRAW_BARRIERS already orders draw passes by the game's barriers), full for
    every other game until it is measured there. */
 #pragma once
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +47,14 @@
 #endif
 #endif
 
+#ifndef DSP_RANGELESS_DEFAULT
+#if defined(GAME_OOT) && !TARGET_OS_IPHONE
+#define DSP_RANGELESS_DEFAULT 1
+#else
+#define DSP_RANGELESS_DEFAULT 0
+#endif
+#endif
+
 static int g_dsp_game_bar = 1;   // a game barrier or an ordering point since the last dispatch in the shared encoder
 static int g_dsp_unknown;        // the shared encoder holds work of unknown reach since its last barrier
 static uint64_t g_dsp_host_ops;  // host operations put into the shared encoder (blit_kind)
@@ -61,12 +70,14 @@ static int dbar_game(void) {
     }
     return v;
 }
+static _Atomic int g_dbar_rangeless = -1;   // "flag dispatch_rangeless 0|1" sets it while the game runs (A/B)
 static int dbar_rangeless(void) {
-    static int v = -1;
+    int v = atomic_load_explicit(&g_dbar_rangeless, memory_order_relaxed);
     if (v < 0) {
         const char *e = getenv("DM_NVN_DISPATCH_RANGELESS");
-        v = e && *e ? atoi(e) != 0 : 1;
-        MLOG("compute dispatches (rangeless): %s (DM_NVN_DISPATCH_RANGELESS=%d%s)", v ? "ordered by the game's barriers" : "full order", v, e && *e ? "" : ", default");
+        int set = e && *e, unset = -1; v = set ? atoi(e) != 0 : DSP_RANGELESS_DEFAULT;
+        if (!atomic_compare_exchange_strong(&g_dbar_rangeless, &unset, v)) v = unset;
+        MLOG("compute dispatches (rangeless): %s (DM_NVN_DISPATCH_RANGELESS=%d%s)", v ? "ordered by the game's barriers" : "full order", v, set ? "" : ", default");
     }
     return v;
 }

@@ -199,9 +199,20 @@ void *front_metal_layer(void){return (__bridge void *)metalLayer;}
 static _Atomic uint32_t windowDisplay;
 static _Atomic int windowDisplayHz;
 int front_display_hz(void){return atomic_load(&windowDisplayHz);}
+static _Atomic int windowDisplayHolds80;   /* the window's display (ProMotion) can show a picture for 12.5 ms: 40+40 evenly (nvn_mtl.m mtl_link_hz) */
+int front_display_holds_80(void){return atomic_load(&windowDisplayHolds80);}
+static _Atomic int windowDisplayVariable;   /* the window's display can vary its refresh: ProMotion, or Adaptive-Sync on another one */
+int front_display_variable(void){return atomic_load(&windowDisplayVariable);}
+static int screen_holds_80(NSScreen *s){
+ double lo=s.minimumRefreshInterval,hi=s.maximumRefreshInterval,step=s.displayUpdateGranularity;
+ if(!s||step<=0||hi<=lo||0.0125<lo-1e-5||0.0125>hi+1e-5)return 0;
+ double k=(0.0125-lo)/step;return fabs(k-round(k))<0.02;
+}
 static void note_window_screen(void){
  NSNumber *n=window.screen.deviceDescription[@"NSScreenNumber"];uint32_t d=n?n.unsignedIntValue:CGMainDisplayID();
  CGDisplayModeRef m=CGDisplayCopyDisplayMode(d);int hz=m?(int)(CGDisplayModeGetRefreshRate(m)+0.5):0;if(m)CGDisplayModeRelease(m);
+ atomic_store(&windowDisplayHolds80,screen_holds_80(window.screen));
+ atomic_store(&windowDisplayVariable,window.screen.maximumRefreshInterval>window.screen.minimumRefreshInterval+1e-5);
  uint32_t was=atomic_exchange(&windowDisplay,d);int wasHz=atomic_exchange(&windowDisplayHz,hz);
  int fresh=vsync_link_retry(&displayLink,vsync_callback);
  if(was==d&&wasHz==hz&&!fresh)return;
@@ -543,7 +554,10 @@ static void front_menubar_fps(void){   // starts the refresh once the window exi
  fpsTimer=[NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t){(void)t;
   int gen=0,fps=dm_gfx_fps_now?dm_gfx_fps_now(&gen):-1;
   NSString *title=fps<0?@"FPS --":gen>0?[NSString stringWithFormat:@"%d+%d FPS",fps,gen]:[NSString stringWithFormat:@"%d FPS",fps];
-  if(fpsMenu&&![fpsMenu.title isEqualToString:title]){fpsMenu.title=title;fpsMenuItem.title=title;}
+  /* In full screen the menu bar is hidden, but each new title still redraws it and has macOS update its own menu bar, and
+     game pictures around that went up a refresh late (system trace, 2026-12-27): the title stays "FPS" there. */
+  NSString *bar=window.styleMask&NSWindowStyleMaskFullScreen?@"FPS":title;
+  if(fpsMenu&&![fpsMenu.title isEqualToString:bar]){fpsMenu.title=bar;fpsMenuItem.title=bar;}
   front_title_fps(title);}];
 }
 /* The drawable follows the window's pixel size; the present pass scales the game picture (1920x1080 docked) into it and

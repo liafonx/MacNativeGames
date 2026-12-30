@@ -59,6 +59,8 @@ int main(int argc,char **argv){@autoreleasepool{
  screenshotHold.since-=100000000ull;refresh_gamepads();CHECK(probeCaptures==1&&screenshotHold.fired);   /* 3.0 s */
  screenshotHold.since-=60000000000ull;refresh_gamepads();CHECK(probeCaptures==1);   /* still the same hold */
  hidPad.buttons=0;refresh_gamepads();CHECK(!screenshotHold.down);
+ atomic_store(&textCapture,1);hidPad.buttons=1ull<<16;refresh_gamepads();CHECK(probeCaptures==1&&!screenshotHold.down);   /* not while the panel owns the input */
+ atomic_store(&textCapture,0);hidPad.buttons=0;refresh_gamepads();
  hidPad.buttons=1ull<<16;refresh_gamepads();screenshotHold.since-=3000000000ull;refresh_gamepads();CHECK(probeCaptures==2);
  hidPad.buttons=0;refresh_gamepads();runtime_gamepad_read(&out);
  NSString *shotSaved=[@(argv[1]) stringByAppendingPathComponent:@"controller-screenshot.txt"];
