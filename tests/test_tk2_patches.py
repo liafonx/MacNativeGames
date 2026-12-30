@@ -79,7 +79,8 @@ SWITCHES = ('TOTK_PCHTXT', 'TOTK_REALTIME', 'TOTK_HIGHFPS_FIX', 'TOTK_FADE_FIX',
             'TOTK_FOG_CAVES', 'TOTK_FOG_DEPTHS', 'TOTK_FOG_ROOT_RADIUS', 'TOTK_FOG_SHRINE_DIM', 'TOTK_FOG_SHRINE_PCT', 'TOTK_FOG_RADIUS', 'TOTK_FOG_DARK', 'TOTK_FOG_LOG', 'TOTK_PROFILE_DIR',
             'TOTK_LOD_SCALE', 'TOTK_FAR_SCALE', 'TOTK_FOV_SCALE', 'TOTK_SHADOW_SCALE', 'TOTK_EXPORT_IOS', 'TOTK_VR_HEADLOOK',
             'TOTK_VR_CONTROL', 'TOTK_CAMERA_SETTINGS', 'TOTK_RENDER_RES', 'TOTK_RESOURCE_EXTRA_MB', 'TOTK_ROMFS_MODS',
-            'TOTK_APP_POOL', 'TOTK_MOUSE_DIRECT', 'TOTK_AUTO_ATTACH', 'TOTK_AUTO_ATTACH_LOG', 'TOTK_SURVEY')
+            'TOTK_APP_POOL', 'TOTK_MOUSE_DIRECT', 'TOTK_AUTO_ATTACH', 'TOTK_AUTO_ATTACH_LOG', 'TOTK_SURVEY',
+            'TOTK_TEXTURE_CACHE_MIB')
 ASPECT_LINE = ('Tears of the Kingdom NS2 aspect ratio: the settings panel picks Auto / 16:9 / 16:10 / 21:9 / 32:9, starts at %s; '
                '4 site(s), vertical view kept below 16:9')
 OVERLAY_SCRIPT = TOTK / 'scripts/make_output_res_overlay.py'
@@ -112,15 +113,15 @@ class Tk2Patches(unittest.TestCase):
     def tearDownClass(cls):
         cls.directory.cleanup()
 
-    def run_mode(self, mode, **env):
+    def run_mode(self, mode, *arguments, **env):
         environment = {k: v for k, v in os.environ.items() if k not in SWITCHES}
         environment.update(env)
         # in an empty folder: the runtime looks for the heap overlay under extracted/tk2/romfs-patches-out by default
-        return subprocess.run([str(self.executable), mode], capture_output=True, text=True, env=environment, timeout=60,
+        return subprocess.run([str(self.executable), mode, *arguments], capture_output=True, text=True, env=environment, timeout=60,
                               cwd=self.directory.name)
 
-    def assert_passes(self, mode, **env):
-        result = self.run_mode(mode, **env)
+    def assert_passes(self, mode, *arguments, **env):
+        result = self.run_mode(mode, *arguments, **env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f'0 failures; {mode}', result.stdout)
         return result
@@ -505,6 +506,19 @@ class Tk2Patches(unittest.TestCase):
                 self.assertEqual(refused.returncode, 3, refused.stdout + refused.stderr)
                 self.assertIn('resource-memory code differs from verified 1.4.3', refused.stdout)
 
+    def test_the_texture_cache_size(self):
+        """TOTK_TEXTURE_CACHE_MIB sets the size of the game's texture cache, 0 keeps the game's own 4480 MiB; without it a Mac
+        with less than 24 GB of memory gets 2048 MiB. A size outside 512 to 4080 MiB, or no number, stops the game."""
+        for size in ('512', '2048', '4080'):
+            self.assertIn(f'texture cache: {size} MiB (main+0xe04c8)', self.assert_passes('texture-cache', size, TOTK_TEXTURE_CACHE_MIB=size).stderr)
+        self.assertIn("texture cache: the game's own size", self.assert_passes('texture-cache', '0', TOTK_TEXTURE_CACHE_MIB='0').stderr)
+        memory = int(subprocess.run(['/usr/sbin/sysctl', '-n', 'hw.memsize'], capture_output=True, text=True, check=True).stdout)
+        self.assert_passes('texture-cache', '2048' if memory < 24 << 30 else '0')
+        for size in ('511', '4081', '-1', '2048MB', 'on'):
+            result = self.run_mode('texture-cache', TOTK_TEXTURE_CACHE_MIB=size)
+            self.assertEqual(result.returncode, 3, size)
+            self.assertIn('TOTK_TEXTURE_CACHE_MIB: 512 to 4080', result.stdout)
+
     def test_code_that_differs_is_refused(self):
         """One word differs at a site of each patch, or the veneer space holds a byte: the game stops before anything
         is written over unknown code."""
@@ -548,7 +562,8 @@ class Tk2Patches(unittest.TestCase):
                                    ('mismatch-render-sync', {'TOTK_RENDER_RES': '1280x720'}, 'render-resolution scale code differs from verified 1.4.3'),
                                    ('render-res-tail-in-use', {'TOTK_RENDER_RES': '1280x720'}, 'render-resolution veneer space in use'),
                                    ('mismatch-mouse', {}, 'direct mouse camera code differs from verified 1.4.3'),
-                                   ('mouse-tail-in-use', {}, 'direct mouse camera veneer space in use')):
+                                   ('mouse-tail-in-use', {}, 'direct mouse camera veneer space in use'),
+                                   ('mismatch-cache', {}, 'texture cache code differs from verified 1.4.3')):
             with self.subTest(mode):
                 env = dict(env)
                 if mode in ('mismatch-drs', 'mismatch-levels', 'levels-tail-in-use'):

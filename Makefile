@@ -37,6 +37,7 @@ C_TESTS = \
 	oot_bow_state \
 	oot_async_queue \
 	oot_deswizzle_rows \
+	tk2_deswizzle_rows \
 	oot_drs \
 	oot_frame_wait \
 	oot_texture_heap \
@@ -58,6 +59,8 @@ C_TEST_SRC_screenshot_botw = tests/test_screenshot.c
 C_TEST_EXTRA_screenshot_botw = -DGAME_BOTW190
 C_TEST_SRC_agent_slot_limit_oot = tests/test_agent_slot_limit.c
 C_TEST_EXTRA_oot_deswizzle_rows = -DGAME_OOT=1 shared/third_party/d2r_gfx/gfx/nvn/nvn_tex.c shared/third_party/d2r_gfx/gfx/tex/nvn_deswizzle.c
+C_TEST_SRC_tk2_deswizzle_rows = tests/test_oot_deswizzle_rows.c
+C_TEST_EXTRA_tk2_deswizzle_rows = -DGAME_TOTK2=1 shared/third_party/d2r_gfx/gfx/nvn/nvn_tex.c shared/third_party/d2r_gfx/gfx/tex/nvn_deswizzle.c
 C_TEST_EXTRA_agent_slot_limit_oot = -DAGENT_SLOT_LIMIT_H_PATH='"../games/oot/runtime/agent_slot_limit.h"'
 
 .PHONY: check check-c

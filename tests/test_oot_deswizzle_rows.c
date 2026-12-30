@@ -1,5 +1,6 @@
-/* nvn_deswizzle_rows (shared/third_party/d2r_gfx/gfx/tex/nvn_deswizzle.c): a level read in strips of rows has the bytes that
-   nvn_deswizzle gives for the whole level, in both orders inside a GOB. */
+/* nvn_deswizzle_rows (shared/third_party/d2r_gfx/gfx/tex/nvn_deswizzle.c): a level read in strips of rows, and the whole level
+   nvn_deswizzle reads with it (Ocarina of Time, Tears of the Kingdom NS2), have the bytes that nvn_bl_offset_order names one
+   by one, in both orders inside a GOB; nothing is written between the rows. */
 #include "../shared/third_party/d2r_gfx/gfx/tex/nvn_deswizzle.h"
 #include <assert.h>
 #include <stdio.h>
@@ -20,7 +21,10 @@ int main(void) {
         uint8_t *mem = malloc(L.size); for (size_t k = 0; k < L.size; k++) mem[k] = (uint8_t)rnd(256);
         for (unsigned l = 0; l < (unsigned)d.levels; l++) for (unsigned y = 0; y < (unsigned)L.layers; y++) {
             uint32_t row, rows, slices, b; uint64_t base; unsigned th, td; assert(!nvn_deswizzle_geom(&d, l, y, &row, &rows, &slices, &base, &th, &td, &b));
-            size_t pitch = row + rnd(3) * 16; uint8_t *want = calloc(rows * slices, pitch), *got = calloc(rows * slices, pitch); assert(!nvn_deswizzle(&d, l, y, mem, want, pitch));
+            size_t pitch = row + rnd(3) * 16; uint8_t *want = calloc(rows * slices, pitch), *got = calloc(rows * slices, pitch);
+            for (uint32_t z = 0; z < slices; z++) for (uint32_t r = 0; r < rows; r++) for (uint32_t x = 0; x < row; x++)
+                want[((size_t)z * rows + r) * pitch + x] = mem[base + nvn_bl_offset_order(x, r, z, row, rows, th, td, d.gob_switch2)];
+            assert(!nvn_deswizzle(&d, l, y, mem, got, pitch) && !memcmp(want, got, rows * slices * pitch)); memset(got, 0, rows * slices * pitch);
             for (uint32_t z = 0; z < slices; z++) for (uint32_t r = 0, n; r < rows; r += n) {
                 n = 1 + rnd(rows - r); assert(!nvn_deswizzle_rows(&d, l, y, z, r, n, mem, got + ((size_t)z * rows + r) * pitch, pitch)); }
             assert(!memcmp(want, got, rows * slices * pitch)); levels++;

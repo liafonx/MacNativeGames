@@ -61,11 +61,13 @@ static void *t_calloc(size_t n, size_t size);
 #define RANGE_FIELD(field) (step(), __atomic_load_n(&(field), __ATOMIC_ACQUIRE))   // nvn_dirty_reg.inc: a field the next pool may be writing
 #define pthread_mutex_lock(m) t_lock(m)
 #define sched_yield() t_yield()
+#define thread_switch(...) t_yield()   // host_yield.h
 #define calloc(n, size) t_calloc(n, size)
 #define vm_region_64(...) (step(), vm_region_64(__VA_ARGS__))   // the kernel's word on a page is as good as its moment
 #include DIRTY_C
 #undef pthread_mutex_lock
 #undef sched_yield
+#undef thread_switch
 #undef calloc
 #undef vm_region_64
 

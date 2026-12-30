@@ -17,7 +17,8 @@
    mismatch-fog-d, mismatch-fog-e, mismatch-fog-f and fog-tail-in-use: refusals, with a table; fog-icons: the cave icon
    hooks at work (test_tk2_fog.h names the table it needs). suit-hooks: the suit hooks at work (test_tk2_suit.h names the
    folder it needs); mismatch-suit, mismatch-suit-figure, mismatch-suit-order, suit-tail-in-use and
-   suit-order-tail-in-use: their refusals. mismatch-sale and
+   suit-order-tail-in-use: their refusals. texture-cache <MiB>: the size that
+   TOTK_TEXTURE_CACHE_MIB or the Mac's memory gives, 0 for the game's own; mismatch-cache: its refusal. mismatch-sale and
    sale-tail-in-use: refusals of the sale-list guard (as-shipped also sets TOTK_SALE_GUARD=0). */
 #include "runtime.h"
 #include "game_patches.h"
@@ -103,6 +104,8 @@ static const struct { uint64_t off; uint32_t original; } SITES[] = {
     /* sale-list guard (tk2_sale_guard.h): the count call, then the words the veneer relies on */
     {0x21d8374, 0x9428361b}, {0x21d834c, 0xaa0003f6}, {0x21d8364, 0xaa1503e1}, {0x21d8378, 0x7100041f}, {0x21d837c, 0x54000c4b},
     {0x2be5be0, 0xaa0003e8},
+    /* the texture cache's size (patch_texture_cache): the load of the table's size, the test before it, the store after it */
+    {0xe04c8, 0xf85683a8}, {0xe04c0, 0x385703a8}, {0xe04c4, 0x34000068}, {0xe04cc, 0xf90027e8},
     /* the swapchain's size (tk2_canvas.h patch_canvas): mov x8, #3840; movk x8, #2160, lsl #32; the store it feeds */
     {0xc0b22c, 0xd281e008}, {0xc0b230, 0xf2c10e08}, {0xc0b234, 0xf8014288},
     /* the physics world's step count, at both places (patch_physics_steps): the sum, the conversion it calls the veneer
@@ -123,7 +126,7 @@ enum { STEP_SITES = 12, BOUNCE_SITES = 3, FADE_SITES = 8, CANVAS_SITES = 11, CAN
        ASPECT_RATIO = 56 /* the ratio's float on the data page */ };
 enum { CANVAS_FROM = STEP_SITES + BOUNCE_SITES + FADE_SITES, ASPECT_FROM = CANVAS_FROM + CANVAS_SITES,
        TELESCOPE_FROM = ASPECT_FROM + ASPECT_SITES, SKIP_FROM = TELESCOPE_FROM + 5, DRS_FROM = SKIP_FROM + 6,
-       LEVELS_FROM = DRS_FROM + 10, SUIT_FROM = LEVELS_FROM + 10, SUIT_CALLS = 4, FOG_FROM = SUIT_FROM + 21, FOG_CALLS = 7, SALE_FROM = FOG_FROM + 28, SITES_END = SALE_FROM + 6,
+       LEVELS_FROM = DRS_FROM + 10, SUIT_FROM = LEVELS_FROM + 10, SUIT_CALLS = 4, FOG_FROM = SUIT_FROM + 21, FOG_CALLS = 7, SALE_FROM = FOG_FROM + 28, CACHE_FROM = SALE_FROM + 6, SITES_END = CACHE_FROM + 4,
        SWAP_FROM = SITES_END, SWAP_SITES = 3, PHYSICS_FROM = SWAP_FROM + SWAP_SITES, PHYSICS_SITES = 10,
        RENDER_RES_FROM = PHYSICS_FROM + PHYSICS_SITES, RENDER_RES_SITES = 15,
        RESOURCE_FROM = RENDER_RES_FROM + RENDER_RES_SITES, RESOURCE_SITES = 3,
@@ -918,6 +921,14 @@ static void check_skip(void) {
     CHECK(cond_target(0xd7a3b8, &bit) == 0xd7a404 && bit == 1 && (word_at(0xd7a3b8) >> 24) == 0x36, "duck query: bit 1 clear returns 0");
     check_unchanged(SKIP_FROM + 4, DRS_FROM, "event-skip stop");
 }
+/* The texture cache's size (patch_texture_cache): mov x8, #<MiB>, or the game's own load for 0; the rest stays. */
+static void check_texture_cache(unsigned mib) {
+    uint32_t w = word_at(0xe04c8);
+    if (!mib) CHECK(w == 0xf85683a8, "texture cache: main+0xe04c8 is %#x, not the game's own load", w);
+    else CHECK((w & 0xffe0001f) == 0xd2a00008 && (uint64_t)(w >> 5 & 0xffff) << 16 == (uint64_t)mib << 20,
+               "texture cache: main+0xe04c8 is %#x, not mov x8, #%u MiB", w, mib);
+    check_unchanged(CACHE_FROM + 1, SITES_END, "texture cache");
+}
 static void check_drs_fixed(void) {
     CHECK(word_at(0x6b8b8c) == 0x52a7f009, "fixed resolution: main+0x6b8b8c is %#x, not mov w9, #1.0", word_at(0x6b8b8c));
     CHECK(word_at(0x6b8714) == 0xbd400d21, "fixed resolution: the GPU-time input changed");
@@ -1026,7 +1037,7 @@ static void check_fog(int on) {
    count of 0. on = 0: TOTK_SALE_GUARD=0 leaves the call and the veneer alone. */
 static void check_sale(int on) {
     if (!on) {
-        check_unchanged(SALE_FROM, SITES_END, "TOTK_SALE_GUARD=0");
+        check_unchanged(SALE_FROM, CACHE_FROM, "TOTK_SALE_GUARD=0");
         CHECK(empty(SALE_VENEER, SALE_END), "TOTK_SALE_GUARD=0 wrote the sale-list veneer");
         return;
     }
@@ -1038,7 +1049,7 @@ static void check_sale(int on) {
     CHECK((b & 0xfc000000u) == 0x14000000u && (int64_t)SALE_VENEER + 4 + bimm * 4 == 0x2be5be0, "sale-list veneer: %#x is not a B to the count", b);
     CHECK(word_at(SALE_VENEER + 8) == 0xaa1603e0 && word_at(SALE_VENEER + 12) == 0x58000070 && word_at(SALE_VENEER + 16) == 0xd61f0200,
           "sale-list veneer: mov x0, x22; ldr x16, #12; br x16");
-    check_unchanged(SALE_FROM + 1, SITES_END, "sale-list guard");
+    check_unchanged(SALE_FROM + 1, CACHE_FROM, "sale-list guard");
     uint64_t hook; memcpy(&hook, m.base + SALE_VENEER + 24, 8);
     CHECK(hook != 0, "sale-list veneer: no hook address");
     if (!hook) return;
@@ -1140,6 +1151,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "mismatch-fog-f")) memcpy(m.base + 0x21979fc, &odd, 4);
     if (!strcmp(mode, "fog-tail-in-use")) m.base[FOG_VENEER + 12] = 1;
     if (!strcmp(mode, "mismatch-sale")) memcpy(m.base + 0x21d837c, &odd, 4);
+    if (!strcmp(mode, "mismatch-cache")) memcpy(m.base + 0xe04cc, &odd, 4);
     if (!strcmp(mode, "sale-tail-in-use")) m.base[SALE_VENEER + 20] = 1;
     if (!strcmp(mode, "mismatch-effects")) memcpy(m.base + EFFECT_SUN, &odd, 4);
     if (!strcmp(mode, "mismatch-lod")) memcpy(m.base + EFFECT_LOD[6] + 4, &odd, 4);
@@ -1325,6 +1337,8 @@ int main(int argc, char **argv) {
         check_telescope();
         check_skip();
         check_suit(1);
+    } else if (!strcmp(mode, "texture-cache")) {
+        check_texture_cache(argc > 2 ? (unsigned)atoi(argv[2]) : 0);
     } else if (!strcmp(mode, "layout")) {
         check_layout();
     } else {

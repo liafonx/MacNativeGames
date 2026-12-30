@@ -105,6 +105,14 @@ static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *b
     uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
     if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb)) return -1;
     if (pitch < row_bytes) return -1;
+#ifdef GAME_TOTK2
+    /* The loop below works out each 16-byte piece's place on its own: 2 to 3.5 GB/s on an M1 Pro, this 10 to 13. A new place
+       in Tears of the Kingdom NS2 needs 100 to 350 MB of textures within a few frames (tests/test_oot_deswizzle_rows.c). */
+    if (to_linear) {
+        for (uint32_t z = 0; z < slices; z++) if (nvn_deswizzle_rows(d, level, layer, z, 0, rows, bl, lin + (size_t)z * rows * pitch, pitch)) return -1;
+        return 0;
+    }
+#endif
     bl += base;
     for (uint32_t z = 0; z < slices; z++)
         for (uint32_t y = 0; y < rows; y++) {
@@ -158,7 +166,7 @@ int nvn_swizzle_region(const nvn_texdesc *d, unsigned level, unsigned layer, uin
 int nvn_deswizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, void *dst, size_t dst_pitch) {
     return move(d, level, layer, (uint8_t *)src, (uint8_t *)dst, dst_pitch, 1);
 }
-#ifdef GAME_OOT
+#if defined(GAME_OOT) || defined(GAME_TOTK2)
 int nvn_deswizzle_rows(const nvn_texdesc *d, unsigned level, unsigned layer, uint32_t z, uint32_t y0, uint32_t n, const void *src, void *dst, size_t dst_pitch) {
     uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
     if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb)) return -1;

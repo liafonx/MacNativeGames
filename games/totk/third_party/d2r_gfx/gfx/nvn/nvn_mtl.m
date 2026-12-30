@@ -125,6 +125,11 @@ extern __thread sigjmp_buf *runtime_fault_guard;   // runtime/loader.c: a guarde
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef GAME_TOTK2
+#include "../../../../runtime/host_yield.h"   /* a yield that keeps the thread's priority */
+#else
+#define host_yield sched_yield
+#endif
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -1754,7 +1759,7 @@ static const usnap_t *usnap_find_slow(uint64_t a, uint64_t n, int wait) {   // w
         if (st == US_READY) return c;
         if (st == US_DROPPED || !wait) return NULL;
         if (st == US_PENDING) { int exp = US_PENDING; if (atomic_compare_exchange_strong(&c->st, &exp, US_COPYING)) { usnap_copy_one(c); g_usnap_self++; } }
-        else { g_usnap_waits++; while (atomic_load_explicit(&c->st, memory_order_acquire) == US_COPYING) sched_yield(); }
+        else { g_usnap_waits++; while (atomic_load_explicit(&c->st, memory_order_acquire) == US_COPYING) host_yield(); }
     }
 }
 static const usnap_t *usnap_find(uint64_t a, uint64_t n) {   // ready copy holding all of [a, a+n) (made ready here if a helper has not got to it yet)
@@ -3017,7 +3022,7 @@ static void usnap_finish(void) {   // this submission's copies are about to be r
     atomic_store(&g_ush_next, atomic_load_explicit(&g_ush_n, memory_order_acquire));
     int unused = atomic_exchange(&g_ush_tickets, 0);
     if (unused) atomic_fetch_sub_explicit(&g_ush_busy, unused, memory_order_release);
-    while (atomic_load_explicit(&g_ush_busy, memory_order_acquire)) sched_yield();
+    while (atomic_load_explicit(&g_ush_busy, memory_order_acquire)) host_yield();
     if (g_usnap_cap) { ucap_free((usnap_cap *)g_usnap_cap); g_usnap_cap = NULL; }
 }
 void mtl_sub_snapshot_ubos_cap(const uint64_t *h, int n, void *capv) {
@@ -29136,7 +29141,7 @@ static int usp_expect(const uint8_t *o, uint64_t n, uint8_t v, const char *what)
    constant pools milliseconds later. Since 2026-10-16 the copies are made by helper threads that may still be running when
    the call returns (usnap_take phase 2), so the probe waits for them first; the game never writes that early (the copies
    are done within ~0.15 ms, earlier than the single-threaded version finished them). */
-static void usnap_wait_copies(void) { while (atomic_load_explicit(&g_ush_busy, memory_order_acquire)) sched_yield(); }
+static void usnap_wait_copies(void) { while (atomic_load_explicit(&g_ush_busy, memory_order_acquire)) host_yield(); }
 #define mtl_sub_snapshot_ubos(h, n) (mtl_sub_snapshot_ubos(h, n), usnap_wait_copies())
 #define mtl_sub_snapshot_ubos_cap(h, n, c) (mtl_sub_snapshot_ubos_cap(h, n, c), usnap_wait_copies())
 int mtl_probe_ubo_snapshot(void) {

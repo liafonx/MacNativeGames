@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <TargetConditionals.h>
 
 #if TARGET_OS_IPHONE
@@ -218,6 +219,34 @@ static void patch_skip_stop(Module *m) {
     edition_check(m, words, sizeof words / sizeof *words, "Tears of the Kingdom NS2: event-skip sound code differs from verified 1.4.3");
     edition_write(m, words, 4);
     fprintf(stderr, "[totk] Tears of the Kingdom NS2 high-FPS fix: event-skip sound stop also at an immediate duck release (4 words)\n");
+}
+
+/* The size of the game's texture cache (aglTextureDataMgr, made at main+0xe0484: one block that keeps the textures of
+   places Link left until it is full). The NS2 table (System/HeapSize/Product.Nin_Ounce_NVN2.HeapDef.byml, TextureHeap)
+   gives 4480 MiB, the Switch 1 table 495 MiB. The port draws from its own copies, so on a 16 GB Mac the full cache only
+   takes memory from the rest: macOS compresses and swaps it, and the game's threads then wait for pages. Below 24 GB of
+   memory the block gets TK2_TEXTURE_CACHE_MIB; what does not fit is loaded again, as on the console. The table's size goes
+   into the cache's settings at main+0xe04cc, the only place that reads it. TOTK_TEXTURE_CACHE_MIB=<512..4080> sets
+   another size on any Mac, 0 keeps the game's own. */
+enum { TK2_TEXTURE_CACHE = 0xe04c8, TK2_TEXTURE_CACHE_MIB = 2048 };
+static void patch_texture_cache(Module *m) {
+    const char *e = getenv("TOTK_TEXTURE_CACHE_MIB");
+    uint64_t memory = 0; size_t size = sizeof memory;
+    if (sysctlbyname("hw.memsize", &memory, &size, NULL, 0)) memory = 0;
+    long mib = memory && memory < 24ULL << 30 ? TK2_TEXTURE_CACHE_MIB : 0;
+    if (e && *e) {
+        char *end; mib = strtol(e, &end, 10);
+        if (*end || (mib && (mib < 512 || mib > 4080))) runtime_fail("TOTK_TEXTURE_CACHE_MIB: 512 to 4080, or 0 for the game's own size");
+    }
+    const EditionWord words[] = {
+        {TK2_TEXTURE_CACHE, 0xf85683a8 /* ldur x8, [x29, #-0x98]: the table's size */, 0xd2a00008 | (uint32_t)(mib * 16) << 5 /* mov x8, #<MiB> */},
+        {0xe04c0, 0x385703a8 /* ldurb w8, [x29, #-0x90]: the table has it */, 0x385703a8}, {0xe04c4, 0x34000068 /* cbz w8, 0xe04d0 */, 0x34000068},
+        {0xe04cc, 0xf90027e8 /* str x8, [sp, #0x48]: into the cache's settings */, 0xf90027e8},
+    };
+    edition_check(m, words, sizeof words / sizeof *words, "Tears of the Kingdom NS2: texture cache code differs from verified 1.4.3");
+    if (!mib) { fprintf(stderr, "[totk] Tears of the Kingdom NS2 texture cache: the game's own size\n"); return; }
+    edition_write(m, words, 1);
+    fprintf(stderr, "[totk] Tears of the Kingdom NS2 texture cache: %ld MiB (main+%#x)\n", mib, TK2_TEXTURE_CACHE);
 }
 
 #include "tk2_drs.h"      /* dynamic resolution on the Mac's GPU time (patch_drs) */
@@ -561,6 +590,7 @@ static void tk2_patches(Module *m) {
     patch_aspect(m, block);
     patch_telescope(m, block);
     patch_skip_stop(m);
+    patch_texture_cache(m);
     patch_drs(m, block);
     patch_suit(m, block);
     patch_fog(m, block);
