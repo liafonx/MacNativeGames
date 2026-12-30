@@ -14,7 +14,7 @@
 // 3D textures: all depth slices of this level are decoded at once; slice k is at dst_linear + k × dst_pitch × block row count of this level.
 // Linear / linear-render-target storage is copied by pitch. Multisampling and BUFFER return -1; success returns 0.
 int nvn_deswizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src_storage, void *dst_linear, size_t dst_pitch);
-#ifdef GAME_OOT
+#if defined(GAME_OOT) || defined(GAME_TOTK2)
 // Block rows y0 to y0 + n - 1 of depth slice z only (no linear storage): dst_linear starts with row y0. -1 when outside the level.
 int nvn_deswizzle_rows(const nvn_texdesc *d, unsigned level, unsigned layer, uint32_t z, uint32_t y0, uint32_t n, const void *src_storage, void *dst_linear, size_t dst_pitch);
 #endif
