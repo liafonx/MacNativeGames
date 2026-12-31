@@ -53,6 +53,7 @@ static int raw_write_domain_match(NvShader *sh,NSDictionary *d,int stage,const u
 }
 #include "nvn_raw_write_auto.inc"
 static NSArray *raw_write_domain_bytes(NvShader *sh,NSDictionary *d,int stage,const uint64_t *slots,int resolved);
+static NSDictionary *raw_write_domain_pick(NvShader *sh,NSArray *proofs,int stage,const uint64_t *slots,int resolved,NSArray **bytes);
 void mtl_note_exact_drop(uint64_t a, uint64_t b, const char *key);
 /* The GPU oracle consumes the same frozen uniform whose guard was checked.
    This tests the binding/guard gate, not the offline address analyzer. */
@@ -119,6 +120,12 @@ static int raw_write_domain_probe(void) {
             exact[@"byte_intervals"]=@[@[@(s14+0x100),@(s14+0x204)],@[@(s14+0x1000),@(s14+0x1004)]];
             exact[@"byte_guards"]=@[@{@"reg":@0,@"offset":@0,@"word":@0x12345678},@{@"reg":@0,@"offset":@4,@"word":@(17u+(uint32_t)step)}];
             if(!raw_write_domain_match(sh,exact,5,slots,1)||!raw_write_domain_bytes(sh,exact,5,slots,1))MDIE("write-domain rejected exact bytes");checked++;
+            {   // two proofs with the same stripes: the newer one belongs to another set of buffers
+                NSMutableDictionary *other=[exact mutableCopy];other[@"byte_guards"]=@[@{@"reg":@0,@"offset":@4,@"word":@(18u+(uint32_t)step)}];
+                NSArray *b=nil;
+                if(raw_write_domain_pick(sh,@[other,exact],5,slots,1,&b)!=exact||!b)MDIE("write-domain took the proof of another set of buffers");checked++;
+                if(raw_write_domain_pick(sh,@[other],5,slots,1,&b)!=other||b)MDIE("write-domain lost the stripes of a proof whose bytes do not fit");checked++;
+            }
             ((uint32_t *)cpu)[1]^=1;
             if(!raw_write_domain_match(sh,exact,5,slots,1))MDIE("write-domain stripe guard depends on the low word");checked++;
             if(raw_write_domain_bytes(sh,exact,5,slots,1))MDIE("write-domain accepted bytes with a changed low-word guard");checked++;
@@ -158,6 +165,18 @@ static NSArray *raw_write_domain_bytes(NvShader *sh,NSDictionary *d,int stage,co
     }
     return raw_write_guards_match(sh,guards,stage,slots,resolved)?bytes:nil;
 }
+/* The first proof that holds for this dispatch. The game alternates between sets of buffers, whose proofs differ only in
+   the low address words: a proof whose exact bytes fit too (*bytes) goes before one that gives only its stripes. */
+static NSDictionary *raw_write_domain_pick(NvShader *sh,NSArray *proofs,int stage,const uint64_t *slots,int resolved,NSArray **bytes) {
+    NSDictionary *match=nil;*bytes=nil;
+    for(NSDictionary *d in proofs){
+        if(!raw_write_domain_match(sh,d,stage,slots,resolved))continue;
+        NSArray *exact=raw_write_domain_bytes(sh,d,stage,slots,resolved);
+        if(!match||exact)match=d;
+        if(exact){*bytes=exact;break;}
+    }
+    return match;
+}
 static int raw_write_domain_drop(NvShader *sh,int stage,const uint64_t *slots,int resolved,id<MTLBuffer> log,size_t offset) {
     if((!raw_write_domain_on()&&!raw_write_auto_on())||stage!=5||totk_vpool_aliases_used())return 0;
     if(!sh->raw_write_domains_loaded){
@@ -179,10 +198,11 @@ static int raw_write_domain_drop(NvShader *sh,int stage,const uint64_t *slots,in
     NSDictionary *match=nil;
     for(NSDictionary *d in (raw_write_domain_on()?sh->raw_write_domains:nil))if([d isKindOfClass:NSDictionary.class]&&raw_write_domain_match(sh,d,stage,slots,resolved)){match=d;break;}
     if(raw_write_auto_on())raw_write_auto_collect();
-    if(!match&&raw_write_auto_on())for(NSDictionary *d in sh->raw_write_auto_domains)if(raw_write_domain_match(sh,d,stage,slots,resolved)){match=d;break;}
+    NSArray *bytes=nil;
+    if(!match&&raw_write_auto_on())match=raw_write_domain_pick(sh,sh->raw_write_auto_domains,stage,slots,resolved,&bytes);
     if(!match)match=raw_write_auto_prove(sh,stage,slots,resolved);
     if(!match){g_write_domain_misses++;if(g_write_domain_misses<=4)MLOG("[write-domain] fallback %.16s direct=%d simd=%d variants=%lu",sh->key,g_dispatch_domain_direct,g_dispatch_domain_simd,(unsigned long)sh->raw_write_domains.count);return 0;}
-    NSArray *ranges=match[@"high_intervals"],*bytes=raw_write_domain_bytes(sh,match,stage,slots,resolved);
+    NSArray *ranges=match[@"high_intervals"];if(!bytes)bytes=raw_write_domain_bytes(sh,match,stage,slots,resolved);
     if(!bytes&&match[@"byte_intervals"]&&raw_write_auto_on()){
         // Same stripes, different low-word inputs: one bounded new proof (the shader's input-identity budget applies).
         NSDictionary *fresh=raw_write_auto_prove(sh,stage,slots,resolved);
