@@ -108,6 +108,8 @@ SLOW_MODES = ('crash', 'return', 'term', 'only')
 #: the longest wait in the run whose first report never ends. Every other run has the games' own 10 s: with 1.5 s in all of
 #: them a first report slower than that, on a busy Mac, failed this file (2026-12-23)
 TURN_MS = 1500
+#: where the game's output goes: nowhere, the log file, and that file through the ring of Tears of the Kingdom NS2
+LOGS = (False, True, 'Ring')
 
 
 @unittest.skipUnless(sys.platform == 'darwin', 'the crash log is for macOS')
@@ -124,11 +126,13 @@ class CrashTurns(unittest.TestCase):
                             f'-I{ROOT / "shared/runtime"}', str(source), '-o', str(cls.tmp / name)], check=True)
         build('Crasher', PROGRAM, 2000)
         build('Stuck', PROGRAM, 2000, f'-DCRASH_TURN_MS={TURN_MS}')
+        build('CrasherRing', PROGRAM, 2000, '-DGAME_TOTK2')
+        build('StuckRing', PROGRAM, 2000, '-DGAME_TOTK2', f'-DCRASH_TURN_MS={TURN_MS}')
         build('Slow', SLOW + PROGRAM, 200)   # the program does not wait for the reader before it crashes
-        jobs = [(mode, log) for mode in MODES for log in (False, True)]
+        jobs = [(mode, log) for mode in MODES for log in LOGS]
         with ThreadPoolExecutor(6) as pool:
             slow = [pool.submit(cls.run_one, mode, False, 'Slow') for mode in SLOW_MODES]
-            cls.runs = dict(zip(jobs, pool.map(lambda job: cls.run_one(*job, 'Stuck' if job[0] == 'stuck' else 'Crasher'), jobs)))
+            cls.runs = dict(zip(jobs, pool.map(lambda job: cls.run_one(*job, ('Stuck' if job[0] == 'stuck' else 'Crasher') + ('Ring' if job[1] == 'Ring' else '')), jobs)))
             cls.slow = dict(zip(SLOW_MODES, (run.result() for run in slow)))
 
     @classmethod
@@ -144,7 +148,7 @@ class CrashTurns(unittest.TestCase):
     def each(self, check, *modes):
         """check(mode, the exit status, the crash file's text, seconds) of each mode, with the log off and on."""
         for mode in modes:
-            for log in (False, True):
+            for log in LOGS:
                 with self.subTest(mode=mode, log=log):
                     check(mode, *self.runs[mode, log])
 
@@ -224,7 +228,7 @@ class CrashTurns(unittest.TestCase):
     def test_the_header_says_where_the_apps_own_code_is(self):
         def check(mode, status, text, seconds):
             fields, _, report = er.parse_crash(text)
-            self.assertRegex(er.app_location(report, fields), r'\ACrasher\+0x[0-9a-f]{3,5}\Z')
+            self.assertRegex(er.app_location(report, fields), r'\ACrasher(Ring)?\+0x[0-9a-f]{3,5}\Z')
         self.each(check, 'crash')
 
     def test_the_message_is_the_first_threads(self):

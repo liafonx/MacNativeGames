@@ -151,6 +151,85 @@ static void crash_pipe_drain(int fd) {
     while ((r = read(crash_pipe, buf, sizeof buf)) > 0) write(fd, buf, (size_t)r);
 }
 
+#ifdef GAME_TOTK2
+/* With the log on, a line does not wait for the disk either. write() into a file blocks now and then, 45 to 140 ms while the
+   disk is busy, and fprintf holds the stream's lock meanwhile: three threads of the game stood there with their virtual
+   cores, all others waited for a core, and no picture came for 146 ms (2026-12-31, a flight over Hyrule). So stdout and
+   stderr put their bytes into a ring in memory, and one thread writes them to the log. Descriptor 2 stays the log file:
+   what a signal handler writes goes there at once. Every end first empties the ring (crash_lines_settle, called by
+   crash_exit_turn and crash_log_begin); from then on the streams write to the file themselves. */
+#include <dispatch/dispatch.h>
+#include <os/lock.h>
+#define CRASH_LINES (1u << 20)
+static char *crash_lines;
+static uint64_t crash_lines_head, crash_lines_tail;   /* bytes put in, bytes written out */
+static int crash_lines_busy;                          /* a thread writes out */
+static int crash_lines_direct;                        /* the process ends: straight to the file */
+static os_unfair_lock crash_lines_lock = OS_UNFAIR_LOCK_INIT;
+static dispatch_semaphore_t crash_lines_more;
+
+/* What the ring holds, to the log; 0: another thread is at it. write() and atomics only: a signal handler comes here too */
+static int crash_lines_out(void) {
+    if (__atomic_exchange_n(&crash_lines_busy, 1, __ATOMIC_SEQ_CST)) return 0;
+    uint64_t tail = __atomic_load_n(&crash_lines_tail, __ATOMIC_SEQ_CST), head;
+    while (tail != (head = __atomic_load_n(&crash_lines_head, __ATOMIC_SEQ_CST))) {
+        const size_t at = (size_t)(tail % CRASH_LINES), left = (size_t)(head - tail), part = left < CRASH_LINES - at ? left : CRASH_LINES - at;
+        const ssize_t w = write(2, crash_lines + at, part);
+        if (w < 0 && errno == EINTR) continue;
+        tail += w > 0 ? (uint64_t)w : part;   /* a full disk: the bytes are lost, as they were */
+        __atomic_store_n(&crash_lines_tail, tail, __ATOMIC_SEQ_CST);
+    }
+    __atomic_store_n(&crash_lines_busy, 0, __ATOMIC_SEQ_CST);
+    return 1;
+}
+
+static void crash_lines_settle(void) {
+    if (!crash_lines) return;
+    const uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const struct timespec nap = {0, 100 * 1000};
+    __atomic_store_n(&crash_lines_direct, 1, __ATOMIC_SEQ_CST);
+    while (!crash_lines_out() && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from < CRASH_TURN_MS * 1000000ull) nanosleep(&nap, NULL);
+}
+
+/* FILE's write function */
+static int crash_lines_put(void *stream, const char *b, int n) {
+    if (n <= 0 || __atomic_load_n(&crash_lines_direct, __ATOMIC_SEQ_CST)) return (int)write(((FILE *)stream)->_file, b, n > 0 ? (size_t)n : 0);
+    os_unfair_lock_lock(&crash_lines_lock);
+    const uint64_t h = crash_lines_head;
+    while (CRASH_LINES - (h - __atomic_load_n(&crash_lines_tail, __ATOMIC_SEQ_CST)) < (uint64_t)n)   /* full: at the disk's speed, no line is lost */
+        if (!crash_lines_out()) usleep(200);
+    const size_t at = (size_t)(h % CRASH_LINES), part = (size_t)n < CRASH_LINES - at ? (size_t)n : CRASH_LINES - at;
+    memcpy(crash_lines + at, b, part);
+    memcpy(crash_lines, b + part, (size_t)n - part);
+    __atomic_store_n(&crash_lines_head, h + (uint64_t)n, __ATOMIC_SEQ_CST);
+    os_unfair_lock_unlock(&crash_lines_lock);
+    dispatch_semaphore_signal(crash_lines_more);
+    if (__atomic_load_n(&crash_lines_direct, __ATOMIC_SEQ_CST)) crash_lines_settle();   /* an end began meanwhile and may not have seen this line */
+    return n;
+}
+
+static void *crash_lines_writer(void *arg) {
+    (void)arg;
+    pthread_setname_np("log writer");
+    for (;;) { dispatch_semaphore_wait(crash_lines_more, DISPATCH_TIME_FOREVER); crash_lines_out(); }
+    return NULL;
+}
+
+static void crash_lines_start(void) {   /* stderr is the log file */
+    struct stat out, err; pthread_t t; sigset_t all, mask;
+    if (!(crash_lines_more = dispatch_semaphore_create(0)) || !(crash_lines = (char *)malloc(CRASH_LINES))) return;
+    sigfillset(&all);   /* as the ring's reader: no signal's handler may wait for this thread on this thread */
+    pthread_sigmask(SIG_SETMASK, &all, &mask);
+    const int failed = pthread_create(&t, NULL, crash_lines_writer, NULL);
+    pthread_sigmask(SIG_SETMASK, &mask, NULL);
+    if (failed) { free(crash_lines); crash_lines = NULL; return; }
+    pthread_detach(t);
+    fflush(stdout); fflush(stderr);
+    if (!fstat(1, &out) && !fstat(2, &err) && out.st_ino == err.st_ino && out.st_dev == err.st_dev) stdout->_write = crash_lines_put;
+    stderr->_write = crash_lines_put;
+}
+#endif
+
 static void crash_log_begin(const char *why);
 static void crash_log_end(void);
 static void crash_exit_turn(int failed);
@@ -233,6 +312,9 @@ static void crash_log_start(void) {
             close(crash_log_read);
             crash_log_read = -1;
         }
+#ifdef GAME_TOTK2
+        crash_lines_start();
+#endif
         return;
     }
     if (stat("/dev/null", &null) != 0 || !S_ISCHR(err.st_mode) || err.st_rdev != null.st_rdev) return;   /* a terminal, a pipe: left alone */
@@ -329,6 +411,9 @@ static void crash_pass_turn(void) {
 /* mng_exit_turn_hook, before an end writes its reason: an end nobody asked for takes its turn, any other waits until no
    report is being written (the crash then ends the process, with its own reason) */
 static void crash_exit_turn(int failed) {
+#ifdef GAME_TOTK2
+    crash_lines_settle();
+#endif
     if (!crash_dir[0]) return;
     if (failed) { crash_take_turn(); return; }
     const uint64_t me = crash_me(), from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -397,6 +482,9 @@ static void crash_put_beginning(int fd, uint64_t size, uint64_t from) {
 }
 
 static void crash_log_begin(const char *why) {
+#ifdef GAME_TOTK2
+    crash_lines_settle();
+#endif
     if (!crash_dir[0] || !crash_take_turn() || crash_begun) return;
     crash_begun = 1;
     char path[PATH_MAX]; size_t n = 0;
