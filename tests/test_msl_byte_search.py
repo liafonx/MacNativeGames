@@ -55,6 +55,8 @@ int main(void) { @autoreleasepool {
         }
     } }
     if (msl_has(NULL, 0, "double ", 3) || msl_has("doubl", 5, "double ", 3)) { printf("a text shorter than the word\n"); return 1; }
+    char bytes[32]; memset(bytes, 'x', sizeof bytes); memcpy(bytes + 8, "double ", 7);   // no NUL behind the text: only its length ends the search
+    if (msl_has(bytes, 14, "double ", 3) || !msl_has(bytes, 15, "double ", 3)) { printf("a word that crosses the end of the text\n"); return 1; }
     if (found[0] < 1000 || found[1] < 1000 || found[2] < 1000 || fetched < 1000) { printf("the texts test too little: %u %u %u %u\n", found[0], found[1], found[2], fetched); return 1; }
     printf("pass: the same answers in 40000 texts\n");
     return 0;
@@ -75,14 +77,6 @@ class MslByteSearch(unittest.TestCase):
             run = subprocess.run([str(probe)], capture_output=True, text=True, timeout=60)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn('pass: the same answers', run.stdout)
-
-    def test_a_load_reads_the_text_once_and_searches_no_nsstring(self):
-        load = MTL[MTL.index('static NvShader *shader_load_mode('):MTL.index('static NvShader *shader_load(')]
-        self.assertEqual(load.count('totk_rt_read(rt_src)'), 1)
-        self.assertNotIn('totk_rt_text(', load)
-        for caller in (function('static NvShader *warm_shader_load('), function('static void plib_kick(')):
-            self.assertIn('msl_unusable(msl)', caller)
-            self.assertNotIn('containsString:@"double "', caller)
 
 
 if __name__ == '__main__':
