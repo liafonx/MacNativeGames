@@ -255,6 +255,9 @@ typedef struct thr {
     uint64_t core_held_prev, core_wait_prev, core_nwait_prev, cpu_prev_ns;   // the same, and the host thread's CPU time, at the last table
     volatile uintptr_t *hle_slot;   // this thread's host-stack TSD slot (0 while it runs a host function), read by core waiters (totk_kick, BotW's core_kick)
     volatile uint16_t *tlr16;       // TOTK: its ThreadLocalRegion (+0x100 disable_count, +0x102 interrupt_flag)
+#ifdef GAME_TOTK2
+    _Atomic uint32_t word;          // sched_lock.h: what this thread sleeps on
+#endif
     uint64_t ap_sig_ns;             // TOTK: when a core waiter last signalled it; BotW: when the signal not yet handled was sent (0 once handled)
 #ifdef GAME_BOTW
     uint64_t cwait_ns;            // when it last queued for a virtual core (starvation rule, core_beats)
@@ -272,6 +275,11 @@ _Static_assert(sizeof(struct guest_ctx) == 0x320, "svc::ThreadContext layout");
 static thr_t *g_all;
 
 static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+#define SCHED_FAST 1   /* the lock and the sleeps of sched_lock.h */
+#include "sched_lock.h"
+static unsigned g_mutex_waits;   /* holding G: threads blocked on a guest mutex; none: no priority to inherit (eff_prio) */
+#endif
 #if defined(GAME_LM3) || defined(GAME_MVDK) || defined(GAME_ORI) || defined(GAME_TOMODACHI) || defined(GAME_UNICORN) || defined(GAME_WONDER)
 #define MAX_H 4096
 #else
@@ -471,6 +479,9 @@ static thr_t *cur(void) {
 // ---------- 等待原语（持 G 调用）----------
 // ---------- Wait primitives (called holding G) ----------
 static void wait_unlink(thr_t *t) {
+#ifdef SCHED_FAST
+    if (t->wkind == 1) g_mutex_waits--;
+#endif
     for (thr_t **p = &g_wait; *p; p = &(*p)->next) if (*p == t) { *p = t->next; break; }
     t->next = NULL;
 }
@@ -822,6 +833,9 @@ static int starved(const thr_t *w, uint64_t now) { sched_knobs(); return g_starv
    owner of a mutex it then waited for). With the preemption off the scheduling is exactly as before. Holding G. */
 static int eff_prio(const thr_t *o) {
     int p = o->prio;
+#ifdef SCHED_FAST
+    if (!g_mutex_waits) return p;
+#endif
     for (const thr_t *w = g_wait; w; w = w->next)
         if (w->wkind == 1 && w->waddr && (__atomic_load_n((const uint32_t *)(uintptr_t)w->waddr, __ATOMIC_RELAXED) & ~WAITERS_BIT) == o->handle && w->prio < p) p = w->prio;
     return p;
@@ -2012,6 +2026,15 @@ static void core_wait_report(thr_t *w, uint64_t since) {
 #include <sys/ucontext.h>
 extern uint64_t runtime_hle_tsd_off;   // hle_stack.c
 int runtime_guest_code_pc(uint64_t pc);   // loader.c
+#ifdef GAME_TOTK2
+/* The NS2 Edition's loop that unpacks files uses x18 in eleven places, each a rewritten window (patch_nso.py), and spends half
+   its time there. Six low-priority threads run it, one on each core: with the original code only, they refused every second
+   signal, and better threads waited 4 ms and more for their core. */
+int runtime_guest_window_pc(uint64_t pc);   // loader.c
+#define AP_GAME_PC(pc) (runtime_guest_code_pc(pc) || runtime_guest_window_pc(pc))
+#else
+#define AP_GAME_PC(pc) runtime_guest_code_pc(pc)
+#endif
 static thr_t *me_or_null(void);
 static void core_take(thr_t *t);
 static int g_totk_ap = -1;
@@ -2087,7 +2110,7 @@ static void totk_preempt_signal(int sig, siginfo_t *si, void *context) {
     if (!t || !__atomic_load_n(&t->preempt, __ATOMIC_ACQUIRE) || t->cur_core < 0) return;
     uint64_t pc = (uint64_t)((ucontext_t *)context)->uc_mcontext->__ss.__pc;
     uintptr_t tp; __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(tp));
-    if (!runtime_hle_tsd_off || !*(volatile uintptr_t *)(tp + runtime_hle_tsd_off) || !runtime_guest_code_pc(pc)) {
+    if (!runtime_hle_tsd_off || !*(volatile uintptr_t *)(tp + runtime_hle_tsd_off) || !AP_GAME_PC(pc)) {
         __atomic_fetch_add(&g_ap_refused, 1, __ATOMIC_RELAXED); return; }   // in a host function: its next SVC gives the core up
     /* Horizon's preemption disable (ThreadLocalRegion +0x100 disable_count, +0x102 interrupt_flag): the SDK's spin locks
        (sdk+0x1277e0 and siblings) set disable_count while they hold or try the lock word, and after clearing it call
@@ -2478,7 +2501,14 @@ void runtime_core_checkpoint(void) {
     if (t && !t->hle_slot) totk_note_self(t);   // once, at its first SVC (its slots are set by then)
 #endif
     if (!t || !t->preempt) return;
+#ifdef GAME_TOTK2   // at an SVC's start and end (services.c)
+    if (t->tlr16 && t->tlr16[0x100 / 2]) { t->tlr16[0x102 / 2] = 1; return; }   // preemption disabled: the switch comes at SVC 0x36 (totk_preempt_signal)
+    pthread_mutex_lock(&G);   // the better thread that set the flag may have a core by now
+    if (totk_should_yield(t)) { core_put(t); core_take(t); } else t->preempt = 0;
+    pthread_mutex_unlock(&G);
+#else
     pthread_mutex_lock(&G); t->preempt = 0; core_put(t); core_take(t); pthread_mutex_unlock(&G);
+#endif
 #endif
 #endif
 #endif
@@ -2542,6 +2572,9 @@ static int64_t block_inner(thr_t *t, int kind, int64_t ns) {
     if (ns == 0) { wait_unlink(t); t->wkind = 0; if (t->handle == 0x1001) atomic_fetch_add(&g_main_to_n, 1); return R_TIMEOUT; }
 #else
     t->wkind = kind; t->woke = 0; t->next = g_wait; g_wait = t; t->wseq = ++g_wseq;
+#ifdef SCHED_FAST
+    if (kind == 1) g_mutex_waits++;
+#endif
     if (ns == 0) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
 #endif
 #endif
@@ -2747,6 +2780,9 @@ static void lock_acquire_for(thr_t *t, uint64_t addr, uint32_t tag) {
         if (cas32(addr, &v, v | WAITERS_BIT)) break;
     }
     t->wkind = 1; t->waddr = addr; t->wtag = tag;      // 仍在 g_wait 里，改为锁等待 | Still in g_wait, changed to a lock wait
+#ifdef SCHED_FAST
+    g_mutex_waits++;
+#endif
     t->wseq = ++g_wseq;                                  // 内核把它新插进锁持有者的等待队列：同优先级排在已有锁等待者之后 | The kernel inserts it anew into the lock owner's wait queue: at equal priority it goes after the existing lock waiters
 }
 
