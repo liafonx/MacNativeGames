@@ -121,6 +121,10 @@ int main(void) {
     snprintf(reserved_area, 80, "KokiriForest_Child"); nevents = 0;
     assert(oot_warp_request(lw) == 0 && frames(5) > 0 && oot_warp_status() == WARP_SCENE && nevents == 0 && !strcmp(reserved_area, "KokiriForest_Child"));
     reserved_area[0] = 0; assert(oot_warp_request(lw) == 0 && frames(400) > 0 && oot_warp_status() == WARP_DONE);
+    /* the world goes between the read of the name and its use: the name is not looked at */
+    snprintf(reserved_area, 80, "KokiriForest_Child"); assert(oot_warp_request(lw) == 0); run(oot_warp_frame()); assert(oot_warp_phase == WS_AGE);
+    oot_warp_text[0] = (const char *)8; data_holder = 0; assert(!oot_warp_frame() && oot_warp_status() == WARP_LOADING);
+    data_holder = (uint64_t)(uintptr_t)mgr; reserved_area[0] = 0;
     /* not in the world yet (no GameData manager) */
     data_holder = 0; assert(oot_warp_request(lw) == 0 && frames(5) > 0 && oot_warp_status() == WARP_LOADING);
     /* not in the world: the page's age is unknown again */

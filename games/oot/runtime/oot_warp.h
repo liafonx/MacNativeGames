@@ -141,6 +141,7 @@ static oot_guest_call *oot_warp_frame(void) {
         oot_warp_phase = WS_IDLE; oot_warp_frames = 0;
         return NULL;
     case WS_AGE: {
+        if (!mgr || !evm) { oot_warp_end(WARP_LOADING); return NULL; }   /* the world went since the reads: the name with it */
         if ((oot_warp_call[1].answer & 1) && oot_warp_text[0] && oot_warp_text[0][0]) {
             /* The game itself is on its way to another area: no event runs from the end of the fade to the arrival (5 s), the
                reserved name stays. A warp in that time can take the arrival's event away: the screen then stays white. */
