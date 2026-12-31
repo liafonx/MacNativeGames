@@ -58,6 +58,7 @@ static void mtl_pool_drop(const mtl_pool_gone *g) {   /* in the section, once fo
     assert(!queued_ends || listed(g->lo));   /* a new pool there still finds it in the list, and waits */
     assert(atomic_exchange(&leftovers[s], 0) == 1 && !atomic_load(&published[s])); atomic_fetch_add(&drops, 1);
 }
+static void mtl_pool_del(const void *mem) { mtl_pool_gone g; if (mtl_pool_unpublish(mem, &g)) mtl_pool_drop(&g); }   /* the end as before: both in the section */
 static pthread_mutex_t g_qo_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_qo_seq, replayed;      /* under g_qo_mu */
 static uint64_t qo_replayed_locked(void) { return replayed; }

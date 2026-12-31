@@ -11299,6 +11299,9 @@ static void pkg_purge_idle(void) {
         MLOG("贴图副本可清除：累计标记 %llu 张 / %llu MB，用到时改回 %llu 张，其中被系统回收、重传 %llu 张",
              (unsigned long long)g_purge_marked, (unsigned long long)g_purge_marked_mb, (unsigned long long)(g_purge_kept + g_purge_taken), (unsigned long long)g_purge_taken); }
 }
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+#include "nvn_evict_menu.h"
+#endif
 static int evict_backoff_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("TOTK_TEX_EVICT_BACKOFF"); v = e && atoi(e) != 0; } return v; }
 static void pkg_evict_sweep(void) {
     pkg_purge_idle();
@@ -11366,6 +11369,7 @@ static void pkg_evict_sweep(void) {
        cycles, so an age that keeps them is an age that keeps nearly everything (2,461 MB without eviction, above).
        About 0.36 uploads and 0.1 MB a frame is what the 1.6 GB costs; the frame rate was the same in all four.
        TOTK_TEX_EVICT_SECONDS=<s>: the age is at least s seconds of submissions at the rate of the last two seconds. */
+    uint64_t keep = 0;   // mode 3: the bytes of copies that stay although they are idle
     if (mode == 3) {
         static double secs = -1; static uint64_t t0, s0, by_time;
         if (secs < 0) { const char *e = getenv("TOTK_TEX_EVICT_SECONDS"); secs = e && *e ? atof(e) : 0; if (secs < 0) secs = 0; }
@@ -11373,6 +11377,10 @@ static void pkg_evict_sweep(void) {
         if (!t0) { t0 = now; s0 = g_sub_serial; }
         else if (now - t0 >= 2000000000ull) { by_time = (uint64_t)((double)(g_sub_serial - s0) * 1e9 / (double)(now - t0) * secs); t0 = now; s0 = g_sub_serial; }
         if (secs > 0 && by_time > idle) idle = by_time;
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+        static nvn_evict_menu menu; static uint64_t limit = UINT64_MAX; if (limit == UINT64_MAX) limit = env_mb("TOTK_TEX_EVICT_MENU_MB", 1500);   // 0: off
+        keep = nvn_evict_menu_keep(&menu, now, g_stat_draw, atomic_load(&g_cur_frame), (uint64_t)(secs * 1e9), limit);
+#endif
     }
     for (uint32_t i = 0; i < g_by_serial.cap; i++) {
         __unsafe_unretained id o = (__bridge id)g_by_serial.vals[i];
@@ -11393,7 +11401,7 @@ static void pkg_evict_sweep(void) {
         c[n++] = (evict_cand){(__bridge void *)pk, pk->used, bytes, ser};
     }
     if (mode == 2) want = total > budget ? total - budget / 10 * 9 : 0;
-    if (mode == 3) want = UINT64_MAX;
+    if (mode == 3) want = !keep ? UINT64_MAX : total > keep ? total - keep : 0;
     if (press_idle) want = UINT64_MAX;   // the pressure age takes every copy that is old enough
     uint64_t freed = 0, k = 0;
     if (want && n) {

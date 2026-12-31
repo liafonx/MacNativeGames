@@ -25,7 +25,8 @@ class CopyEvictIdle(unittest.TestCase):
         body = self.sweep()
         self.assertIn('budget ? 2 : idle_age ? 3 : TARGET_OS_IPHONE ? 1 : 0', body)   # an explicit budget still wins
         self.assertIn('mode == 3 ? idle_age :', body)
-        self.assertIn('if (mode == 3) want = UINT64_MAX;', body)
+        self.assertIn('if (mode == 3) want = !keep ? UINT64_MAX :', body)
+        self.assertIn('uint64_t keep = 0;', body)   # only Tears of the Kingdom NS2 keeps some (test_evict_menu.py)
         self.assertIn('TOTK_TEX_EVICT_IDLE', body)
 
     def test_only_mirrored_copies_go(self):
