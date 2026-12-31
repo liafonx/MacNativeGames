@@ -24,6 +24,7 @@ class PaceLead(unittest.TestCase):
         wait = wait[:wait.index('\n}\n')]
         self.assertIn('nvn_lead_due(g_link_tick_n, took, before, (unsigned)step, lead)', wait)
         self.assertIn('return mfx_enabled() ? 0 : nvn_lead_ticks(', mtl, 'interpolated pictures keep their own pace')
+        self.assertIn('mtl_link_paced_ticks(0);', wait, 'a frame that starts while the display link is silent does not queue behind the older ones')
         self.assertIn('before = nvn_lead_before(g_lead_called, g_lead_ran, g_lead_in, g_pq_read); *took = g_link_took;', mtl, 'one look at the display and the queue')
         # every present the game calls is counted once more when its picture is queued or left out, or `before` would drift
         self.assertEqual(hle.count('mtl_lead_called();'), 1)
@@ -38,17 +39,46 @@ class PaceLead(unittest.TestCase):
         self.assertIn('left = update.targetTimestamp - NVN_LATE_TAKE_MARGIN - CACurrentMediaTime()', take, 'never past the deadline of the display link')
         self.assertIn('!lead_ticks(1)', take, 'only with the pace that starts frames ahead')
         self.assertIn('    if (g_pq_read == g_pq_in) late_take(update);\n', mtl)
-        # a callback that waited over a refresh gets the next one late: the refreshes are counted by their target times
-        self.assertIn('g_link_tick_n += nvn_link_refreshes(g_link_tts, update.targetPresentationTimestamp, mtl_link_hz());', mtl)
+        # a callback that waited over a refresh gets the next one late: the refreshes are counted by their target times, and one a callback without a lead
+        self.assertIn('g_link_tick_n += lead_ticks(1) ? nvn_link_refreshes(g_link_tts, update.targetPresentationTimestamp, mtl_link_hz()) : 1;', mtl)
+
+
+FINISH_PROBE = r'''
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <unistd.h>
+static pthread_mutex_t g_pq_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_pq_cv = PTHREAD_COND_INITIALIZER;
+static uint64_t g_pq_done, g_pq_uncopied; static int g_pq_inflight; static _Atomic int returned;
+static void mtl_present_wait(uint64_t tk) { pthread_mutex_lock(&g_pq_mu); while (g_pq_done < tk) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu); }
+%s
+static void *finish(void *arg) { (void)arg; present_flush_uncopied(); returned = 1; return 0; }
+static void display(uint64_t done, int inflight) { pthread_mutex_lock(&g_pq_mu); g_pq_done = done; g_pq_inflight = inflight; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu); usleep(50000); }
+int main(void) {
+    display(3, 1); present_flush_uncopied();   /* every picture has its copy in the present ring: no wait, although one is on its way to the display */
+    g_pq_uncopied = 5; pthread_t t; pthread_create(&t, 0, finish, 0);
+    display(4, 1); if (returned) return 1;     /* picture 5 has none and waits for the display */
+    display(5, 2); if (returned) return 2;     /* the display takes picture 6 while the copy of 5 into its drawable still runs */
+    display(6, 0); pthread_join(t, 0);
+    display(6, 1); present_flush_uncopied();   /* picture 5 is waited for once */
+    return 0;
+}
+'''
 
 
 class FinishWaitsForTheGpu(unittest.TestCase):
-    def test_a_copied_picture_is_not_waited_for(self):
+    def test_which_pictures_are_waited_for(self):
         mtl = (NVN / 'nvn_mtl.m').read_text()
         self.assertIn('void mtl_finish(void) { present_flush_uncopied(); mtl_finish_gpu(); }\n#else\nvoid mtl_finish(void) { mtl_present_flush(); mtl_finish_gpu(); }', mtl)
         self.assertIn('if (ring < 0 || hdr_on()) g_pq_uncopied = tk;', mtl, 'a picture that is still the game\'s own texture is waited for')
         drain = mtl[mtl.index('void mtl_drain('):]
         self.assertIn('mtl_present_flush();', drain[:drain.index('}')], 'before the app sleeps every picture is taken')
+        body = mtl[mtl.index('static void present_flush_uncopied(void) {'):]
+        with tempfile.TemporaryDirectory() as tmp:
+            src, exe = Path(tmp) / 'finish.c', Path(tmp) / 'finish'
+            src.write_text(FINISH_PROBE % body[:body.index('\n}\n') + 2])
+            subprocess.run(['clang', '-std=gnu11', '-Wall', '-Wextra', '-Werror', str(src), '-o', str(exe)], check=True)
+            self.assertEqual(subprocess.run([str(exe)], timeout=30).returncode, 0)
 
 
 class CopyIntoTheDrawable(unittest.TestCase):

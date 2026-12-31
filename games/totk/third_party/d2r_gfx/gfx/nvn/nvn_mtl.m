@@ -27470,7 +27470,7 @@ static void late_take(CAMetalDisplayLinkUpdate *update) {
     pthread_mutex_lock(&g_link_mu);
     g_link_tick_ns = now_ns();
 #ifdef PACE_LEAD
-    g_link_tick_n += nvn_link_refreshes(g_link_tts, update.targetPresentationTimestamp, mtl_link_hz());   // late_take may have held this thread over a refresh
+    g_link_tick_n += lead_ticks(1) ? nvn_link_refreshes(g_link_tts, update.targetPresentationTimestamp, mtl_link_hz()) : 1;   // late_take may have held this thread over a refresh
     g_link_tts = update.targetPresentationTimestamp;
 #else
     g_link_tick_n++;
@@ -27980,7 +27980,15 @@ void mtl_present_wait(uint64_t tk) {
 // and this used to wait here without a timeout; nobody took the 3 queued frames and the game stalled; those two runs on Mac did not hit this call)
 void mtl_present_flush(void) { pthread_mutex_lock(&g_pq_mu); uint64_t h = g_pq_in; pthread_mutex_unlock(&g_pq_mu); mtl_present_wait(h); }
 #ifdef GAME_TOTK2
-static void present_flush_uncopied(void) { pthread_mutex_lock(&g_pq_mu); uint64_t h = g_pq_uncopied; pthread_mutex_unlock(&g_pq_mu); mtl_present_wait(h); }
+static void present_flush_uncopied(void) {
+    pthread_mutex_lock(&g_pq_mu); const uint64_t h = g_pq_uncopied; pthread_mutex_unlock(&g_pq_mu);
+    if (!h) return;
+    mtl_present_wait(h);
+    pthread_mutex_lock(&g_pq_mu);
+    while (g_pq_inflight) pthread_cond_wait(&g_pq_cv, &g_pq_mu);   // a ticket counts as done once the next one is taken: its copy into the drawable may still run
+    if (g_pq_uncopied == h) g_pq_uncopied = 0;
+    pthread_mutex_unlock(&g_pq_mu);
+}
 #endif
 void mtl_stats(uint64_t *passes, uint64_t *draws) { *passes = g_stat_pass; *draws = g_stat_draw; }
 uint64_t mtl_view_stats(void) { return atomic_load_explicit(&g_stat_views, memory_order_relaxed); }   // texture views made so far
@@ -28018,7 +28026,12 @@ int mtl_link_wait_tick(uint64_t timeout_ns, unsigned frame_ticks) {
        callbacks; test windows hit it) is not waited for: the caller paces by its own clock instead. Waiting out the timeout
        every frame turned MetalFX frame interpolation's 50 fps into 18 (2026-10-16 night, mfiA1), and the presents are
        dropped by mtl_present_wait's fallback anyway. The wait resumes with the first callback. */
-    if (g_link_tick_ns && now_ns() - __atomic_load_n(&g_link_tick_ns, __ATOMIC_RELAXED) > STALL_NS) return 0;
+    if (g_link_tick_ns && now_ns() - __atomic_load_n(&g_link_tick_ns, __ATOMIC_RELAXED) > STALL_NS) {
+#ifdef PACE_LEAD
+        mtl_link_paced_ticks(0);   // this frame is not paced by the display link: when the link comes back, it takes the newest picture
+#endif
+        return 0;
+    }
     /* TOTK: a frame occupies frame_ticks 60 Hz ticks (the game's present interval); the variable-frame-rate step
        advances game time by exactly that interval, so presenting faster would speed the game up. */
     const uint64_t step = (uint64_t)(g_dm_present_link == 2 ? 2 : 1) * (frame_ticks ? frame_ticks : 1);   // 一帧占几拍：游戏出图间隔 × 每个 60 Hz 节拍对应的节拍数（120 Hz 节拍为 2） | Ticks per frame: the game's present interval times display-link ticks per 60 Hz tick (2 at 120 Hz)
