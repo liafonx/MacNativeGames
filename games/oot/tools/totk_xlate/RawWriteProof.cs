@@ -788,7 +788,8 @@ static class RawWriteProof
             foreach (int b in at.Order)
             {
                 Inst x = caller.Last[b];
-                if (x.Op != Op.OpBranchConditional || !Stable(x.A[0]) || !at.Dom.Contains(b, call.B)) continue;
+                // The branch that ends the call's own block comes after the call and decides nothing about it.
+                if (x.Op != Op.OpBranchConditional || b == call.B || !Stable(x.A[0]) || !at.Dom.Contains(b, call.B)) continue;
                 bool t = into[code.Number(x.A[1], caller)], f = into[code.Number(x.A[2], caller)];
                 if (t != f && !Learn(x.A[0], t ? 1u : 0)) facts[x.A[0]] = Const(t ? 1u : 0);
             }
@@ -841,9 +842,9 @@ static class RawWriteProof
                 Context(call); uint p = call.A[2]; Inst var = Def(p);
                 if (var.Op != Op.OpVariable || var.A[0] != (uint)StorageClass.Function) throw new InvalidOperationException("writer high argument unsupported");
                 Value d = LocalLoad(var, Whole, call);
-                exact.Add(call, d);
                 if (d.R is { Length: 0 }) continue; // no value fits the branches before this call: it never runs
                 if (d.R == null || d.R[^1].Hi == Mask) throw new InvalidOperationException("unbounded write address at call " + call.Id + " high=" + p);
+                exact.Add(call, d);
                 // A scalar store may cross the 4-GiB boundary. The ABI promises a
                 // maximum 4-byte access per helper, so include its successor stripe.
                 d = Normal(d.R.SelectMany(r => new[] { r, new Range(r.Lo + 1, r.Hi + 1) }).ToList());
@@ -899,7 +900,7 @@ static class RawWriteProof
                     Inst v = of.Def(call.A[1]);
                     if (v.Op != Op.OpVariable || v.A[0] != (uint)StorageClass.Function) { why = "low argument at call " + call.Id; return; }
                     Value low = of.LocalLoad(v, Whole, call);
-                    if (high.R is { Length: 0 } || low.R is { Length: 0 }) return; // never runs
+                    if (low.R is { Length: 0 }) return; // never runs
                     ulong[] hv = Values(high);
                     if (hv == null) { why = "high not a small set at call " + call.Id; return; }
                     if (low.R == null) { why = "low unsupported at call " + call.Id; return; }

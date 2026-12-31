@@ -169,6 +169,18 @@ def branch_cases():
     s.end(m)
     s.write(s.const(0), s.word(0))
     yield 'dead call', s.code(), [14], lambda k, w: [(0, w[0])], {}
+    # for (i = 0; i < 2; i++) { write at c ? 0 : 16; if (!c) break; }: the branch behind a write decides nothing about it.
+    s = Shader(1)
+    c = s.op(176, 3, s.k, s.const(4))
+    s.next += 5
+    head, body, more, out, i1 = range(s.next - 4, s.next + 1)
+    s.rows += [instruction(249, head), instruction(248, head)]
+    i = s.op(245, 2, s.const(0), 101, i1, more)
+    go = s.op(176, 3, i, s.const(2))
+    s.rows += [instruction(246, out, more, 0), instruction(250, go, body, out), instruction(248, body)]
+    s.write(s.op(169, 2, c, s.const(0), s.const(16)), s.word(0))
+    s.rows += [instruction(250, c, more, out), instruction(248, more), instruction(128, 2, i1, i, s.const(1)), instruction(249, head), instruction(248, out)]
+    yield 'loop end', s.code(), [14], lambda k, w: [(0 if k < 4 else 16, w[0])], {}
     # Word 0 = address, 1 = item count, 2 = a float whose low bits only move the write a little.
     s = Shader(3)
     m = s.branch(s.op(176, 3, s.k, s.word(1)))
@@ -244,7 +256,7 @@ def main():
             assert guards[0]['word'] == base and 'max' not in guards[0], (name, guards)
             for index, top in loose.items():
                 assert index not in guards if top == MASK else (guards[index]['word'], guards[index]['max']) == (0, top), (name, guards)
-            tries = [words] + [[base] + [rng.randrange(loose[i] + 1) if i in loose else words[i] for i in range(1, len(words))] for _ in range(20)]
+            tries = [words] + [[base] + [rng.randrange(loose[i] + 1) if i in loose else words[i] for i in range(1, len(words))] for _ in range(20 if loose else 0)]
             for value in tries:   # every input that the guards accept, also with fewer groups
                 for k in range(16 * 32):
                     for low, high in writes(k, value):
