@@ -119,6 +119,17 @@ int runtime_guest_code_pc(uint64_t pc){for(unsigned i=0;i<NM;i++){uint64_t b=(ui
 #else
 int runtime_guest_code_pc(uint64_t pc){for(unsigned i=0;i<NM;i++){uint64_t b=(uintptr_t)modules[i].base;if(b&&pc>=b&&pc-b<modules[i].text_end)return 1;}return 0;}
 #endif
+#ifdef GAME_TOTK2
+/* Is pc in a rewritten window: in a module's patch area, outside the blocks that go into the host (a gate block ends 8 bytes
+   after its return address and is under 64 bytes long)? The window is the game's own instruction, with x18 or tpidr_el0 in a
+   thread slot. Called from the same signal handler. */
+int runtime_guest_window_pc(uint64_t pc){
+ for(unsigned i=0;i<NM;i++){const Module *m=&modules[i];uint64_t off=pc-(uintptr_t)m->base;
+  if(!m->base||off<m->patch_off||off>=m->file_size)continue;
+  unsigned lo=0,hi=m->ngate;while(lo<hi){unsigned k=(lo+hi)/2;if(m->gates[k].ret+8<=off)lo=k+1;else hi=k;}   // the first gate block that ends after pc
+  return lo==m->ngate||off+64<m->gates[lo].ret;}
+ return 0;}
+#endif
 /* RELRO in newer SDKs protects relocated data after linking. Keep permissions at
  * the guest's 4 KiB granularity. A Darwin 16 KiB page receives the union of its
  * four guest permissions, so protecting an edge never removes access from an

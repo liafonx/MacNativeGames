@@ -924,6 +924,18 @@ static void check_drs_fixed(void) {
     check_unchanged(DRS_FROM + 2, SUIT_FROM, "fixed resolution");
     CHECK(empty(DRS_VENEER, SUIT_VENEER), "fixed resolution wrote the dynamic resolution veneers");
 }
+/* What the controller reads (tk2_drs_levels.h tk2_drs_read): it takes a larger size below 0.83 and a smaller one from 0.91. */
+static void check_drs_read(void) {
+    tk2_drs_rest r = {.level = 3}; double t = 100;
+    for (double c = 0.81; c < 0.965; c += 0.01) CHECK(near(tk2_drs_read(&r, c, 3, t), 0.87), "%g of the target is read as %g, not as a cost that fits", c, tk2_drs_read(&r, c, 3, t));
+    CHECK(tk2_drs_read(&r, 0.799, 3, t) < 0.83 && near(tk2_drs_read(&r, 0.4, 3, t), 0.415), "a light frame gives no larger size: %g", tk2_drs_read(&r, 0.799, 3, t));
+    CHECK(tk2_drs_read(&r, 0.97, 3, t) > 0.9099 && tk2_drs_read(&r, 1.25, 3, t) > 1.17, "a frame over the target gives no smaller size: %g", tk2_drs_read(&r, 0.97, 3, t));
+    /* after a step: no larger size for 4 s, a smaller one at any time */
+    CHECK(near(tk2_drs_read(&r, 0.6, 2, t), 0.87) && near(tk2_drs_read(&r, 0.6, 2, t + 3.9), 0.87), "a larger size right after a step");
+    CHECK(tk2_drs_read(&r, 1.25, 2, t + 0.1) > 1.17, "no smaller size right after a step");
+    CHECK(tk2_drs_read(&r, 0.6, 2, t + 4.1) < 0.83, "no larger size 4 s after a step");
+    CHECK(near(tk2_drs_read(&r, 0.6, 3, t + 9), 0.87), "a step to a smaller size starts no rest");
+}
 /* TOTK_FIXED_RES=0: the input load branches to a veneer that loads budget [x19+0xc] * (GPU ms / target) from the data page;
    with levels, the builder's two calls go through the levels veneer, which calls the builder and then the host. */
 static void check_drs(int levels, double target_ms) {
@@ -937,8 +949,8 @@ static void check_drs(int levels, double target_ms) {
     CHECK(b_target(DRS_VENEER + 16) == 0x6b8718, "GPU-time veneer returns to %#llx", (long long)b_target(DRS_VENEER + 16));
     float r; memcpy(&r, m.base + DATA_PAGE + DRS_SLOT, 4);
     CHECK(r == 0, "the GPU-time slot starts at %g, not 0 (full size until the first frame)", r);
-    dm_drs_gpu_note(10.0); memcpy(&r, m.base + DATA_PAGE + DRS_SLOT, 4);
-    CHECK(near(r, 10.0 / target_ms), "10 ms against a %g ms target: %g, not %g", target_ms, r, 10.0 / target_ms);
+    dm_drs_gpu_note(2 * target_ms); memcpy(&r, m.base + DATA_PAGE + DRS_SLOT, 4);
+    CHECK(near(r, 2 * 0.91 / 0.97), "%g ms against a %g ms target: %g, not %g", 2 * target_ms, target_ms, r, 2 * 0.91 / 0.97);
     if (!levels) {
         check_unchanged(LEVELS_FROM, SUIT_FROM, "TOTK_DRS_STEPS=0");
         CHECK(empty(LEVELS_VENEER, SUIT_VENEER), "TOTK_DRS_STEPS=0 wrote the levels veneer");
@@ -967,6 +979,7 @@ static void check_drs(int levels, double target_ms) {
     CHECK(!tk2_dl_is_shipped(list, DL_SHIPPED), "a level without FSR is taken");
     for (unsigned i = 0; i < DL_SHIPPED; i++) { node[i].scale = c900[i]; node[i].fsr = i == 1 || i == 3; }
     CHECK(!tk2_dl_is_shipped(list, DL_SHIPPED), "1.4.3's Console_900 is taken");
+    check_drs_read();
 }
 /* Suit auto-equip (tk2_suit.h): the pouch screen's call, the inventory figure's call that dresses a slot and the set
    sort's two comparator calls each go to a veneer, which jumps to the host's hook through its literal; the words the hooks
@@ -1070,11 +1083,14 @@ static void check_layout(void) {
 #include "test_tk2_effects.h"   /* the effects page's patches (effects_patch.h) */
 #include "../games/totk/runtime/auto_attach_sites.h"
 int runtime_front_game_input(void){return 0;}
+int runtime_core_away(void){return 0;}   /* tk2_fog.h reads the save's files without a virtual core (tests/test_tk2_fs_core_release.py) */
+void runtime_core_back(int *away){(void)away;}
 int runtime_setting_word(const char *name,char *word,size_t size){(void)name;(void)word;(void)size;return 0;}
 void runtime_setting_save(const char *name,const char *word,const char *what){(void)name;(void)word;(void)what;}
 #include "test_tk2_prompts.h"   /* the button prompts' hook (prompt_cache.h) */
 #include "test_tk2_fog.h"   /* the fog map's cave icon hooks (tk2_fog.h) */
 #include "test_tk2_suit.h"
+#include "test_tk2_unpack.h"   /* the unpacking loop without its x18 windows (tk2_unpack.h) */
 
 static void check_bench_cam(void) {
     CHECK(b_target(BENCH_CAM_SITE) == BENCH_CAM_STUB, "bench cam site: %#x", word_at(BENCH_CAM_SITE));
@@ -1110,6 +1126,7 @@ int main(int argc, char **argv) {
     place_mouse_camera_words();
     place_headlook_words();
     { uint32_t w = BENCH_CAM_WORD; memcpy(m.base + BENCH_CAM_SITE, &w, 4); }
+    if (strcmp(mode, "sites")) place_unpack_words();   /* not one of the sites below: with a code mod there the patch stays out */
     uint32_t odd = 0x1e201821;
     if (!strcmp(mode, "mismatch-step")) memcpy(m.base + 0x35845c, &odd, 4);
     if (!strcmp(mode, "mismatch-bounce")) memcpy(m.base + 0x44c518, &odd, 4);
@@ -1160,6 +1177,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "mismatch-resource-callee")) memcpy(m.base + 0xca724c, &odd, 4);
     if (!strcmp(mode, "mismatch-bench-cam")) memcpy(m.base + BENCH_CAM_SITE, &odd, 4);
     if (!strcmp(mode, "bench-cam-tail-in-use")) m.base[BENCH_CAM_STUB + 12] = 1;
+    enum { UNPACK_ODD = 14 };   /* subs x27, x7, x18 */
+    if (!strcmp(mode, "mismatch-unpack")) memcpy(m.base + UNPACK_WINDOWS + 40 * UNPACK_ODD + 24, &odd, 4);
     /* sites: every word of main's text the patches check (the verified words this harness places, which every patch
        compares before it writes) or write, one "0x<offset>" a line: games/totk/scripts/tk2_runtime_sites.txt, the sites
        a code mod may not change (scripts/patch_sites.py). The caller names the 5K heap overlay, so every patch is in. */
@@ -1184,6 +1203,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    check_unpack(strcmp(mode, "as-shipped") && strcmp(mode, "mismatch-unpack"), strcmp(mode, "mismatch-unpack") ? UNPACK_USES : UNPACK_ODD, odd);
     if (!strcmp(mode, "pchtxt")) CHECK(word_at(0x100000) == 0xd503201f, "TOTK_PCHTXT's line: main+0x100000 is %#x", word_at(0x100000));
     if (!strcmp(mode, "as-shipped")) {
         /* the aspect stubs stay in, as on 1.4.3: with no ratio picked they keep the game's own value */

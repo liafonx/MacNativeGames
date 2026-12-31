@@ -27,6 +27,9 @@
 #include "nvn_hmap.h"
 #include "nvn_mtl.h"
 #include "nvn_pace.h"
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+#include "nvn_pace_lead.h"
+#endif
 #include "nvn_diag_range.h"
 #include "../../host/front.h"
 #include "nvn_dirty.h"
@@ -159,6 +162,9 @@ static uint64_t fence_now(int *token);
 static int fence_wait_to(uint64_t k, uint64_t kg, uint64_t timeout_ns);
 static void x_drain(void);
 static void replay_enter(void), replay_leave(void);   // the replay section (below)
+#ifdef GAME_TOTK2
+static void qo_pool_end(const uint8_t *mem), qo_poolend_settle(const uint8_t *mem, size_t size);   // nvn_queue_order.inc
+#endif
 /* guest queue ordering (nvn_queue_order.inc) */
 static int qo_on(void); static void qo_init(void); static void qo_submit(const NVNqueue *q, int n, const uint64_t *h);
 static int qo_fence_sync(const NVNqueue *q, sync_t *s); static int qo_sync_wait(const sync_t *s, uint64_t timeout);
@@ -292,6 +298,9 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
        and the game aborted after 8 retries. A pool without bytes holds no address the GPU can use: the pool object
        stays valid as is (Map, GetBufferAddress, buffers), it only gets no zero-copy buffer and no dirty range, for
        there is nothing in it to track. */
+#ifdef GAME_TOTK2
+    if (o->mem && o->size && gpu_visible) qo_poolend_settle(o->mem, o->size);
+#endif
     if (o->mem && o->size && gpu_visible) { mtl_pool_add(o->mem, o->size); nvn_dirty_add_range(o->mem, o->size); }
     else if (o->mem && !o->size) {   /* with the game code that asked: whether the game means an empty pool or a size of ours came back 0 */
         static _Atomic unsigned said;
@@ -316,6 +325,10 @@ NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) {
     /* The same condition nvnMemoryPoolInitialize registered the pool under: an empty pool (size 0) was given no
        buffer and no dirty range, so its teardown is a no-op — a removal by address could otherwise hit a live
        neighbour's range when the game's allocator handed the empty pool an address next to one (#1367). */
+#ifdef GAME_TOTK2
+    if (o->mem && o->size && !(o->flags & (NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_PHYSICAL | NVN_MEMORY_POOL_FLAGS_VIRTUAL))) qo_pool_end(o->mem);
+    else
+#endif
     if (o->mem && o->size && !(o->flags & NVN_MEMORY_POOL_FLAGS_GPU_NO_ACCESS)) { replay_enter(); nvn_dirty_remove_range(o->mem); mtl_pool_del(o->mem); replay_leave(); }
     if (((uintptr_t)o & (_Alignof(_Atomic uint32_t) - 1)) == 0)
         atomic_store_explicit(&o->address_issued, 0, memory_order_release);
@@ -3755,13 +3768,32 @@ static int replay_owner_on(void) { static int v = -1; if (v < 0) { const char *e
 static pthread_t g_rep_owner_th; static _Atomic mach_port_t g_rep_owner_port; static int g_rep_depth; static _Atomic uint64_t g_rep_since;
 static void replay_owner_in(void) { if (replay_owner_on() && g_rep_depth++ == 0) { g_rep_owner_th = pthread_self(); atomic_store(&g_rep_owner_port, pthread_mach_thread_np(pthread_self())); atomic_store(&g_rep_since, now_ns()); } }
 static void replay_owner_out(void) { if (replay_owner_on() && --g_rep_depth == 0) { atomic_store(&g_rep_since, 0); atomic_store(&g_rep_owner_port, 0); } }
+#ifdef GAME_TOTK2
+/* The virtual core comes back only after the section is free again (qo_replay_now has the rule). A thread of the game's
+   lowest priority writes text and tiles into textures (nvnTextureWriteTexels, 20 times a second): it got the section and
+   then waited for a core, longest while a new place loads, and the queue-order thread, so the picture, waited with it. */
+static _Thread_local int t_rep_in, t_rep_away;
+#endif
 static void replay_enter(void) {
     if (async_replay()) { x_drain(); return; }
+#ifdef GAME_TOTK2
+    if (!t_rep_in++) t_rep_away = runtime_core_away();
+    pthread_mutex_lock(&g_sync_replay_mu);
+#else
     { NVN_BLOCKING(); pthread_mutex_lock(&g_sync_replay_mu); }
+#endif
     replay_owner_in();
     mtl_take_submit_thread();
 }
+#ifdef GAME_TOTK2
+static void replay_leave(void) {
+    if (async_replay()) return;
+    replay_owner_out(); pthread_mutex_unlock(&g_sync_replay_mu);
+    if (!--t_rep_in) runtime_core_back(&t_rep_away);
+}
+#else
 static void replay_leave(void) { if (!async_replay()) { replay_owner_out(); pthread_mutex_unlock(&g_sync_replay_mu); } }
+#endif
 void nvn_replay_enter(void) { replay_enter(); }   // for the graphics layer (memory-pool write-back)
 void nvn_replay_leave(void) { replay_leave(); }
 /* Idle residency maintenance must not race a replay or steal its upload owner.
@@ -4270,8 +4302,14 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
         rt_comp_tick(period);
         int link_paced = mtl_link_active() && !uncapped_now() && !mfx_own_clock();
         mtl_link_paced_ticks(link_paced ? present_ticks(o) : 0);   // the display link holds this frame's picture for its whole-refresh period when it spans two or more (#2389, nvn_mtl.m)
+#ifdef GAME_TOTK2
+        const uint64_t pace0 = now_ns();
+#endif
         if (link_paced) { if (mtl_link_wait_tick(period ? 2 * period : 33333333ull, present_ticks(o))) o->follow = pace_follow_on(); else if (wait) sleep_until_ns(at); }   // DM_PRESENT_LINK：节拍完全跟显示节拍（跑得快就等下一拍，落后立刻走）；自己的 60 Hz 时钟只作等不到节拍时的兜底 | DM_PRESENT_LINK: pacing fully follows the display link (wait for the next display-link tick when running fast, go immediately when behind); our own 60 Hz clock is only the fallback when no display-link tick arrives
         else if (wait) sleep_until_ns(at);
+#ifdef GAME_TOTK2
+        trow(g_frame, "@pace_ms", (now_ns() - pace0) / 1e6);   // the spare time of this frame: what it waited to keep the frame rate
+#endif
     } else {   // DM_DETCLOCK_PACE=1（画面闸门用）：客体时钟按帧走的同时，每帧墙钟不短于一个步长——帧数与游戏内时间确定，后台加载线程每帧至少有一个步长的墙钟可用； | DM_DETCLOCK_PACE=1 (used by the screenshot gate): while the guest clock advances per frame, each frame's wall clock is no shorter than one step -- frame count and in-game time are deterministic, and the background loading thread has at least one step of wall clock available per frame;
                // 机器满载时帧只会更慢、后台得到的墙钟只会更多，所以「消息后第 N 帧」截到的画面与负载无关
                // When the machine is fully loaded frames only get slower and the background only gets more wall clock, so the picture captured at "the Nth frame after the message" is independent of load
@@ -4823,6 +4861,9 @@ static void present_exec(win_t *o, int idx, double period, const int crop[4], ui
     { void mtl_shot_at_present(const tex_t *t, const int crop[4]); if (idx >= 0 && idx < o->ntex && idx < 4) mtl_shot_at_present(CTX(o->tex[idx]), crop); }
     if (idx >= 0 && idx < o->ntex && idx < 4) o->ticket[idx] = mtl_present(CTX(o->tex[idx]), period, (int *)crop);   // 只入队，立即返回 | enqueue only, return immediately
     if (frame) mtl_set_frame(frame);
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+    mtl_lead_ran();
+#endif
     gfx_leave();
 }
 /* [present-steps] (2026-11-17, OOT Castle Town: every 30 s one present call took 128 ms with nothing on its thread in the
@@ -4851,7 +4892,11 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     qtrace("present", q, idx, 0); win_t *o = (win_t *)w; o->presents++;
     if (runtime_frametrace_event) runtime_frametrace_event(9);
     totk_tl_frame(o->presents); totk_tl(TL_PRES_IN, (uint64_t)idx, 0);
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+    { static nvn_lead_clock c; if (runtime_frame_step_update) runtime_frame_step_update(nvn_lead_clock_at(&c, now_ns(), mtl_lead_turn())); }   // the motion follows the pictures' turns on the display
+#else
     if (runtime_frame_step_update) runtime_frame_step_update(now_ns());
+#endif
     PSTEP(PS_FRAMESTEP);
     if (movie_host_tick) movie_host_tick();
     PSTEP(PS_MOVIE);
@@ -4884,6 +4929,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     present_cfg(o);
     uint64_t t0 = now_ns();
     PSTEP(PS_CFG);
+#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+    mtl_lead_called();   // this frame's picture is under way (nvn_pace_lead.h)
+#endif
     if (async_replay()) {   // TOTK: the present (and the replay frame number below) run on the translation thread, after this frame's submits
         xjob j = {.kind = XJ_PRESENT, .win = o, .idx = idx, .period = present_period(o) / 1e9};
         memcpy(j.crop, o->crop, sizeof j.crop);

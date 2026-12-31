@@ -9,8 +9,8 @@
    - TOTK_FIXED_RES unset or 1: the level's scale is held at 1.0, as on 1.4.3: the one move of the scale into the result
      (main+0x6b8b8c, mov w9, w23) becomes a move of 1.0f.
    - TOTK_FIXED_RES=0: the input load (main+0x6b8714, ldr s1, [x9, #0xc]) branches to a veneer that loads budget * r, r =
-     the newest finished frame's GPU cost / TOTK_DRS_TARGET_MS (hle_nvn.c calls dm_drs_gpu_note every present; 0 until the
-     first frame, which keeps full size). The cost counts the idle between the commits of a frame the GPU had queued
+     the newest finished frame's GPU cost / TOTK_DRS_TARGET_MS as tk2_drs_read gives it (hle_nvn.c calls dm_drs_gpu_note
+     every present; 0 until the first frame, which keeps full size). The cost counts the idle between the commits of a frame the GPU had queued
      (nvn_mtl.m mtl_gpu_cost_ms): the busy time leaves out about 2 ms a frame at the play picture, and the controller then
      took levels whose frames ran 17-18 ms. x9 and s2 are free there: the next two words set them again.
      When its up hold runs out, the controller commits the picker's level, however many levels up (main+0x6b8d24, mov
@@ -31,10 +31,15 @@ enum {
 static _Atomic uint32_t *tk2_drs_input;
 static double tk2_drs_target_ms = 16.7;
 void dm_drs_gpu_note(double gpu_ms);
-void dm_drs_gpu_note(double gpu_ms) {
+static int tk2_drs_calm(void) { static int v = -1; if (v < 0) { const char *e = getenv("TOTK_DRS_CALM"); v = !(e && !strcmp(e, "0")); } return v; }   /* TOTK_DRS_CALM=0: the game's own steps */
+int dm_drs_level(void);   /* the controller's current level id (ctl+0x134; drs_levels_v143.h), for the frame table */
+static uint8_t *tk2_drs_ctl;
+void dm_drs_gpu_note(double gpu_ms) {   /* the game's presenting thread */
     _Atomic uint32_t *slot = tk2_drs_input;
     if (!slot) return;
-    float r = (float)(gpu_ms / tk2_drs_target_ms); uint32_t bits; memcpy(&bits, &r, 4);
+    static tk2_drs_rest rest; double cost = gpu_ms / tk2_drs_target_ms;
+    if (tk2_drs_calm()) cost = tk2_drs_read(&rest, cost, dm_drs_level(), clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9);
+    float r = (float)cost; uint32_t bits; memcpy(&bits, &r, 4);
     atomic_store(slot, bits);
 }
 
@@ -48,8 +53,6 @@ static void tk2_drs_steps_describe(char *out, size_t size) {
         used += (size_t)k;
     }
 }
-static uint8_t *tk2_drs_ctl;
-int dm_drs_level(void);   /* the controller's current level id (ctl+0x134; drs_levels_v143.h), for the frame table */
 int dm_drs_level(void) { const uint8_t *c = tk2_drs_ctl; int32_t v; if (!c) return -1; memcpy(&v, c + 0x134, 4); return v; }
 /* The host side of the levels veneer: after the game's builder, on the game's thread (runtime_hle_wrap_named). */
 static void tk2_drs_levels_built(uint8_t *ctl, uint32_t site) {
@@ -71,9 +74,10 @@ static void tk2_drs_levels_built(uint8_t *ctl, uint32_t site) {
         return;
     }
     dl_rebuild(ctl, list, tk2_drs_steps, tk2_drs_step_count);
+    if (tk2_drs_calm() && dl_i32(ctl, DL_CTL_DOWN_WAIT) == TK2_DRS_DOWN_GAME) dl_set_i32(ctl, DL_CTL_DOWN_WAIT, TK2_DRS_DOWN_FRAMES);
     tk2_drs_steps_describe(now, sizeof now);
-    fprintf(stderr, "[totk] Tears of the Kingdom NS2 dynamic resolution levels (%s): %s -> %s %% with FSR, FSR charge %u\n",
-            from, game, now, ctl[DL_CTL_FSR_CHARGE]);
+    fprintf(stderr, "[totk] Tears of the Kingdom NS2 dynamic resolution levels (%s): %s -> %s %% with FSR, FSR charge %u; a step down after %d frames, up after %d\n",
+            from, game, now, ctl[DL_CTL_FSR_CHARGE], dl_i32(ctl, DL_CTL_DOWN_WAIT), dl_i32(ctl, 0x188));
 }
 static void tk2_drs_levels_install(Module *m, uint64_t block) {
     const char *e = getenv("TOTK_DRS_STEPS");

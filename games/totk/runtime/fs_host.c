@@ -274,7 +274,17 @@ static void unmount(const char *name) {
         runtime_fail("unmount of unknown fs mount");
     }
 }
+/* Reads, writes, size changes and flushes give the virtual core up while they wait on the drive, as on the Switch, where nn::fs
+   calls are requests to the file system service and the thread blocks without its core (as in games/oot/runtime/fs_host.c).
+   Kept over them, a core was missing for the better threads that may use no other: 5-8 % of the cores in the frames over 20 ms of
+   a flight, and four flushes of 5 ms in a row at the autosave after a landing. No runtime lock is held across the I/O. */
+#ifdef GAME_TOTK2
+#define FS_AWAY __attribute__((cleanup(runtime_core_back))) int fs_away_ = runtime_core_away();
+#else
+#define FS_AWAY
+#endif
 static unsigned commit(const char *name) {
+    FS_AWAY
     pthread_mutex_lock(&lock); int found = 0, save = 0;
     for (int i = 0; i < 16; i++) if (mounts[i].kind && !strcmp(mounts[i].name, name)) { found = 1; save = mounts[i].kind == M_SAVE; }
     pthread_mutex_unlock(&lock);
@@ -327,6 +337,7 @@ static unsigned open_file(uint64_t *out, const char *path, int mode) {
     pthread_mutex_unlock(&lock); runtime_fail("host file handle table full");
 }
 static unsigned read_file(uint64_t *out, uint64_t h, int64_t offset, void *buffer, uint64_t size) {
+    FS_AWAY
     if (runtime_romfs_handle(h)) return runtime_romfs_read(out, h, offset, buffer, size); BOTW_AOC_READ(out, h, offset, buffer, size)
     int fd, mode; if (!out || offset < 0 || (!buffer && size) || !file_of(h, &fd, &mode)) return R_INVALID_ARGUMENT;
     if (!(mode & OPEN_READ)) return R_OPEN_MODE;
@@ -338,6 +349,7 @@ static unsigned read_file(uint64_t *out, uint64_t h, int64_t offset, void *buffe
 static unsigned read_options(uint64_t *out, uint64_t h, int64_t off, void *buf, uint64_t size, const void *options) { (void)options; return read_file(out, h, off, buf, size); }
 static unsigned read_exact(uint64_t h, int64_t off, void *buf, uint64_t size) { uint64_t n = 0; unsigned r = read_file(&n, h, off, buf, size); return r ? r : n == size ? 0 : R_INVALID_ARGUMENT; }
 static unsigned write_file(uint64_t h, int64_t offset, const void *buffer, uint64_t size, const int32_t *option) {
+    FS_AWAY
     int fd, mode; File *f = offset < 0 || (!buffer && size) ? NULL : file_of(h, &fd, &mode); if (!f) return R_INVALID_ARGUMENT;
     if (!(mode & OPEN_WRITE)) return R_OPEN_MODE;
     struct stat st; if (fstat(fd, &st)) runtime_fail("host save stat");
@@ -358,12 +370,13 @@ static unsigned file_size(int64_t *out, uint64_t h) {
     *out = st.st_size; return 0;
 }
 static unsigned set_file_size(uint64_t h, int64_t size) {
+    FS_AWAY
     int fd, mode; if (size < 0 || !file_of(h, &fd, &mode)) return R_INVALID_ARGUMENT;
     if (!(mode & OPEN_WRITE)) return R_OPEN_MODE;
     if (files[h - FILE_BASE].save) save_touched();
     return ftruncate(fd, size) ? errno_result() : 0;
 }
-static unsigned flush_file(uint64_t h) { int fd; if (!file_of(h, &fd, NULL)) return R_INVALID_ARGUMENT; fcntl(fd, F_FULLFSYNC); return 0; }
+static unsigned flush_file(uint64_t h) { FS_AWAY int fd; if (!file_of(h, &fd, NULL)) return R_INVALID_ARGUMENT; fcntl(fd, F_FULLFSYNC); return 0; }
 static void close_file(uint64_t h) {
     if (runtime_romfs_handle(h)) { runtime_romfs_close(h); return; } BOTW_AOC_CLOSE(h)
     if (h < FILE_BASE || h >= FILE_BASE + NFILES) handle_close_fail("close invalid file handle", h, NULL, 0);

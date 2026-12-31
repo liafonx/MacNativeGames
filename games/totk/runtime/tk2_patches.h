@@ -224,6 +224,7 @@ static void patch_skip_stop(Module *m) {
 #include "tk2_suit.h"     /* suit auto-equip, the play-only mod (patch_suit) */
 #include "tk2_fog.h"      /* fog-of-war map, the play-only mod (patch_fog) */
 #include "tk2_sale_guard.h"   /* null guard in the for-sale list (patch_sale_guard) */
+#include "tk2_unpack.h"   /* the unpacking loop without its x18 windows (patch_unpack) */
 #include "../third_party/d2r_gfx/gfx/nvn/mfx_target.h"   /* mfx_target_pack: 4K + MetalFX's fixed 5K output */
 #include "tk2_canvas.h"   /* the settings panel's resolution (patch_canvas) */
 #define ASPECT_AUTO_MAC 1
@@ -565,6 +566,7 @@ static void tk2_patches(Module *m) {
     patch_suit(m, block);
     patch_fog(m, block);
     patch_sale_guard(m, block);
+    patch_unpack(m);
     /* after patch_aspect: Vert+ may hold the FOV load */
     effects_install(m, &TK2_EFFECTS_SITES, block + TK2_EFFECTS, block + TK2_PROMPT, data);
     prompt_cache_hook(m, &TK2_PROMPT_SITES, block + TK2_PROMPT, block + TK2_STEPS);

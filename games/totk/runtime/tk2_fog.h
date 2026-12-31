@@ -268,6 +268,7 @@ void totk_fog_save_opened(const char *path, int write) {
     if (slot < 0) return;
     char grid[1200];
     if (!tk2_fog_grid_path(slot, grid, sizeof grid, write)) return;
+    __attribute__((cleanup(runtime_core_back))) int off_core = runtime_core_away();   /* painting and files: not on the core of a game thread */
     if (write) {
         if (!tfog_on_save(&tk2_fog.st, slot, grid)) fprintf(stderr, "【红】[totk-mod] fog: cannot write %s\n", grid);
         else if (tk2_fog.log) fprintf(stderr, "[totk-mod] fog: slot %02d grid saved\n", slot);
