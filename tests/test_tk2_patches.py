@@ -53,6 +53,9 @@ compiled without game files against a module image laid out as the NS2 main that
 - Sale-list guard (tk2_sale_guard.h): the for-sale list's count call goes through a veneer that goes on to the count
   with a ForSale node and, without one, to the host's hook, which logs the target and gives a count of 0. Checked: the
   call, the veneer, the words it relies on, the hook's count, and TOTK_SALE_GUARD=0 leaving all of it as shipped.
+- The unpacking loop (tk2_unpack.h): zstd's sequence loop runs without the rewriter's windows for x18. Checked: every
+  word against the game's own instruction with x20 for x18, the five words of the table entry by running them, the
+  dictionary path's way in and out, the windows that stay, TOTK_UNPACK_FAST=0, and a loop that differs left as it is.
 - TOTK_PCHTXT (pchtxt.h, as on 1.4.3): a line is applied before the patches; a line on a site of tk2_pchtxt_sites.h
   stops the start. That table is kept equal to the rewriter's signed jump tables for this build (scripts/patch_sites.py)
   and every word the patches check (this harness's SITES).
@@ -75,7 +78,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TOTK = ROOT / 'games/totk'
 SWITCHES = ('TOTK_PCHTXT', 'TOTK_REALTIME', 'TOTK_HIGHFPS_FIX', 'TOTK_FADE_FIX', 'TOTK_EXCL_ACQUIRE', 'TOTK_OUTPUT_RES',
             'TOTK_ROMFS_PATCHES_OUT', 'TOTK_ASPECT', 'TOTK_ASPECT_VERT', 'TOTK_TELESCOPE_REALTIME', 'TOTK_FIXED_RES',
-            'TOTK_DRS_TARGET_MS', 'TOTK_DRS_STEPS', 'TOTK_SUIT_EQUIP', 'TOTK_SALE_GUARD', 'TOTK_FOG', 'TOTK_FOG_TABLE', 'TOTK_FOG_SHRINES',
+            'TOTK_DRS_TARGET_MS', 'TOTK_DRS_STEPS', 'TOTK_DRS_CALM', 'TOTK_SUIT_EQUIP', 'TOTK_SALE_GUARD', 'TOTK_UNPACK_FAST', 'TOTK_FOG', 'TOTK_FOG_TABLE', 'TOTK_FOG_SHRINES',
             'TOTK_FOG_CAVES', 'TOTK_FOG_DEPTHS', 'TOTK_FOG_ROOT_RADIUS', 'TOTK_FOG_SHRINE_DIM', 'TOTK_FOG_SHRINE_PCT', 'TOTK_FOG_RADIUS', 'TOTK_FOG_DARK', 'TOTK_FOG_LOG', 'TOTK_PROFILE_DIR',
             'TOTK_LOD_SCALE', 'TOTK_FAR_SCALE', 'TOTK_FOV_SCALE', 'TOTK_SHADOW_SCALE', 'TOTK_EXPORT_IOS', 'TOTK_VR_HEADLOOK',
             'TOTK_VR_CONTROL', 'TOTK_CAMERA_SETTINGS', 'TOTK_RENDER_RES', 'TOTK_RESOURCE_EXTRA_MB', 'TOTK_ROMFS_MODS',
@@ -208,7 +211,7 @@ class Tk2Patches(unittest.TestCase):
         self.assertIn(': not a fog table', result.stderr)
         result = self.assert_passes('as-shipped', TOTK_FOG='0', TOTK_FOG_TABLE=table, TOTK_REALTIME='0', TOTK_HIGHFPS_FIX='0',
                                     TOTK_OUTPUT_RES='0', TOTK_TELESCOPE_REALTIME='0', TOTK_SUIT_EQUIP='0',
-                                    TOTK_SALE_GUARD='0')
+                                    TOTK_SALE_GUARD='0', TOTK_UNPACK_FAST='0')
         self.assertIn('fog map off (TOTK_FOG=0)', result.stderr)
 
     def test_fog_icons(self):
@@ -335,7 +338,7 @@ class Tk2Patches(unittest.TestCase):
     def test_effects_page_from_the_environment(self):
         """TOTK_*_SCALE set the start factors; out of range stops the start; the iOS export leaves the game's code."""
         result = self.run_mode('as-shipped', TOTK_REALTIME='0', TOTK_HIGHFPS_FIX='0', TOTK_OUTPUT_RES='0',
-                               TOTK_TELESCOPE_REALTIME='0', TOTK_SUIT_EQUIP='0', TOTK_SALE_GUARD='0', TOTK_LOD_SCALE='4', TOTK_FAR_SCALE='2', TOTK_FOV_SCALE='1.2', TOTK_SHADOW_SCALE='2')
+                               TOTK_TELESCOPE_REALTIME='0', TOTK_SUIT_EQUIP='0', TOTK_SALE_GUARD='0', TOTK_UNPACK_FAST='0', TOTK_LOD_SCALE='4', TOTK_FAR_SCALE='2', TOTK_FOV_SCALE='1.2', TOTK_SHADOW_SCALE='2')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('LOD distance x4 at 12 sites, render distance x2, field of view scaled, shadow resolution x2', result.stderr)
         result = self.run_mode('patch', TOTK_FOV_SCALE='3')
@@ -488,10 +491,16 @@ class Tk2Patches(unittest.TestCase):
 
     def test_the_switches_leave_the_game_as_shipped(self):
         self.assert_passes('as-shipped', TOTK_REALTIME='0', TOTK_HIGHFPS_FIX='0', TOTK_OUTPUT_RES='0', TOTK_TELESCOPE_REALTIME='0',
-                           TOTK_SUIT_EQUIP='0', TOTK_SALE_GUARD='0')
+                           TOTK_SUIT_EQUIP='0', TOTK_SALE_GUARD='0', TOTK_UNPACK_FAST='0')
         self.assert_passes('realtime-only', TOTK_HIGHFPS_FIX='0')
         self.assert_passes('no-fade', TOTK_FADE_FIX='0')
         self.assert_passes('no-canvas', TOTK_OUTPUT_RES='0')
+
+    def test_an_unpacking_loop_that_differs_stays(self):
+        """The patch only makes the loop faster: with another word there (a code mod) it stays out, and the game starts."""
+        self.assertIn('unpacking loop without the x18 windows', self.assert_passes('patch').stderr)
+        result = self.assert_passes('mismatch-unpack')
+        self.assertIn('unpacking loop left as it is: main+0x38b178 differs', result.stderr)
 
     def test_resource_memory_patch_and_refusal(self):
         """With TOTK_RESOURCE_EXTRA_MB (or a mod manifest), main+0xca7140 grows from 0x43400000; any mismatch at the

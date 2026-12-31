@@ -149,6 +149,8 @@ void totk_prompt_set_atlas(const uint8_t *m, unsigned w, unsigned h, size_t s, c
 }
 void runtime_player_init(void *m) { (void)m; }
 int vr_link_views(void) { return 0; }
+int runtime_core_away(void) { return 0; }
+void runtime_core_back(int *away) { (void)away; }
 int vr_resolution(unsigned *w, unsigned *h) { (void)w;(void)h; return 0; }
 #endif
 

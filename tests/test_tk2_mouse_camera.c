@@ -47,6 +47,8 @@ static void *interleave_peer_fn(void *arg) {
 }
 
 int runtime_mouse_enabled(void) { return test_mouse_on; }
+int runtime_core_away(void) { return 0; }   /* tk2_fog.h reads the save's files without a virtual core */
+void runtime_core_back(int *away) { (void)away; }
 uint64_t runtime_now_ns(void) {
     if (atomic_fetch_add(&test_now_in_flight, 1) > 0)
         atomic_fetch_add(&test_now_concurrent_overlap, 1);

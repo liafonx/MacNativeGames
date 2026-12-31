@@ -1070,11 +1070,14 @@ static void check_layout(void) {
 #include "test_tk2_effects.h"   /* the effects page's patches (effects_patch.h) */
 #include "../games/totk/runtime/auto_attach_sites.h"
 int runtime_front_game_input(void){return 0;}
+int runtime_core_away(void){return 0;}   /* tk2_fog.h reads the save's files without a virtual core (tests/test_tk2_fs_core_release.py) */
+void runtime_core_back(int *away){(void)away;}
 int runtime_setting_word(const char *name,char *word,size_t size){(void)name;(void)word;(void)size;return 0;}
 void runtime_setting_save(const char *name,const char *word,const char *what){(void)name;(void)word;(void)what;}
 #include "test_tk2_prompts.h"   /* the button prompts' hook (prompt_cache.h) */
 #include "test_tk2_fog.h"   /* the fog map's cave icon hooks (tk2_fog.h) */
 #include "test_tk2_suit.h"
+#include "test_tk2_unpack.h"   /* the unpacking loop without its x18 windows (tk2_unpack.h) */
 
 static void check_bench_cam(void) {
     CHECK(b_target(BENCH_CAM_SITE) == BENCH_CAM_STUB, "bench cam site: %#x", word_at(BENCH_CAM_SITE));
@@ -1110,6 +1113,7 @@ int main(int argc, char **argv) {
     place_mouse_camera_words();
     place_headlook_words();
     { uint32_t w = BENCH_CAM_WORD; memcpy(m.base + BENCH_CAM_SITE, &w, 4); }
+    if (strcmp(mode, "sites")) place_unpack_words();   /* not one of the sites below: with a code mod there the patch stays out */
     uint32_t odd = 0x1e201821;
     if (!strcmp(mode, "mismatch-step")) memcpy(m.base + 0x35845c, &odd, 4);
     if (!strcmp(mode, "mismatch-bounce")) memcpy(m.base + 0x44c518, &odd, 4);
@@ -1160,6 +1164,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "mismatch-resource-callee")) memcpy(m.base + 0xca724c, &odd, 4);
     if (!strcmp(mode, "mismatch-bench-cam")) memcpy(m.base + BENCH_CAM_SITE, &odd, 4);
     if (!strcmp(mode, "bench-cam-tail-in-use")) m.base[BENCH_CAM_STUB + 12] = 1;
+    enum { UNPACK_ODD = 14 };   /* subs x27, x7, x18 */
+    if (!strcmp(mode, "mismatch-unpack")) memcpy(m.base + UNPACK_WINDOWS + 40 * UNPACK_ODD + 24, &odd, 4);
     /* sites: every word of main's text the patches check (the verified words this harness places, which every patch
        compares before it writes) or write, one "0x<offset>" a line: games/totk/scripts/tk2_runtime_sites.txt, the sites
        a code mod may not change (scripts/patch_sites.py). The caller names the 5K heap overlay, so every patch is in. */
@@ -1184,6 +1190,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    check_unpack(strcmp(mode, "as-shipped") && strcmp(mode, "mismatch-unpack"), strcmp(mode, "mismatch-unpack") ? UNPACK_USES : UNPACK_ODD, odd);
     if (!strcmp(mode, "pchtxt")) CHECK(word_at(0x100000) == 0xd503201f, "TOTK_PCHTXT's line: main+0x100000 is %#x", word_at(0x100000));
     if (!strcmp(mode, "as-shipped")) {
         /* the aspect stubs stay in, as on 1.4.3: with no ratio picked they keep the game's own value */
