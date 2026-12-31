@@ -110,6 +110,21 @@ static void netbp_note_ui(NvShader *cs) {
     int to = netbp_tid(o_slot, 1); uint64_t canvas = to ? netbp_serial(to) : 0; if (canvas) { g_ui_canvas = canvas; g_ui_frame = f; g_mfx.canvas = canvas; }
     g_ui_mix_frame = ~0ull;
 }
+extern int runtime_oot_smaller_3d(int i, unsigned *w, unsigned *h);   // game_patches_ns2.c
+/* While the 3D has the canvas's size: the scalers of the smaller sizes it can take, one after the other in the background.
+   The first frame at a size without one would wait for it, up to 0.15 s beside a busy game, so the 3D keeps the canvas's
+   size until all are there (game_patches_ns2.c dm_drs_gpu_note). */
+static _Atomic int g_nb_sizes_wait;
+static void netbp_scalers_ahead(id<MTLTexture> t, id<MTLTexture> o, uint64_t f) {
+    static NSUInteger w, h; static uint64_t last; static int next;
+    if (w != o.width || h != o.height || f != last + 1) { w = o.width; h = o.height; next = 0; }   // after frames of another resolution too: its scaler can have taken the place of one
+    last = f;
+    unsigned iw, ih;
+    const int more = !g_nb_own && netbp_on() && runtime_oot_smaller_3d(next, &iw, &ih);
+    if (more && mfxup_build_ahead(MFXUP_DOCKED, t, iw, ih, o, MFXUP_PERCEPTUAL)) next++;
+    atomic_store(&g_nb_sizes_wait, more);
+}
+int netbp_sizes_ready(void) { return !(netbp_on() && netbp_copy_on() && atomic_load(&g_nb_sizes_wait)); }
 /* The title and opening movies (2026-11-11, #2037 / #2039 / #2042): the movie's own network and upscale, replaced by
    MetalFX from the movie picture T to the canvas O. Always on, whatever the settings panel's upscaler (the user: "影片网络
    被换成 MetalFX，默认开，不用设置控制"); OOT_MOVIE_BYPASS=0 keeps the game's network, for comparisons only. Recognition
@@ -229,6 +244,7 @@ static int netbp_dispatch(NvShader *cs) {
         rp_end();
         enc_b_copy_texture(blit(), t, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(cw, ch, 1), o, 0, 0, MTLOriginMake(0, 0, 0));
         if (++g_nb_copied == 1 || g_nb_copied % 300 == 0) MLOG("[net-bypass] copied %llu frames 1:1 (%lux%lu)", (unsigned long long)g_nb_copied, (unsigned long)cw, (unsigned long)ch);
+        netbp_scalers_ahead(t, o, f);
         return 1;
     }
     { static uint64_t seen; if (!seen++ || (!bad && seen % 1800 == 0)) MLOG("[net-bypass] network %.16s: T %lux%lu fmt %lu region %lux%lu -> O %lux%lu fmt %lu usage %#lx%s%s", cs->key,

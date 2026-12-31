@@ -44,6 +44,9 @@ int mtl_aq_holds_size(double cost, uint64_t frame) {   // hle_nvn.c, before the 
     return holds;
 }
 static int aq_wanted(void) {
+#if !GPU_COST_RECORDS
+    return 1;   // the iPhone keeps no records of a frame's GPU cost (nvn_obj.h)
+#else
     static uint64_t frame, seen, subs; static int ok; uint64_t f = atomic_load(&g_cur_frame), n = 0;
     if (f == frame) return ok;
     frame = f; double cost = mtl_gpu_cost_ms_newest(&n), sum = mtl_gpu_ms(n); if (!(cost > 0) || n == seen) return ok;
@@ -52,6 +55,7 @@ static int aq_wanted(void) {
     if (rest > before) MLOG("[async-queue] the driver fetches its memory again for every commit (a frame costs %.1f ms with %.1f ms of GPU work): one queue for %d frames", cost, sum, rest);
     if (before && !rest) MLOG("[async-queue] the second queue may be used again");
     return ok;
+#endif
 }
 static void aq_sub_begin(void) {
     /* One replay for each eye is one submission of the game, and the two diagnostics count command buffers of one queue. */

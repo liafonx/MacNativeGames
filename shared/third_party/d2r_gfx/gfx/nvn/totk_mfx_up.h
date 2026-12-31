@@ -50,6 +50,11 @@ id<MTLTexture> mfxup_encode_ex(int ctx, id<MTL4CommandBuffer> cb, id<MTLTexture>
 /* Whether the scaler for this configuration is ready (1); otherwise it is being built on a background queue (about 70 ms) and
    the caller keeps its own path for now. A caller that must end its encoders before encoding asks first. */
 int mfxup_prepare(int ctx, id<MTLTexture> src, id<MTLTexture> dst, NSUInteger out_w, NSUInteger out_h, int mode);
+#if defined(GAME_OOT)
+/* Builds the scaler into dst for a source of in_w x in_h that is otherwise like src, before a frame needs it. The scaler in
+   use stays. 1: nothing left to do for this size; 0: being built, or another build is under way. */
+int mfxup_build_ahead(int ctx, id<MTLTexture> src, NSUInteger in_w, NSUInteger in_h, id<MTLTexture> dst, int mode);
+#endif
 // The iOS hook's form: all of src into the scene context's own texture, HDR colour processing (the scene before tone mapping).
 id<MTLTexture> mfxup_encode(id<MTL4CommandBuffer> cb, id<MTLTexture> src, NSUInteger out_w, NSUInteger out_h);
 id<MTLResidencySet> mfxup_residency(void);   // the contexts' own output textures (nil until one exists); the queue adds it once

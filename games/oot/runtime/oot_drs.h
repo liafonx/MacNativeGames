@@ -71,6 +71,12 @@ static inline int oot_drs_frame(OotDrs *d, double ms, double target) {
     return to;
 }
 
+/* The canvas's width or height at a size in steps, as the game makes it: it divides the canvas by 1 / scale, rounded down to
+   a multiple of 1/40, and rounds the pixels up. */
+static inline unsigned oot_drs_pixels(unsigned canvas, int size) {
+    unsigned n = 40u * OOT_DRS_FULL / (unsigned)size;
+    return (canvas * 40 + n - 1) / n;
+}
 /* The size at 100 % of a render target that the game made for a smaller 3D picture: the canvas (cw x ch) or its half,
    quarter, eighth or sixteenth, both sides at one scale and rounded to whole pixels. 0 for any other texture. */
 static inline int oot_drs_full_size(unsigned cw, unsigned ch, unsigned w, unsigned h, unsigned *fw, unsigned *fh) {
