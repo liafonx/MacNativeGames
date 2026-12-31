@@ -37,6 +37,15 @@ class MetalFXScalerCache(unittest.TestCase):
     def test_ocarina_of_time_has_the_scalers_of_its_smaller_sizes_ahead(self):
         self.assertIn('pass: the scalers of the smaller sizes are there before their first frame', self.probe('-DGAME_OOT=1'))
 
+    def test_the_3d_keeps_the_canvas_size_while_they_are_built(self):
+        """A change to a size without its scaler would stop the picture until it is there."""
+        note = (ROOT / 'games/oot/runtime/game_patches_ns2.c').read_text()
+        note = note[note.index('void dm_drs_gpu_note(double gpu_ms) {'):]
+        self.assertLess(note.index('if (d.size == OOT_DRS_FULL && !netbp_sizes_ready()) return;'), note.index('int size = oot_drs_frame('))
+        ahead = (GFX / 'oot_net_bypass.inc').read_text()
+        ahead = ahead[ahead.index('static void netbp_scalers_ahead('):]
+        self.assertIn('atomic_store(&g_nb_sizes_wait, more);', ahead[:ahead.index('\n}\n')], 'the wait ends with the last scaler, or when none is needed')
+
 
 if __name__ == '__main__':
     unittest.main()

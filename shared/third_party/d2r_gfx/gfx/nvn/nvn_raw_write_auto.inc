@@ -26,7 +26,12 @@ static void raw_write_auto_collect(void) {
     os_unfair_lock_lock(&g_raw_write_auto_lock);NSArray *done=g_raw_write_auto_done;g_raw_write_auto_done=nil;os_unfair_lock_unlock(&g_raw_write_auto_lock);
     for(NSArray *e in done){
         NvShader *sh=e[0];NSDictionary *result=e[1]==(id)NSNull.null?nil:e[1];sh->raw_write_auto_pending=0;double ms=[e[3] unsignedLongLongValue]*41.6667/1e6;
-        objc_setAssociatedObject(sh,&g_raw_write_auto_next,@(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e9+ms/50),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+#ifdef GAME_OOT
+        const double rest=ms/50;   // 20 times as long as it took
+#else
+        const double rest=5;
+#endif
+        objc_setAssociatedObject(sh,&g_raw_write_auto_next,@(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e9+rest),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if(![result[@"ok"] boolValue]){
             MLOG("[write-domain-auto] fallback %.16s attempt=%d reason=%s (background, %.0f ms)",sh->key,[e[2] intValue],[result[@"error"] description].UTF8String?:"invalid result",ms);continue;
         }
@@ -60,8 +65,7 @@ static NSDictionary *raw_write_auto_prove(NvShader *sh,int stage,const uint64_t 
     /* One analysis in flight per shader: a uniform word outside the guards (a frame counter) makes every frame a new
        input identity, and until the first result is collected each of them would queue the same proof again and use
        up the 16 attempts (2026-11-10: 12 analyses for 2 distinct guard sets). The identity is not marked attempted.
-       A new place moves the buffers, so new proofs stay possible: 16 at once, then each waits 20 times as long as the
-       one before it took. */
+       A new place moves the buffers, so new proofs stay possible: 16 at once, then with a rest after each. */
     double now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e9;
     if(!prove||(sh->raw_write_auto_attempts>=16&&now<[objc_getAssociatedObject(sh,&g_raw_write_auto_next) doubleValue])||sh->raw_write_auto_pending)return nil;
     NSMutableArray *inputs=[NSMutableArray array];CC_SHA256_CTX digest;CC_SHA256_Init(&digest);

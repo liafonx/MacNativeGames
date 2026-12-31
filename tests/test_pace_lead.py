@@ -81,6 +81,20 @@ class FinishWaitsForTheGpu(unittest.TestCase):
             self.assertEqual(subprocess.run([str(exe)], timeout=30).returncode, 0)
 
 
+READS_PROBE = r'''
+#include <stdint.h>
+%s
+int main(void) {
+    g_present_reads[1] = 7;                      /* picture 7 is on its way to the display; 8 has ended before it */
+    if (!present_copy_runs(7)) return 1;
+    if (!present_copy_runs(8)) return 2;         /* everything up to 8 */
+    if (present_copy_runs(6)) return 3;
+    g_present_reads[1] = 0;
+    return present_copy_runs(8) ? 4 : 0;
+}
+'''
+
+
 class CopyIntoTheDrawable(unittest.TestCase):
     """The last copy of a picture runs on a Metal queue of its own: it waits for its picture, not for the game's next frame."""
     def test_what_the_copy_waits_for(self):
@@ -104,8 +118,28 @@ class CopyIntoTheDrawable(unittest.TestCase):
         queued = mtl.index('for (int i = 0; i < 2; i++) it->after[i] = g_aq.last[i];')
         self.assertLess(mtl.rindex('mtl_sub_commit();', 0, queued), queued)
         self.assertLess(mtl.index('if (g_present_q4 && t && ring < 0) present_reads(tex_mtl(t));'), queued)
-        # no picture counts as done while a copy on the other queue still reads the one before it
-        self.assertRegex(mtl, r'if \(!g_present_q4 \|\| !g_pq_inflight\)[^\n]*\n#endif\n    if \(ticket > 1 && g_pq_done < ticket - 1\) g_pq_done = ticket - 1;')
+        # a newer picture on the game's queue (one with a screenshot) can end first: the image stays with the copy that reads it
+        reads = mtl[mtl.index('static uint64_t g_present_reads[3];'):]
+        with tempfile.TemporaryDirectory() as tmp:
+            src, exe = Path(tmp) / 'reads.c', Path(tmp) / 'reads'
+            src.write_text(READS_PROBE % reads[:reads.index('#else')])
+            subprocess.run(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', str(src), '-o', str(exe)], check=True)
+            self.assertEqual(subprocess.run([str(exe)]).returncode, 0)
+        self.assertIn('while ((g_pq_done < tk || present_copy_runs(tk)) && !atomic_load(&g_present_discard)) {', mtl)
+        now = mtl[mtl.index('static int present_now(const tex_t *t, double period'):]
+        now = now[:now.index('\n}\n')]
+        steps = [now.index(x) for x in ('g_present_reads[alloc_i] = 0;', 'g_present_reads[alloc_i] = q != g_q4 && ring < 0 ? ticket : 0;', 'q4_commit_on(q, cb, o);')]
+        self.assertEqual(steps, sorted(steps))
+
+    def test_a_picture_is_shown_again_over_the_queue_of_its_first_copy(self):
+        mtl = (NVN / 'nvn_mtl.m').read_text()
+        now = mtl[mtl.index('static int present_now(const tex_t *t, double period'):]
+        self.assertIn('present_queue_waits(q, ring);\n#endif\n    if (interp < 0) g_pring_last_q = q;\n', now[:now.index('\n}\n')])
+        again = mtl[mtl.index('static void present_again('):]
+        again = again[:again.index('\n}\n')]
+        self.assertIn('id<MTL4CommandQueue> q = g_pring_last_q;', again)
+        self.assertNotIn('q = present_queue()', again)
+        self.assertIn('g_pring_last = ring; g_pring_last_q = nil;', mtl, 'a picture that never went up is not shown again')
 
     def test_what_the_copy_reads_is_resident(self):
         mtl = (NVN / 'nvn_mtl.m').read_text()

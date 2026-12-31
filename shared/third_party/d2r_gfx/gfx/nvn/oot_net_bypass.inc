@@ -198,13 +198,18 @@ static int netbp_movie(NvShader *cs) {
 }
 extern int runtime_oot_smaller_3d(int i, unsigned *w, unsigned *h);   // game_patches_ns2.c
 /* While the 3D has the canvas's size: the scalers of the smaller sizes it can take, one after the other in the background.
-   The first frame at a size without one waits for it, and beside a busy game that takes up to 0.15 s. */
+   The first frame at a size without one would wait for it, up to 0.15 s beside a busy game, so the 3D keeps the canvas's
+   size until all are there (game_patches_ns2.c dm_drs_gpu_note). */
+static _Atomic int g_nb_sizes_wait;
 static void netbp_scalers_ahead(id<MTLTexture> t, id<MTLTexture> o) {
     static NSUInteger w, h; static int next;
     if (w != o.width || h != o.height) { w = o.width; h = o.height; next = 0; }
     unsigned iw, ih;
-    if (!g_nb_own && netbp_on() && runtime_oot_smaller_3d(next, &iw, &ih) && mfxup_build_ahead(MFXUP_DOCKED, t, iw, ih, o, MFXUP_PERCEPTUAL)) next++;
+    const int more = !g_nb_own && netbp_on() && runtime_oot_smaller_3d(next, &iw, &ih);
+    if (more && mfxup_build_ahead(MFXUP_DOCKED, t, iw, ih, o, MFXUP_PERCEPTUAL)) next++;
+    atomic_store(&g_nb_sizes_wait, more);
 }
+int netbp_sizes_ready(void) { return !(netbp_on() && netbp_copy_on() && atomic_load(&g_nb_sizes_wait)); }
 static int netbp_dispatch(NvShader *cs) {
     netbp_note_ui(cs);
     { int mv = netbp_movie(cs); if (mv >= 0) return mv; }

@@ -495,6 +495,8 @@ void dm_drs_gpu_note(double gpu_ms) {   /* hle_nvn.c, every present, on the pres
     if (!atomic_load(&oot_drs_on) || !oot_scale_cell || atomic_load(&oot_flip_busy)) return;
     int least = atomic_exchange(&oot_drs_again, 0);
     if (least) oot_drs_begin(&d, least);
+    extern int netbp_sizes_ready(void);   /* oot_net_bypass.inc: the MetalFX scalers of the smaller sizes are there */
+    if (d.size == OOT_DRS_FULL && !netbp_sizes_ready()) return;
     int size = oot_drs_frame(&d, gpu_ms, oot_drs_target_ms());
     if (!size) return;
     pthread_mutex_lock(&oot_drs_mu);
