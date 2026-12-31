@@ -454,8 +454,9 @@ static void qo_texrel_sweep(void) {
    whole frame here: while Link leaves a place the game ends 10 to 20 pools in a frame, and its frames took 45 to 50 ms.
    At once now: the pages are writable (nvn_dirty.c expects that from any thread) and nothing finds the pool any more, as
    the game may give the memory back or use it for something else. What Metal holds for it goes once the submissions made
-   before have been replayed, as a finalized texture's does (qo_texrel). A new pool over the memory waits for that
-   (qo_poolend_settle). TOTK_POOL_END_QUEUED=0: every end takes the section, as before. */
+   before have been replayed, as a finalized texture's does (qo_texrel), or when a new pool comes over the memory
+   (qo_poolend_settle). This game never has two pools over the same memory, where a rendering noted for this one could still
+   land in the other (mtl_pool_add would log it). TOTK_POOL_END_QUEUED=0: every end takes the section, as before. */
 typedef struct { uint64_t after; mtl_pool_gone pool; } qo_poolend;
 static qo_poolend *g_qo_poolend; static size_t g_qo_cpoolend; static _Atomic size_t g_qo_npoolend;
 static int qo_poolend_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("TOTK_POOL_END_QUEUED"); on = !(e && !strcmp(e, "0")); } return on; }
@@ -475,20 +476,17 @@ static void qo_poolend_run(uintptr_t lo, uintptr_t hi) {
     }
 }
 static void qo_pool_end(const uint8_t *mem) {
-    mtl_pool_gone p; int later = 0; const int wait = !qo_replay_async() || !qo_poolend_on();
-    if (wait) replay_enter();
+    if (!qo_replay_async() || !qo_poolend_on()) { replay_enter(); nvn_dirty_remove_range(mem); mtl_pool_del(mem); replay_leave(); return; }
+    mtl_pool_gone p; int later = 0;
     nvn_dirty_remove_range(mem);
-    const int had = mtl_pool_unpublish(mem, &p);
-    if (had && !wait) {
-        pthread_mutex_lock(&g_qo_mu);
-        if (qo_replayed_locked() < g_qo_seq) {
-            if (g_qo_npoolend == g_qo_cpoolend) { g_qo_cpoolend = g_qo_cpoolend ? 2 * g_qo_cpoolend : 64; g_qo_poolend = realloc(g_qo_poolend, sizeof *g_qo_poolend * g_qo_cpoolend); if (!g_qo_poolend) die("queued pool ends"); }
-            g_qo_poolend[g_qo_npoolend++] = (qo_poolend){g_qo_seq, p}; later = 1;
-        }
-        pthread_mutex_unlock(&g_qo_mu);
+    if (!mtl_pool_unpublish(mem, &p)) return;
+    pthread_mutex_lock(&g_qo_mu);
+    if (qo_replayed_locked() < g_qo_seq) {
+        if (g_qo_npoolend == g_qo_cpoolend) { g_qo_cpoolend = g_qo_cpoolend ? 2 * g_qo_cpoolend : 64; g_qo_poolend = realloc(g_qo_poolend, sizeof *g_qo_poolend * g_qo_cpoolend); if (!g_qo_poolend) die("queued pool ends"); }
+        g_qo_poolend[g_qo_npoolend++] = (qo_poolend){g_qo_seq, p}; later = 1;
     }
-    if (had && !later) { replay_enter(); mtl_pool_drop(&p); replay_leave(); }
-    if (wait) replay_leave();
+    pthread_mutex_unlock(&g_qo_mu);
+    if (!later) { replay_enter(); mtl_pool_drop(&p); replay_leave(); }
 }
 static void qo_poolend_settle(const uint8_t *mem, size_t size) {
     const uintptr_t lo = (uintptr_t)mem, hi = lo + size;
