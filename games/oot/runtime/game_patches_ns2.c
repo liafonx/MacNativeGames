@@ -501,8 +501,21 @@ void dm_drs_gpu_note(double gpu_ms) {   /* hle_nvn.c, every present, on the pres
     if (atomic_load(&oot_drs_on)) { atomic_store(&oot_drs_percent, 100 * size / OOT_DRS_FULL); oot_scale_store((float)size / OOT_DRS_FULL); }
     pthread_mutex_unlock(&oot_drs_mu);
 }
-static void oot_drs_start(void) {   /* after runtime_oot_scale_set, which turns it off */
+static int oot_drs_floor(void) {   /* the smallest size, in steps */
     static int least; if (!least) least = ((int)oot_drs_env("OOT_DRS_MIN", 80, 100, 80) * OOT_DRS_FULL + 99) / 100;
+    return least;
+}
+/* The i-th size of the 3D below the canvas's (0: the next smaller one); 0 when there is none, or the 3D does not follow the
+   GPU time. oot_net_bypass.inc builds their MetalFX scalers before they are needed. */
+int runtime_oot_smaller_3d(int i, unsigned *w, unsigned *h);
+int runtime_oot_smaller_3d(int i, unsigned *w, unsigned *h) {
+    unsigned cw = atomic_load(&oot_drs_w), ch = atomic_load(&oot_drs_h); int size = OOT_DRS_FULL - 1 - i;
+    if (!atomic_load(&oot_drs_on) || !cw || i < 0 || size < oot_drs_floor()) return 0;
+    *w = oot_drs_pixels(cw, size); *h = oot_drs_pixels(ch, size);
+    return 1;
+}
+static void oot_drs_start(void) {   /* after runtime_oot_scale_set, which turns it off */
+    const int least = oot_drs_floor();
     fprintf(stderr, "[oot] the 3D has %d%s %% of the canvas's size\n", 100 * least / OOT_DRS_FULL, least < OOT_DRS_FULL ? " to 100" : "");
     if (least >= OOT_DRS_FULL) return;
     atomic_store(&oot_drs_percent, 100); atomic_store(&oot_drs_again, least); atomic_store(&oot_drs_on, 1);

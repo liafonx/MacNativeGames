@@ -15,7 +15,7 @@
 static id<MTLDevice> dev;
 static id<MTLTexture> texture(NSUInteger w, NSUInteger h) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
-    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget; d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite; d.storageMode = MTLStorageModePrivate;
     id<MTLTexture> t = [dev newTextureWithDescriptor:d]; assert(t); return t;
 }
 static void pause_ms(int ms) { struct timespec t = {0, ms * 1000000L}; nanosleep(&t, NULL); }
@@ -24,6 +24,13 @@ static void make_current(id<MTLTexture> src) {
     for (int i = 0; i < 2000; i++) { if (mfxup_prepare(MFXUP_OUTPUT, src, nil, 256, 256, 0)) return; pause_ms(2); }
     assert(!"a scaler was never built");
 }
+
+#if defined(GAME_OOT)
+static void make_current_into(id<MTLTexture> src, id<MTLTexture> dst) {
+    for (int i = 0; i < 2000; i++) { if (mfxup_prepare(MFXUP_DOCKED, src, dst, 0, 0, 0)) return; pause_ms(2); }
+    assert(!"a scaler was never built");
+}
+#endif
 
 int main(void) {
     @autoreleasepool {
@@ -45,6 +52,23 @@ int main(void) {
         /* Both are built once and then kept: only the presents before their builds finish fall back. */
         assert(ready[0] >= 90 && ready[1] >= 90);
         printf("pass: two configurations in turn are kept\n");
+#if defined(GAME_OOT)
+        /* Ocarina of Time builds the scalers of its smaller 3D sizes ahead: the size in use stays, and a change finds its scaler. */
+        id<MTLTexture> canvas = texture(320, 180), full = texture(320, 180);
+        static const NSUInteger smaller[4][2] = {{305, 172}, {291, 164}, {273, 154}, {256, 144}};
+        make_current_into(full, canvas);
+        const uint64_t switches = mfxup_switches(MFXUP_DOCKED);
+        for (int k = 0; k < 4; k++) {
+            int done = 0;
+            for (int i = 0; i < 2000 && !(done = mfxup_build_ahead(MFXUP_DOCKED, full, smaller[k][0], smaller[k][1], canvas, 0)); i++) pause_ms(2);
+            assert(done);
+        }
+        assert(mfxup_switches(MFXUP_DOCKED) == switches && mfxup_prepare(MFXUP_DOCKED, full, canvas, 0, 0, 0));
+        assert(mfxup_switches(MFXUP_DOCKED) == switches);   /* the scaler in use was never put aside */
+        for (int k = 3; k >= 0; k--) assert(mfxup_prepare(MFXUP_DOCKED, texture(smaller[k][0], smaller[k][1]), canvas, 0, 0, 0));
+        assert(mfxup_prepare(MFXUP_DOCKED, full, canvas, 0, 0, 0));   /* and the cache holds all five */
+        printf("pass: the scalers of the smaller sizes are there before their first frame\n");
+#endif
     }
     return 0;
 }

@@ -196,6 +196,15 @@ static int netbp_movie(NvShader *cs) {
     if (r == MV_NONE) return -1;
     return r == MV_UPSCALE ? netbp_movie_upscale(cs, m, img_slot, f) : r;
 }
+extern int runtime_oot_smaller_3d(int i, unsigned *w, unsigned *h);   // game_patches_ns2.c
+/* While the 3D has the canvas's size: the scalers of the smaller sizes it can take, one after the other in the background.
+   The first frame at a size without one waits for it, and beside a busy game that takes up to 0.15 s. */
+static void netbp_scalers_ahead(id<MTLTexture> t, id<MTLTexture> o) {
+    static NSUInteger w, h; static int next;
+    if (w != o.width || h != o.height) { w = o.width; h = o.height; next = 0; }
+    unsigned iw, ih;
+    if (!g_nb_own && netbp_on() && runtime_oot_smaller_3d(next, &iw, &ih) && mfxup_build_ahead(MFXUP_DOCKED, t, iw, ih, o, MFXUP_PERCEPTUAL)) next++;
+}
 static int netbp_dispatch(NvShader *cs) {
     netbp_note_ui(cs);
     { int mv = netbp_movie(cs); if (mv >= 0) return mv; }
@@ -229,6 +238,7 @@ static int netbp_dispatch(NvShader *cs) {
         rp_end();
         enc_b_copy_texture(blit(), t, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(cw, ch, 1), o, 0, 0, MTLOriginMake(0, 0, 0));
         if (++g_nb_copied == 1 || g_nb_copied % 300 == 0) MLOG("[net-bypass] copied %llu frames 1:1 (%lux%lu)", (unsigned long long)g_nb_copied, (unsigned long)cw, (unsigned long)ch);
+        netbp_scalers_ahead(t, o);
         return 1;
     }
     { static uint64_t seen; if (!seen++ || (!bad && seen % 1800 == 0)) MLOG("[net-bypass] network %.16s: T %lux%lu fmt %lu region %lux%lu -> O %lux%lu fmt %lu usage %#lx%s%s", cs->key,

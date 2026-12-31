@@ -95,6 +95,12 @@ int main(void) {
         CHECK(ok == (t[i].fw != 0) && w == t[i].fw && h == t[i].fh, "%ux%u: %d, %ux%u", t[i].w, t[i].h, ok, w, h);
     }
 
+    /* the picture's size at every step below the canvas, as the game made it in a run at 3456x1944 */
+    static const unsigned made[][3] = {{19, 3292, 1852}, {18, 3142, 1768}, {17, 2942, 1655}, {16, 2765, 1556}};
+    for (unsigned i = 0; i < sizeof made / sizeof *made; i++)
+        CHECK(oot_drs_pixels(3456, (int)made[i][0]) == made[i][1] && oot_drs_pixels(1944, (int)made[i][0]) == made[i][2], "a size differs from the game's");
+    CHECK(oot_drs_pixels(3456, OOT_DRS_FULL) == 3456, "the canvas's own size");
+
     if (fails) return 1;
     puts("test_oot_drs: ok");
     return 0;

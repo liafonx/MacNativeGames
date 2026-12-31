@@ -13,14 +13,14 @@ GFX = ROOT / 'games/totk/third_party/d2r_gfx/gfx/nvn'
 
 @unittest.skipUnless(sys.platform == 'darwin', 'MetalFX runs on macOS')
 class MetalFXScalerCache(unittest.TestCase):
-    def test_two_configurations_in_turn_are_kept(self):
+    def probe(self, *flags):
         compiler = shutil.which('clang')
         if not compiler:
             self.skipTest('clang is required')
         with tempfile.TemporaryDirectory() as directory:
             executable = Path(directory) / 'mfx-up-cache'
             build = subprocess.run(
-                [compiler, '-fobjc-arc', '-Wall', '-Wextra', '-Werror', '-I' + str(GFX),
+                [compiler, '-fobjc-arc', '-Wall', '-Wextra', '-Werror', *flags, '-I' + str(GFX),
                  str(ROOT / 'tests/mfx_up_cache_probe.m'), str(GFX / 'totk_mfx_up.m'),
                  '-framework', 'Foundation', '-framework', 'Metal', '-framework', 'MetalFX', '-o', str(executable)],
                 capture_output=True, text=True, timeout=120)
@@ -29,7 +29,13 @@ class MetalFXScalerCache(unittest.TestCase):
             if run.returncode == 77:
                 self.skipTest('no Metal 4 MetalFX scaler on this Mac (virtual GPU)')
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-            self.assertIn('pass: two configurations in turn are kept', run.stdout)
+            return run.stdout
+
+    def test_two_configurations_in_turn_are_kept(self):
+        self.assertIn('pass: two configurations in turn are kept', self.probe())
+
+    def test_ocarina_of_time_has_the_scalers_of_its_smaller_sizes_ahead(self):
+        self.assertIn('pass: the scalers of the smaller sizes are there before their first frame', self.probe('-DGAME_OOT=1'))
 
 
 if __name__ == '__main__':

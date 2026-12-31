@@ -1082,6 +1082,25 @@ id<MTLTexture> mfxup_encode(id<MTL4CommandBuffer> cb, id<MTLTexture> src, NSUInt
     return src ? mfxup_encode_ex(MFXUP_SCENE, cb, src, src.width, src.height, nil, out_w, out_h, MTLFXSpatialScalerColorProcessingModeHDR) : nil;
 }
 
+#if defined(GAME_OOT)
+int mfxup_build_ahead(int ci, id<MTLTexture> src, NSUInteger in_w, NSUInteger in_h, id<MTLTexture> dst, int mode) {
+    if (ci < 0 || ci >= MFXUP_NCTX || !src || !dst) return 1;
+    ctx_t *c = &g_c[ci];
+    cfg_t want = {in_w, in_h, dst.width, dst.height, src.pixelFormat, dst.pixelFormat, mode, 0};
+    if (g_unavailable) return 1;
+    if (!shared_objects(src.device)) { g_unavailable = 1; return 1; }
+    if (!c->fence) c->fence = [g_dev newFence];
+    const int mine = !atomic_exchange(&c->building, 1);   // no build under way: what the last one left is taken below
+    adopt(c);
+    int done = is_bad(c, &want);
+    for (int i = 0; i < c->ncache; i++) if (cfg_eq(&c->cache[i].cfg, &want)) done = 1;
+    if (!mine) return done;
+    if (done) { atomic_store(&c->building, 0); return 1; }
+    NSUInteger su = src.usage, du = dst.usage; int ml = dst.storageMode == MTLStorageModeMemoryless;
+    dispatch_async(g_build_q, ^{ build(ci, want, su, du, ml); });
+    return 0;
+}
+#endif
 uint64_t mfxup_switches(int ci) { return ci >= 0 && ci < MFXUP_NCTX ? g_c[ci].switches : 0; }
 void mfxup_stats(int ci, char *out, size_t n) {
     if (ci < 0 || ci >= MFXUP_NCTX) { snprintf(out, n, "?"); return; }
