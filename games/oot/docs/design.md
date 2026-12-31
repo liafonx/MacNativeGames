@@ -17,11 +17,12 @@ runs.
 | Second queue | `N/oot_async_queue.h`, `N/oot_async_queue.inc` | `OOT_ASYNC_QUEUE=0`, `flag async_queue 0` | The game's compute queue runs beside the drawing while a frame needs more than 90 % of its time; this comes before a smaller 3D size. When the driver, short of memory, fetches its shader stacks again between the command buffers, all work runs on one queue for 3 minutes or longer (`aq_watch_frame`). The 3D size follows neither kind of frame (`aq_holds_size`). |
 | Early end of the frame wait | `N/oot_frame_wait.inc`, `N/nvn_dirty.c` | `OOT_FRAME_WAIT=0`, `flag frame_wait 0` | The game prepares the next frame while the GPU ends the last submission. |
 | Occlusion in time | `N/nvn_mtl.m` | `OOT_OCCL_NOW=0`, `flag occl_now 0` | The depth pre-pass hides an object in the same frame. |
-| Proved write ranges | `N/nvn_raw_write_auto.inc`, `tools/totk_xlate/RawWriteProof.cs` | `OOT_RAW_WRITE_AUTO=0`, `flag raw_write_auto 0` | A compute shader with a proved write range needs no wait and no full invalidation. |
+| Proved write ranges | `N/nvn_raw_write_auto.inc`, `tools/totk_xlate/RawWriteProof.cs` | `OOT_RAW_WRITE_AUTO=0`, `flag raw_write_auto 0` | A compute shader with a proved write range needs no wait and no full invalidation. A proof holds for ranges of uniform words and for every smaller dispatch. The game uses two sets of buffers in turn, so the search goes on to the proof whose exact bytes fit. |
 | Direct upload | `N/nvn_mtl.m` (`up_direct`, `up_job`) | `OOT_DIRECT_UPLOAD=0` | Four threads write new textures into shared storage while the frame is encoded. No upload batch cuts the frame. |
 | Pipelines made ahead | `p` rows of `assets/shader_list.tsv`, `N/nvn_warm_resident.h` | an app without `build/pso_play.tsv` | The start makes the pipelines that most places draw, so a new place makes few in play. |
 | Memory | `N/nvn_pool_parts.inc`, `runtime/oot_texture_heap.h` | `OOT_POOL_PARTS=0`, `OOT_TEXTURE_HEAP=0` | Only the used parts of a large pool stay in GPU memory. The game compacts its texture heap only when the largest hole is small. |
-| 3D size by GPU time | `runtime/oot_drs.h`, `N/oot_full_target.h` | `OOT_DRS_MIN=100`, `flag oot_scale 10000` | The 3D goes from 100 to 80 percent per axis in steps of 5 while a frame does not fit. Menus and the picture keep their size. |
+| 3D size by GPU time | `runtime/oot_drs.h`, `N/oot_full_target.h` | `OOT_DRS_MIN=100`, `flag oot_scale 10000` | The 3D goes from 100 to 80 percent per axis in steps of 5 while a frame does not fit. Menus and the picture keep their size. Each size has a MetalFX scaler of its own (`mfxup_build_ahead`): the 3D keeps 100 percent until all are built. |
+| Queue for the copy to the screen | `N/nvn_mtl.m` (`PRESENT_QUEUE`) | `TOTK_PRESENT_QUEUE=0` | macOS Game Mode asks for a picture 25 ms before it goes up, and the copy must end 17 ms before. On a Metal queue of its own the copy does not wait behind the next frame's work. |
 
 ## Rules that a change must keep
 
@@ -37,6 +38,10 @@ runs.
 - Frame wait: memory that the last submission still reads is marked page by page, so a CPU write waits. A submission that the
   code does not fully understand keeps the whole wait.
 - 3D size: a target is as large in the game's memory as at 100 percent, so a new size moves no other texture.
+- Write ranges: a proof may be too wide, never too narrow. After a change in `RawWriteProof.cs` run `tests/raw_write_proof.py`, then a route
+  with `OOT_RAW_WRITE_DOMAIN_CHECK=1`: the GPU checks each write against the proof in use.
+- Copy to the screen: a frame lock leaves no ring of pictures, so the copy reads the game's window image. The game gets that image back only when
+  the copy has ended. Game Mode (`LSSupportsGameMode` in `build.py`) stays on only together with the copy's own queue.
 - Libraries: a change in `shader_opt/` rewrites all texts at the next build. The pipeline archive takes a pipeline only with
   the library it was made from.
 
