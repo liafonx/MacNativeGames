@@ -11,7 +11,12 @@ static int raw_write_auto_on(void) {
 static os_unfair_lock g_raw_write_auto_lock=OS_UNFAIR_LOCK_INIT;static NSMutableArray *g_raw_write_auto_done;static _Atomic int g_raw_write_auto_ready;
 static dispatch_queue_t raw_write_auto_queue(void) {
     static dispatch_queue_t q;static dispatch_once_t once;
-    dispatch_once(&once,^{q=dispatch_queue_create("oot.raw-write-proof",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_UTILITY,0));});
+#ifdef GAME_OOT
+    const qos_class_t qos=QOS_CLASS_USER_INITIATED;   // 20-30 ms a proof, and every frame until then drops its copies
+#else
+    const qos_class_t qos=QOS_CLASS_UTILITY;
+#endif
+    dispatch_once(&once,^{q=dispatch_queue_create("oot.raw-write-proof",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,qos,0));});
     return q;
 }
 /* On the thread that replays dispatches: take the analyses the background queue finished. A proved result joins its
@@ -21,6 +26,7 @@ static void raw_write_auto_collect(void) {
     os_unfair_lock_lock(&g_raw_write_auto_lock);NSArray *done=g_raw_write_auto_done;g_raw_write_auto_done=nil;os_unfair_lock_unlock(&g_raw_write_auto_lock);
     for(NSArray *e in done){
         NvShader *sh=e[0];NSDictionary *result=e[1]==(id)NSNull.null?nil:e[1];sh->raw_write_auto_pending=0;double ms=[e[3] unsignedLongLongValue]*41.6667/1e6;
+        objc_setAssociatedObject(sh,&g_raw_write_auto_next,@(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e9+ms/50),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if(![result[@"ok"] boolValue]){
             MLOG("[write-domain-auto] fallback %.16s attempt=%d reason=%s (background, %.0f ms)",sh->key,[e[2] intValue],[result[@"error"] description].UTF8String?:"invalid result",ms);continue;
         }
@@ -54,7 +60,8 @@ static NSDictionary *raw_write_auto_prove(NvShader *sh,int stage,const uint64_t 
     /* One analysis in flight per shader: a uniform word outside the guards (a frame counter) makes every frame a new
        input identity, and until the first result is collected each of them would queue the same proof again and use
        up the 16 attempts (2026-11-10: 12 analyses for 2 distinct guard sets). The identity is not marked attempted.
-       A new place moves the buffers, so new proofs stay possible: 16 at once, then one every 5 s. */
+       A new place moves the buffers, so new proofs stay possible: 16 at once, then each waits 20 times as long as the
+       one before it took. */
     double now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e9;
     if(!prove||(sh->raw_write_auto_attempts>=16&&now<[objc_getAssociatedObject(sh,&g_raw_write_auto_next) doubleValue])||sh->raw_write_auto_pending)return nil;
     NSMutableArray *inputs=[NSMutableArray array];CC_SHA256_CTX digest;CC_SHA256_Init(&digest);
@@ -77,12 +84,12 @@ static NSDictionary *raw_write_auto_prove(NvShader *sh,int stage,const uint64_t 
     }
     unsigned char hash[32];CC_SHA256_Final(hash,&digest);NSData *identity=[NSData dataWithBytes:hash length:32];
     if([sh->raw_write_attempted containsObject:identity])return nil;
-    if(!sh->raw_write_attempted)sh->raw_write_attempted=[NSMutableSet set];[sh->raw_write_attempted addObject:identity];sh->raw_write_auto_attempts++;objc_setAssociatedObject(sh,&g_raw_write_auto_next,@(now+5),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if(!sh->raw_write_attempted)sh->raw_write_attempted=[NSMutableSet set];[sh->raw_write_attempted addObject:identity];sh->raw_write_auto_attempts++;
     NSDictionary *request=@{@"abi":@1,@"spirv":cap[@"spirv"],@"grid":@[@(grid[0]),@(grid[1]),@(grid[2])],
         @"local":@[@(sh->rf.tg[0]),@(sh->rf.tg[1]),@(sh->rf.tg[2])],@"simd_width":@32,@"bindings":inputs};
-    /* The analysis takes 0.2-0.3 s (2026-11-10: 256-308 ms per proof in the game log, one long frame each when it ran
-       here). It runs on a serial background queue; this dispatch falls back, and raw_write_auto_collect() adds the
-       result on a later dispatch, where raw_write_domain_match accepts it against the bindings of that dispatch. */
+    /* The analysis takes 20-200 ms, one long frame each when it ran here. It runs on a serial background queue; this
+       dispatch falls back, and raw_write_auto_collect() adds the result on a later dispatch, where
+       raw_write_domain_match accepts it against the bindings of that dispatch. */
     int attempt=sh->raw_write_auto_attempts;sh->raw_write_auto_pending=1;
     dispatch_async(raw_write_auto_queue(),^{
         uint64_t t=mach_absolute_time();NSDictionary *result=nil;
