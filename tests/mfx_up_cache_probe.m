@@ -67,6 +67,14 @@ int main(void) {
         assert(mfxup_switches(MFXUP_DOCKED) == switches);   /* the scaler in use was never put aside */
         for (int k = 3; k >= 0; k--) assert(mfxup_prepare(MFXUP_DOCKED, texture(smaller[k][0], smaller[k][1]), canvas, 0, 0, 0));
         assert(mfxup_prepare(MFXUP_DOCKED, full, canvas, 0, 0, 0));   /* and the cache holds all five */
+        /* Three other resolutions push some of them out: a second round over the sizes brings them back. */
+        for (int i = 0; i < 3; i++) make_current_into(texture(160 + 16 * (NSUInteger)i, 90 + 9 * (NSUInteger)i), canvas);
+        for (int k = 0; k < 4; k++) {
+            int done = 0;
+            for (int i = 0; i < 2000 && !(done = mfxup_build_ahead(MFXUP_DOCKED, full, smaller[k][0], smaller[k][1], canvas, 0)); i++) pause_ms(2);
+            assert(done);
+        }
+        for (int k = 0; k < 4; k++) assert(mfxup_prepare(MFXUP_DOCKED, texture(smaller[k][0], smaller[k][1]), canvas, 0, 0, 0));
         printf("pass: the scalers of the smaller sizes are there before their first frame\n");
 #endif
     }

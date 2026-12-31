@@ -258,8 +258,14 @@ static uint64_t g_link_tick_ns, g_link_tick_n;
 static uint64_t g_link_dropped;
 #ifdef GAME_OOT
 static uint64_t g_present_reads[3];   // g_pq_mu: the ticket whose window image this slot's copy on g_present_q4 reads; 0: none
-/* The two queues end in any order (a picture with a screenshot goes over the game's), so g_pq_done does not tell for them. */
-static int present_copy_runs(uint64_t tk) { for (int i = 0; i < 3; i++) if (g_present_reads[i] && g_present_reads[i] <= tk) return 1; return 0; }
+static uint64_t g_present_taken;      // g_pq_mu: the ticket whose copy the display link is making and has not handed over yet; 0: none
+/* The two queues end in any order (a picture with a screenshot goes over the game's), and mtl_present_wait counts every ticket
+   as done when the display stands still: g_pq_done does not tell for these. */
+static int present_copy_runs(uint64_t tk) {
+    if (g_present_taken && g_present_taken <= tk) return 1;
+    for (int i = 0; i < 3; i++) if (g_present_reads[i] && g_present_reads[i] <= tk) return 1;
+    return 0;
+}
 #else
 static int present_copy_runs(uint64_t tk) { (void)tk; return 0; }
 #endif
@@ -27110,7 +27116,6 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     if (!grab && !grab_game && (ring >= 0 ? src == g_pring[ring] : t_pn_after && interp < 0 && !hdrFrame)) q = present_queue();
     t_present_plain = q != g_q4; if (t_present_plain) present_queue_waits(q, ring);
 #endif
-    if (interp < 0) g_pring_last_q = q;
     [q waitForDrawable:dr];
     id<MTL4CommandBuffer> cb = g_present_cb[alloc_i];
     [cb beginCommandBufferWithAllocator:g_present_alloc4[alloc_i]];
@@ -27372,6 +27377,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
 #endif
     pthread_mutex_unlock(&g_pq_mu);
     q4_commit_on(q, cb, o);
+    if (interp < 0) g_pring_last_q = q;
     if (target_ts > 0) {
         static double leads[300], e2e[300];   // e2e：游戏入队 → 系统预定上屏（含在队列里等节拍回调的时间），输入延迟里我们这一侧能读到的全程 | e2e: game enqueue -> system-scheduled present (including the time waiting in the queue for the display-link callback), the full span of input latency that our side can read
         static uint64_t lead_n, e2e_n;
@@ -27601,6 +27607,9 @@ static void late_take(CAMetalDisplayLinkUpdate *update) {
 #ifdef PACE_LEAD
     if (interp < 0) g_link_took = g_link_tick_n;
 #endif
+#ifdef GAME_OOT
+    if (interp < 0) g_present_taken = ticket;
+#endif
     int ring = interp < 0 ? it.ring : -1;
     g_pring_last = ring; g_pring_last_q = nil; g_pring_last_tk = ticket; g_pring_last_period = it.period; g_repeat_run = 0; memcpy(g_pring_last_crop, it.crop, sizeof it.crop);
     if (ring >= 0) g_pring_busy[ring]++;   // in the section that moves the queue past its ticket: never free in between (a present of another size replaces the slot's texture)
@@ -27617,6 +27626,9 @@ static void late_take(CAMetalDisplayLinkUpdate *update) {
     t_pn_ring = -1;
 #ifdef PRESENT_QUEUE
     t_pn_after = NULL;
+#endif
+#ifdef GAME_OOT
+    pthread_mutex_lock(&g_pq_mu); g_present_taken = 0; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
 #endif
     if (ring >= 0 && !submitted) { pthread_mutex_lock(&g_pq_mu); g_pring_busy[ring]--; pthread_mutex_unlock(&g_pq_mu); }
     if (!submitted && interp < 0) {

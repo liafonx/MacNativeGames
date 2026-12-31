@@ -1093,7 +1093,7 @@ int mfxup_build_ahead(int ci, id<MTLTexture> src, NSUInteger in_w, NSUInteger in
     const int mine = !atomic_exchange(&c->building, 1);   // no build under way: what the last one left is taken below
     adopt(c);
     int done = is_bad(c, &want);
-    for (int i = 0; i < c->ncache; i++) if (cfg_eq(&c->cache[i].cfg, &want)) done = 1;
+    for (int i = 0; i < c->ncache; i++) if (cfg_eq(&c->cache[i].cfg, &want)) { c->cache[i].adopted = ++c->tick; done = 1; }   // the next one built must not take its place
     if (!mine) return done;
     if (done) { atomic_store(&c->building, 0); return 1; }
     NSUInteger su = src.usage, du = dst.usage; int ml = dst.storageMode == MTLStorageModeMemoryless;

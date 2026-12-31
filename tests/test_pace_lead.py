@@ -90,7 +90,9 @@ int main(void) {
     if (!present_copy_runs(8)) return 2;         /* everything up to 8 */
     if (present_copy_runs(6)) return 3;
     g_present_reads[1] = 0;
-    return present_copy_runs(8) ? 4 : 0;
+    if (present_copy_runs(8)) return 4;
+    g_present_taken = 9;                         /* the display link has picture 9 and makes its copy */
+    return !present_copy_runs(9) ? 5 : present_copy_runs(8) ? 6 : 0;
 }
 '''
 
@@ -130,11 +132,16 @@ class CopyIntoTheDrawable(unittest.TestCase):
         now = now[:now.index('\n}\n')]
         steps = [now.index(x) for x in ('g_present_reads[alloc_i] = 0;', 'g_present_reads[alloc_i] = q != g_q4 && ring < 0 ? ticket : 0;', 'q4_commit_on(q, cb, o);')]
         self.assertEqual(steps, sorted(steps))
+        # a wait can end while the display link still makes the copy (QueueFinish with a display that stands still)
+        link = mtl[mtl.index('- (void)metalDisplayLink:'):]
+        link = link[:link.index('\n}\n@end')]
+        steps = [link.index(x) for x in ('if (interp < 0) g_present_taken = ticket;', 'submitted = present_now(', 'g_present_taken = 0; pthread_cond_broadcast(&g_pq_cv);')]
+        self.assertEqual(steps, sorted(steps))
 
     def test_a_picture_is_shown_again_over_the_queue_of_its_first_copy(self):
         mtl = (NVN / 'nvn_mtl.m').read_text()
         now = mtl[mtl.index('static int present_now(const tex_t *t, double period'):]
-        self.assertIn('present_queue_waits(q, ring);\n#endif\n    if (interp < 0) g_pring_last_q = q;\n', now[:now.index('\n}\n')])
+        self.assertIn('q4_commit_on(q, cb, o);\n    if (interp < 0) g_pring_last_q = q;\n', now[:now.index('\n}\n')], 'a picture whose copy failed is not tried again at every refresh')
         again = mtl[mtl.index('static void present_again('):]
         again = again[:again.index('\n}\n')]
         self.assertIn('id<MTL4CommandQueue> q = g_pring_last_q;', again)

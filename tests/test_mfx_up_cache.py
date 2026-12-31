@@ -44,7 +44,9 @@ class MetalFXScalerCache(unittest.TestCase):
         self.assertLess(note.index('if (d.size == OOT_DRS_FULL && !netbp_sizes_ready()) return;'), note.index('int size = oot_drs_frame('))
         ahead = (GFX / 'oot_net_bypass.inc').read_text()
         ahead = ahead[ahead.index('static void netbp_scalers_ahead('):]
-        self.assertIn('atomic_store(&g_nb_sizes_wait, more);', ahead[:ahead.index('\n}\n')], 'the wait ends with the last scaler, or when none is needed')
+        ahead = ahead[:ahead.index('\n}\n')]
+        self.assertIn('atomic_store(&g_nb_sizes_wait, more);', ahead, 'the wait ends with the last scaler, or when none is needed')
+        self.assertIn('f != last + 1) { w = o.width; h = o.height; next = 0; }', ahead, 'after frames of another resolution the sizes are looked through again')
 
 
 if __name__ == '__main__':
