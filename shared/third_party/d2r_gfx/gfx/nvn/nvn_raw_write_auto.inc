@@ -37,7 +37,7 @@ static void raw_write_auto_collect(void) {
         }
         /* Newest first: the present place matches at once. */
         if(!sh->raw_write_auto_domains)sh->raw_write_auto_domains=[NSMutableArray array];[sh->raw_write_auto_domains insertObject:result atIndex:0];
-        if(sh->raw_write_auto_domains.count>64)[sh->raw_write_auto_domains removeLastObject];
+        if(sh->raw_write_auto_domains.count>64){[sh->raw_write_auto_domains removeLastObject];[sh->raw_write_attempted removeAllObjects];}   // its inputs may be proved again
         MLOG("[write-domain-auto] proved %.16s attempt=%d calls=%lu guards=%lu ranges=%s (background, %.0f ms)",sh->key,[e[2] intValue],(unsigned long)[result[@"calls"] count],(unsigned long)[result[@"guards"] count],[result[@"high_intervals"] description].UTF8String,ms);
     }
 }
@@ -89,23 +89,29 @@ static NSDictionary *raw_write_auto_prove(NvShader *sh,int stage,const uint64_t 
     unsigned char hash[32];CC_SHA256_Final(hash,&digest);NSData *identity=[NSData dataWithBytes:hash length:32];
     if([sh->raw_write_attempted containsObject:identity])return nil;
     if(!sh->raw_write_attempted)sh->raw_write_attempted=[NSMutableSet set];[sh->raw_write_attempted addObject:identity];sh->raw_write_auto_attempts++;
-    NSDictionary *request=@{@"abi":@1,@"spirv":cap[@"spirv"],@"grid":@[@(grid[0]),@(grid[1]),@(grid[2])],
-        @"local":@[@(sh->rf.tg[0]),@(sh->rf.tg[1]),@(sh->rf.tg[2])],@"simd_width":@32,@"bindings":inputs};
+    NSMutableDictionary *request=[@{@"abi":@1,@"spirv":cap[@"spirv"],
+        @"local":@[@(sh->rf.tg[0]),@(sh->rf.tg[1]),@(sh->rf.tg[2])],@"simd_width":@32,@"bindings":inputs} mutableCopy];
+    // The dispatch's own grid only when the larger one is refused: a group that does not run may be the reason.
+    NSArray *larger=@[@(grid[0]),@(grid[1]),@(grid[2])],*own=@[@(g_dispatch_grid[0]),@(g_dispatch_grid[1]),@(g_dispatch_grid[2])];
     /* The analysis takes 20-200 ms, one long frame each when it ran here. It runs on a serial background queue; this
        dispatch falls back, and raw_write_auto_collect() adds the result on a later dispatch, where
        raw_write_domain_match accepts it against the bindings of that dispatch. */
     int attempt=sh->raw_write_auto_attempts;sh->raw_write_auto_pending=1;
     dispatch_async(raw_write_auto_queue(),^{
         uint64_t t=mach_absolute_time();NSDictionary *result=nil;
-        NSData *json=[NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
-        if(json&&json.length<=4194304){
-            NSMutableData *terminated=[json mutableCopy];uint8_t zero=0;[terminated appendBytes:&zero length:1];
-            char *reply=calloc(1,131072);
-            if(reply){
-                int n=prove(terminated.bytes,reply,131072);
-                if(n>0&&n<131072)result=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:reply length:(size_t)n] options:0 error:nil];
-                free(reply);
+        for(NSArray *size in [own isEqual:larger]?@[larger]:@[larger,own]){
+            request[@"grid"]=size;
+            NSData *json=[NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+            if(json&&json.length<=4194304){
+                NSMutableData *terminated=[json mutableCopy];uint8_t zero=0;[terminated appendBytes:&zero length:1];
+                char *reply=calloc(1,131072);
+                if(reply){
+                    int n=prove(terminated.bytes,reply,131072);
+                    if(n>0&&n<131072)result=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:reply length:(size_t)n] options:0 error:nil];
+                    free(reply);
+                }
             }
+            if([result isKindOfClass:NSDictionary.class]&&[result[@"ok"] boolValue])break;
         }
         /* Diagnostic, off by default: OOT_RAW_WRITE_AUTO_DUMP=<dir> keeps each request (minus the SPIR-V) and its result. */
         static const char *dump;static dispatch_once_t dump_once;dispatch_once(&dump_once,^{dump=getenv("OOT_RAW_WRITE_AUTO_DUMP");});

@@ -170,7 +170,7 @@ static NSArray *raw_write_domain_bytes(NvShader *sh,NSDictionary *d,int stage,co
 static NSDictionary *raw_write_domain_pick(NvShader *sh,NSArray *proofs,int stage,const uint64_t *slots,int resolved,NSArray **bytes) {
     NSDictionary *match=nil;*bytes=nil;
     for(NSDictionary *d in proofs){
-        if(!raw_write_domain_match(sh,d,stage,slots,resolved))continue;
+        if(![d isKindOfClass:NSDictionary.class]||!raw_write_domain_match(sh,d,stage,slots,resolved))continue;
         NSArray *exact=raw_write_domain_bytes(sh,d,stage,slots,resolved);
         if(!match||exact)match=d;
         if(exact){*bytes=exact;break;}
@@ -195,20 +195,17 @@ static int raw_write_domain_drop(NvShader *sh,int stage,const uint64_t *slots,in
             }
         }
     }
-    NSDictionary *match=nil;
-    for(NSDictionary *d in (raw_write_domain_on()?sh->raw_write_domains:nil))if([d isKindOfClass:NSDictionary.class]&&raw_write_domain_match(sh,d,stage,slots,resolved)){match=d;break;}
+    NSDictionary *match=nil;NSArray *bytes=nil;
+    if(raw_write_domain_on())match=raw_write_domain_pick(sh,sh->raw_write_domains,stage,slots,resolved,&bytes);
     if(raw_write_auto_on())raw_write_auto_collect();
-    NSArray *bytes=nil;
-    if(!match&&raw_write_auto_on())match=raw_write_domain_pick(sh,sh->raw_write_auto_domains,stage,slots,resolved,&bytes);
-    if(!match)match=raw_write_auto_prove(sh,stage,slots,resolved);
-    if(!match){g_write_domain_misses++;if(g_write_domain_misses<=4)MLOG("[write-domain] fallback %.16s direct=%d simd=%d variants=%lu",sh->key,g_dispatch_domain_direct,g_dispatch_domain_simd,(unsigned long)sh->raw_write_domains.count);return 0;}
-    NSArray *ranges=match[@"high_intervals"];if(!bytes)bytes=raw_write_domain_bytes(sh,match,stage,slots,resolved);
-    if(!bytes&&match[@"byte_intervals"]&&raw_write_auto_on()){
-        // Same stripes, different low-word inputs: one bounded new proof (the shader's input-identity budget applies).
-        NSDictionary *fresh=raw_write_auto_prove(sh,stage,slots,resolved);
-        NSArray *fb=fresh?raw_write_domain_bytes(sh,fresh,stage,slots,resolved):nil;
-        if(fb){match=fresh;ranges=fresh[@"high_intervals"];bytes=fb;}
+    if(!bytes&&raw_write_auto_on()){
+        NSArray *exact=nil;NSDictionary *own=raw_write_domain_pick(sh,sh->raw_write_auto_domains,stage,slots,resolved,&exact);
+        if(!match||exact){match=own;bytes=exact;}
     }
+    // No proof, or only the stripes of one with other low-word inputs: ask for this dispatch's own (the shader's input-identity budget applies).
+    if(!match||(!bytes&&match[@"byte_intervals"]))raw_write_auto_prove(sh,stage,slots,resolved);
+    if(!match){g_write_domain_misses++;if(g_write_domain_misses<=4)MLOG("[write-domain] fallback %.16s direct=%d simd=%d variants=%lu",sh->key,g_dispatch_domain_direct,g_dispatch_domain_simd,(unsigned long)sh->raw_write_domains.count);return 0;}
+    NSArray *ranges=match[@"high_intervals"];
     if(bytes){
         for(NSArray *r in bytes){uint64_t a=[r[0] unsignedLongLongValue],b=[r[1] unsignedLongLongValue];usnap_drop(a,b-a);mtl_note_exact_drop(a,b,sh->key);}g_write_domain_exact++;
         /* Diagnostic (2026-11-08 white frames): uniform snapshots inside the proved stripes that the exact bytes leave
