@@ -87,11 +87,25 @@ class CopyIntoTheDrawable(unittest.TestCase):
         mtl = (NVN / 'nvn_mtl.m').read_text()
         body = mtl[mtl.index('static int present_now(const tex_t *t, double period'):]
         body = body[:body.index('\n}\n')]
-        steps = [body.index(x) for x in ('[q waitForEvent:g_ev value:g_pring_fence[ring]];', '[q waitForDrawable:dr];', 'q4_commit_on(q, cb, o);')]
+        steps = [body.index(x) for x in ('if (t_present_plain) present_queue_waits(q, ring);', '[q waitForDrawable:dr];', 'q4_commit_on(q, cb, o);')]
         self.assertEqual(steps, sorted(steps))
         self.assertNotIn('[g_q4 waitForDrawable:dr]', body, 'a drawable the display holds back must not stop the game\'s drawing')
         self.assertGreater(body.rindex('[q signalDrawable:dr];'), steps[-1])
+        waits = mtl[mtl.index('static void present_queue_waits('):]
+        self.assertIn('[q waitForEvent:g_ev value:g_pring_fence[ring]];', waits[:waits.index('\n}\n')])
         self.assertIn('g_pring_fence[ring] = mtl_sub_commit();', mtl, 'the submission that fills the slot')
+
+    def test_the_window_image_of_ocarina_of_time(self):
+        """Its copy reads the game's window image: it waits for both queues, and the game gets the image back once it was read."""
+        mtl = (NVN / 'nvn_mtl.m').read_text()
+        waits = mtl[mtl.index('static void present_queue_waits('):]
+        self.assertIn('for (int i = 0; i < 2; i++) if (t_pn_after && t_pn_after[i]) [q waitForEvent:g_aq_event[i] value:t_pn_after[i]];', waits[:waits.index('\n}\n')])
+        # the points are read where the picture is queued, after the last submission that could draw into it
+        queued = mtl.index('for (int i = 0; i < 2; i++) it->after[i] = g_aq.last[i];')
+        self.assertLess(mtl.rindex('mtl_sub_commit();', 0, queued), queued)
+        self.assertLess(mtl.index('if (g_present_q4 && t && ring < 0) present_reads(tex_mtl(t));'), queued)
+        # no picture counts as done while a copy on the other queue still reads the one before it
+        self.assertRegex(mtl, r'if \(!g_present_q4 \|\| !g_pq_inflight\)[^\n]*\n#endif\n    if \(ticket > 1 && g_pq_done < ticket - 1\) g_pq_done = ticket - 1;')
 
     def test_what_the_copy_reads_is_resident(self):
         mtl = (NVN / 'nvn_mtl.m').read_text()
@@ -101,7 +115,8 @@ class CopyIntoTheDrawable(unittest.TestCase):
         for name in ('g_present_uv', 'g_fps_uv', 'g_shd_uv', 'g_load_uv', 'g_fps_tex', 'g_shd_tex', 'g_load_tex'):
             self.assertIn(f'[g_present_res addAllocation:{name}[i]];', mtl)
         # pictures that need more than that stay on the game's queue
-        self.assertIn('ring >= 0 && !mfx_target() && !(mfxup_enabled() && mfxup_output_enabled()) && !vr_enabled() ? g_present_q4 : g_q4', mtl)
+        self.assertIn('!mfx_target() && !(mfxup_enabled() && mfxup_output_enabled()) && !vr_enabled() ? g_present_q4 : g_q4', mtl)
+        self.assertIn('if (!grab && !grab_game && (ring >= 0 ? src == g_pring[ring] : t_pn_after && interp < 0 && !hdrFrame)) q = present_queue();', mtl)
 
 
 if __name__ == '__main__':

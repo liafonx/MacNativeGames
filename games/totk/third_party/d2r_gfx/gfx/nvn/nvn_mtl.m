@@ -332,11 +332,13 @@ static void retire_idle_kick(void);
 #ifdef UP_DIRECT
 static void up_jobs_wait(void);   // the textures that other threads still write (up_job)
 #endif
-#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+#if (defined(GAME_TOTK2) || defined(GAME_OOT)) && !TARGET_OS_IPHONE
 /* The copy of a picture into the display's drawable has a Metal queue of its own (TOTK_PRESENT_QUEUE=0: the game's). On the
    game's queue it waited behind the next frame's work and went up a refresh late, and when the display gave the drawable back
    late, the game's work behind it waited too, for 40 ms and more. The copy reads the picture's texture in the present ring, so
-   it waits for the submission that filled that texture and for nothing else. */
+   it waits for the submission that filled that texture and for nothing else. Ocarina of Time has no ring under a frame lock
+   (pring_on): there the copy reads the game's window image. It waits for the work of both queues up to the present, and the
+   game gets the image back when the copy has ended. */
 #define PRESENT_QUEUE 1
 static id<MTL4CommandQueue> g_present_q4; static id<MTLResidencySet> g_present_res;   // nil: the game's queue; the set: what the copy reads
 #endif
@@ -26644,11 +26646,33 @@ static int g_pring_pic[PRING_N];   // the slot is the present's crop alone (nvn_
 static __thread int t_pn_ring = -1;   // the slot present_now shows instead of the game's image (set by its callers)
 #ifdef PRESENT_QUEUE
 static uint64_t g_pring_fence[PRING_N];   // the submission that filled the slot: written while it is being filled, read by the presents of its ticket
-/* The queue for the copy of slot `ring` into a drawable. What the copy may use there is in g_present_res: no MetalFX output, no headset, no picture probe. */
-static id<MTL4CommandQueue> present_queue(int ring) {
+static __thread const uint64_t *t_pn_after;   // Ocarina of Time: the points of its two queues that this picture waits for (set by present_now's callers)
+/* The queue for the copy of a picture into a drawable. What the copy may use there is in g_present_res: no MetalFX output, no headset, no picture probe. */
+static id<MTL4CommandQueue> present_queue(void) {
     static int probes = -1; if (probes < 0) { const char *e = getenv("TOTK_FLASH_GUARD"); probes = g_present_probe || (e && atoi(e)); }
-    return g_present_q4 && !probes && ring >= 0 && !mfx_target() && !(mfxup_enabled() && mfxup_output_enabled()) && !vr_enabled() ? g_present_q4 : g_q4;
+    return g_present_q4 && !probes && !mfx_target() && !(mfxup_enabled() && mfxup_output_enabled()) && !vr_enabled() ? g_present_q4 : g_q4;
 }
+static void present_queue_waits(id<MTL4CommandQueue> q, int ring) {   // for the work that made the picture
+#ifdef GAME_OOT
+    for (int i = 0; i < 2; i++) if (t_pn_after && t_pn_after[i]) [q waitForEvent:g_aq_event[i] value:t_pn_after[i]];
+    (void)ring;
+#else
+    [q waitForEvent:g_ev value:g_pring_fence[ring]];
+#endif
+}
+#ifdef GAME_OOT
+/* A window image that the copy will read: its memory joins g_present_res. The game has three; one that three newer pictures
+   have followed is in no copy any more, and makes room for a new one. On the thread that presents. */
+static void present_reads(id<MTLTexture> image) {
+    static struct { id<MTLAllocation> __strong a; uint64_t at; } e[4]; static uint64_t n;
+    id<MTLTexture> t = image; while (t.parentTexture) t = t.parentTexture;
+    id<MTLAllocation> a = t.heap ? (id<MTLAllocation>)t.heap : (id<MTLAllocation>)t; int old = 0;
+    if (!a) return;
+    for (int i = 0; i < 4; i++) { if (e[i].a == a) { e[i].at = ++n; return; } if (e[i].at < e[old].at) old = i; }
+    if (e[old].a) [g_present_res removeAllocation:e[old].a];
+    e[old].a = a; e[old].at = ++n; [g_present_res addAllocation:a]; [g_present_res commit];
+}
+#endif
 #endif
 static uint64_t g_pring_n, g_pring_full;
 /* TOTK_PRESENT_REPEAT (Ocarina of Time: on; =0 / flag present_repeat 0 off): at 60 a second on a display that can vary its
@@ -27075,8 +27099,8 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     [g_present_alloc4[alloc_i] reset];
     id<MTL4CommandQueue> q = g_q4;
 #ifdef PRESENT_QUEUE
-    if (ring >= 0 && src == g_pring[ring] && !grab && !grab_game) q = present_queue(ring);
-    t_present_plain = q != g_q4; if (t_present_plain) [q waitForEvent:g_ev value:g_pring_fence[ring]];
+    if (!grab && !grab_game && (ring >= 0 ? src == g_pring[ring] : t_pn_after && interp < 0 && !hdrFrame)) q = present_queue();
+    t_present_plain = q != g_q4; if (t_present_plain) present_queue_waits(q, ring);
 #endif
     [q waitForDrawable:dr];
     id<MTL4CommandBuffer> cb = g_present_cb[alloc_i];
@@ -27323,6 +27347,9 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
                 }
             }
         }
+#if defined(PRESENT_QUEUE) && defined(GAME_OOT)
+        (void)src;   // held until here: the window image that the copy read
+#endif
         pthread_mutex_lock(&g_pq_mu); g_present_alloc_busy[alloc_i] = 0; if (interp < 0 && ticket > g_pq_done) g_pq_done = ticket;
         if (interp < 0 && !f.error && g_pdiag[ticket % PRING].n == ticket) g_pdiag[ticket % PRING].blit_end = f.GPUEndTime;
         if (ring >= 0) g_pring_busy[ring]--; g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);   // above: the pacing record (@pq_blit_end_ms)
@@ -27377,7 +27404,11 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
 // Swapchain texture return: before AcquireTexture gets a texture it waits for the ticket of that texture's previous present to be processed (mtl_present_wait), after which the commands the game draws into it
 // are necessarily ordered after that blit on the GPU queue.
 #define PQ 8
-typedef struct { tex_t t; double period; uint64_t frame; int crop[4]; double t_in; int interp, interp_shown; double interp_ts; int ring; unsigned paced; } pq_item;   // paced: display ticks the frame was paced on (mtl_link_paced_ticks; 0 = not by the link)   // interp (TOTK_MFX): output slot of the frame shown before this one, or -1; interp_ts: the refresh it was shown at   // t_in：游戏把这一帧交进出图队列的时刻（CACurrentMediaTime） | t_in: the time the game handed this frame into the present queue (CACurrentMediaTime)
+typedef struct { tex_t t; double period; uint64_t frame; int crop[4]; double t_in; int interp, interp_shown; double interp_ts; int ring; unsigned paced;
+#if defined(PRESENT_QUEUE) && defined(GAME_OOT)
+    uint64_t after[2];   // the last points of the two queues when the game presented: what the copy waits for
+#endif
+} pq_item;   // paced: display ticks the frame was paced on (mtl_link_paced_ticks; 0 = not by the link)   // interp (TOTK_MFX): output slot of the frame shown before this one, or -1; interp_ts: the refresh it was shown at   // t_in：游戏把这一帧交进出图队列的时刻（CACurrentMediaTime） | t_in: the time the game handed this frame into the present queue (CACurrentMediaTime)
 static pq_item g_pq[PQ];
 static uint64_t g_pq_in;
 static int present_now(const tex_t *, double, uint64_t, uint64_t, const int[4], id<CAMetalDrawable>, double, int);
@@ -27422,11 +27453,15 @@ static void present_again(id<CAMetalDrawable> dr) {   // display-link thread, g_
     pthread_mutex_unlock(&g_pq_mu);
     id<MTLTexture> src = g_pring[ring]; const int *crop = nvn_ring_present_crop(g_pring_pic[ring], src.width, src.height, saved, own);
     [g_present_alloc4[alloc_i] reset];
-    [g_q4 waitForDrawable:dr];
+    id<MTL4CommandQueue> q = g_q4;
+#ifdef PRESENT_QUEUE
+    q = present_queue(); t_present_plain = q != g_q4;   // the queue of its first copy: the two keep their order
+#endif
+    [q waitForDrawable:dr];
     id<MTL4CommandBuffer> cb = g_present_cb[alloc_i];
     [cb beginCommandBufferWithAllocator:g_present_alloc4[alloc_i]];
     t_present_repeat = 1; int drawn = present_encode_m4(cb, src, dr.texture, crop, alloc_i); t_present_repeat = 0;
-    if (!drawn) { [cb endCommandBuffer]; [g_q4 signalDrawable:dr];
+    if (!drawn) { [cb endCommandBuffer]; [q signalDrawable:dr];
         pthread_mutex_lock(&g_pq_mu); g_pring_busy[ring]--; pthread_mutex_unlock(&g_pq_mu); return; }
     [cb endCommandBuffer];
     TotkCommitOptions *o = [TotkCommitOptions new];
@@ -27436,8 +27471,8 @@ static void present_again(id<CAMetalDrawable> dr) {   // display-link thread, g_
         pthread_mutex_lock(&g_pq_mu); g_present_alloc_busy[alloc_i] = 0; g_pring_busy[ring]--; g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
     }];
     pthread_mutex_lock(&g_pq_mu); g_present_alloc_busy[alloc_i] = 1; g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);
-    q4_commit(cb, o);
-    [g_q4 signalDrawable:dr]; [dr present];
+    q4_commit_on(q, cb, o);
+    [q signalDrawable:dr]; [dr present];
     if (g_repeat_n == 1 || g_repeat_n % 1200 == 0) MLOG("[repeat] %llu pictures shown again; %llu refreshes of delay given back", (unsigned long long)g_repeat_n, (unsigned long long)g_give_back_n);
 }
 #if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
@@ -27554,13 +27589,22 @@ static void late_take(CAMetalDisplayLinkUpdate *update) {
     g_pring_last = ring; g_pring_last_tk = ticket; g_pring_last_period = it.period; g_repeat_run = 0; memcpy(g_pring_last_crop, it.crop, sizeof it.crop);
     if (ring >= 0) g_pring_busy[ring]++;   // in the section that moves the queue past its ticket: never free in between (a present of another size replaces the slot's texture)
     if (ticket > first) { g_link_dropped += ticket - first; for (uint64_t k = first; k < ticket; k++) g_pres[k % PRING] = (pres_ent){k, -1}; }   // 被合并丢弃的旧帧记「未上屏」，上屏统计如实算掉帧 | Old frames merged and dropped are recorded as "not presented", so the present statistics honestly count them as dropped frames
+#if defined(PRESENT_QUEUE) && defined(GAME_OOT)
+    if (!g_present_q4 || !g_pq_inflight)   // a copy that still runs on its own queue reads a window image: its end hands that one back
+#endif
     if (ticket > 1 && g_pq_done < ticket - 1) g_pq_done = ticket - 1;
     pthread_cond_broadcast(&g_pq_cv);
     pthread_mutex_unlock(&g_pq_mu);
     int submitted;
     t_pn_ring = ring;
+#if defined(PRESENT_QUEUE) && defined(GAME_OOT)
+    t_pn_after = it.after;
+#endif
     @autoreleasepool { submitted = present_now(&it.t, it.period, it.frame, ticket, it.crop, update.drawable, update.targetPresentationTimestamp, interp); }
     t_pn_ring = -1;
+#ifdef PRESENT_QUEUE
+    t_pn_after = NULL;
+#endif
     if (ring >= 0 && !submitted) { pthread_mutex_lock(&g_pq_mu); g_pring_busy[ring]--; pthread_mutex_unlock(&g_pq_mu); }
     if (!submitted && interp < 0) {
         pthread_mutex_lock(&g_pq_mu);
@@ -27909,9 +27953,15 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
 #endif
     if (taa_dump_due()) { mtl_finish_gpu(); taa_dump((long)atomic_load(&g_cur_frame)); }   // TOTK_TAA_DUMP (diagnostic): after the frame's passes, with or without interpolation
     { int ln = late_n(); if (ln > 0 && (atomic_fetch_add(&g_late_k, 1) + 1) % (uint64_t)ln == 0) late_sleep(atomic_load(&g_late_handover_us)); }   // DM_PRESENT_LATE (diagnostic): this hand-over late
+#if defined(PRESENT_QUEUE) && defined(GAME_OOT)
+    if (g_present_q4 && t && ring < 0) present_reads(tex_mtl(t));
+#endif
     pthread_mutex_lock(&g_pq_mu);
     while (g_pq_in - g_pq_done >= PQ) pthread_cond_wait(&g_pq_cv, &g_pq_mu);   // 队满才等；正常由 AcquireTexture 先挡住 | Wait only when the queue is full; normally AcquireTexture blocks first
     pq_item *it = &g_pq[g_pq_in % PQ]; *it = (pq_item){*t, period, atomic_load(&g_cur_frame), {0}, CACurrentMediaTime(), islot, 0, 0, ring, atomic_load(&g_link_paced_ticks)};
+#if defined(PRESENT_QUEUE) && defined(GAME_OOT)
+    for (int i = 0; i < 2; i++) it->after[i] = g_aq.last[i];
+#endif
     if (crop) memcpy(it->crop, crop, sizeof it->crop);   // 当帧状态随票号入队，不在出图线程晚读可变window | The current frame's state is enqueued with the ticket number, rather than reading the mutable window late on the present thread
     uint64_t tk = ++g_pq_in;
     eye_note_present(t, crop);   // stereo replay: which textures the game presents, and the picture's rectangle
