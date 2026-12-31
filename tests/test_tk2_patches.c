@@ -924,6 +924,18 @@ static void check_drs_fixed(void) {
     check_unchanged(DRS_FROM + 2, SUIT_FROM, "fixed resolution");
     CHECK(empty(DRS_VENEER, SUIT_VENEER), "fixed resolution wrote the dynamic resolution veneers");
 }
+/* What the controller reads (tk2_drs_levels.h tk2_drs_read): it takes a larger size below 0.83 and a smaller one from 0.91. */
+static void check_drs_read(void) {
+    tk2_drs_rest r = {.level = 3}; double t = 100;
+    for (double c = 0.81; c < 0.965; c += 0.01) CHECK(near(tk2_drs_read(&r, c, 3, t), 0.87), "%g of the target is read as %g, not as a cost that fits", c, tk2_drs_read(&r, c, 3, t));
+    CHECK(tk2_drs_read(&r, 0.799, 3, t) < 0.83 && near(tk2_drs_read(&r, 0.4, 3, t), 0.415), "a light frame gives no larger size: %g", tk2_drs_read(&r, 0.799, 3, t));
+    CHECK(tk2_drs_read(&r, 0.97, 3, t) > 0.9099 && tk2_drs_read(&r, 1.25, 3, t) > 1.17, "a frame over the target gives no smaller size: %g", tk2_drs_read(&r, 0.97, 3, t));
+    /* after a step: no larger size for 4 s, a smaller one at any time */
+    CHECK(near(tk2_drs_read(&r, 0.6, 2, t), 0.87) && near(tk2_drs_read(&r, 0.6, 2, t + 3.9), 0.87), "a larger size right after a step");
+    CHECK(tk2_drs_read(&r, 1.25, 2, t + 0.1) > 1.17, "no smaller size right after a step");
+    CHECK(tk2_drs_read(&r, 0.6, 2, t + 4.1) < 0.83, "no larger size 4 s after a step");
+    CHECK(near(tk2_drs_read(&r, 0.6, 3, t + 9), 0.87), "a step to a smaller size starts no rest");
+}
 /* TOTK_FIXED_RES=0: the input load branches to a veneer that loads budget [x19+0xc] * (GPU ms / target) from the data page;
    with levels, the builder's two calls go through the levels veneer, which calls the builder and then the host. */
 static void check_drs(int levels, double target_ms) {
@@ -937,8 +949,8 @@ static void check_drs(int levels, double target_ms) {
     CHECK(b_target(DRS_VENEER + 16) == 0x6b8718, "GPU-time veneer returns to %#llx", (long long)b_target(DRS_VENEER + 16));
     float r; memcpy(&r, m.base + DATA_PAGE + DRS_SLOT, 4);
     CHECK(r == 0, "the GPU-time slot starts at %g, not 0 (full size until the first frame)", r);
-    dm_drs_gpu_note(10.0); memcpy(&r, m.base + DATA_PAGE + DRS_SLOT, 4);
-    CHECK(near(r, 10.0 / target_ms), "10 ms against a %g ms target: %g, not %g", target_ms, r, 10.0 / target_ms);
+    dm_drs_gpu_note(2 * target_ms); memcpy(&r, m.base + DATA_PAGE + DRS_SLOT, 4);
+    CHECK(near(r, 2 * 0.91 / 0.97), "%g ms against a %g ms target: %g, not %g", 2 * target_ms, target_ms, r, 2 * 0.91 / 0.97);
     if (!levels) {
         check_unchanged(LEVELS_FROM, SUIT_FROM, "TOTK_DRS_STEPS=0");
         CHECK(empty(LEVELS_VENEER, SUIT_VENEER), "TOTK_DRS_STEPS=0 wrote the levels veneer");
@@ -967,6 +979,7 @@ static void check_drs(int levels, double target_ms) {
     CHECK(!tk2_dl_is_shipped(list, DL_SHIPPED), "a level without FSR is taken");
     for (unsigned i = 0; i < DL_SHIPPED; i++) { node[i].scale = c900[i]; node[i].fsr = i == 1 || i == 3; }
     CHECK(!tk2_dl_is_shipped(list, DL_SHIPPED), "1.4.3's Console_900 is taken");
+    check_drs_read();
 }
 /* Suit auto-equip (tk2_suit.h): the pouch screen's call, the inventory figure's call that dresses a slot and the set
    sort's two comparator calls each go to a veneer, which jumps to the host's hook through its literal; the words the hooks
