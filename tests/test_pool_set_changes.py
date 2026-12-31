@@ -86,8 +86,8 @@ class WhatEachDependsOn(unittest.TestCase):
                       self.mtl)
 
     def test_what_takes_a_pool_away_is_recorded(self):
-        # a pool removed, an issued address forgotten, a pool registered over another's range
-        self.assertEqual(self.mtl.count('atomic_store_explicit(&g_pool_drop_gen'), 3)
+        # a pool removed (mtl_pool_del; mtl_pool_unpublish), an issued address forgotten, a pool registered over another's range
+        self.assertEqual(self.mtl.count('atomic_store_explicit(&g_pool_drop_gen'), 4)
         add = self.mtl[self.mtl.index('int over = pidx_overlaps(&g_pools, lo, hi);'):]
         self.assertIn('if (over) atomic_store_explicit(&g_pool_drop_gen, gen, memory_order_release);', add[:1200])
 

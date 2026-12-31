@@ -152,8 +152,18 @@ static int g_refuse, g_made, g_made_read_only;   // zero-copy buffers: how many 
 
 /* The game's side: a heap block with a memory pool over it, and one texture some way into it. */
 static struct { uint8_t *mem; size_t size, at; int live, readable; pool_t pool; tex_t t; } g;
-static void pool_begin(void) { mtl_pool_add(g.mem, g.size); nvn_dirty_add_range(g.mem, g.size); g.live = 1; }
-static void pool_end(void) { nvn_dirty_remove_range(g.mem); mtl_pool_del(g.mem); g.live = 0; }   // as nvnMemoryPoolFinalize does
+#ifdef GAME_TOTK2
+/* This game's pools also end in two steps (nvn_queue_order.inc qo_pool_end). The second one comes with the frames that are
+   still to be replayed: after what the game does next with the memory, but before the next pool there. */
+static struct { int on, waits; mtl_pool_gone pool; } g_steps;
+static void pool_second_step(void) { if (g_steps.waits) { g_steps.waits = 0; mtl_pool_drop(&g_steps.pool); } }
+static void pool_away(void) { if (g_steps.on) g_steps.waits = mtl_pool_unpublish(g.mem, &g_steps.pool); else mtl_pool_del(g.mem); }
+#else
+static void pool_second_step(void) {}
+static void pool_away(void) { mtl_pool_del(g.mem); }
+#endif
+static void pool_begin(void) { pool_second_step(); mtl_pool_add(g.mem, g.size); nvn_dirty_add_range(g.mem, g.size); g.live = 1; }
+static void pool_end(void) { nvn_dirty_remove_range(g.mem); pool_away(); g.live = 0; }   // as nvnMemoryPoolFinalize does
 static void pool_replaced(void) { pool_end(); memset(g.mem, NEXT_OWNER, g.size); pool_begin(); }
 static void pool_given_back(void) { pool_end(); memset(g.mem, NEXT_OWNER, g.size); }
 static void pool_unmapped(void) { pool_end(); g.readable = 0; if (mprotect(g.mem, g.size, PROT_NONE)) MDIE("mprotect"); }
@@ -258,6 +268,7 @@ static void run(const shape *s, int path, const ending *x, int neighbour) {
     mtl_pool_invalidate(&g.pool, 0, g.size);
     g_copy_fails = 0;
     int waits = x->wait || x->copy, ended = !at_wait && !at_copy; at_wait = at_copy = NULL;
+    pool_second_step();
 
     if (waits) CHECK(ended == (x->wait || written_back), "the write-back %s", ended ? "asked the GPU for a rendering it does not need" : "never waited there");
     if ((x->first || waits) && ended && g.readable)   // the bytes are somebody else's now
@@ -299,14 +310,21 @@ static void shared_pages(int refused) {
     munmap(m, n);
 }
 
+static void every_ending(void) {
+    for (size_t i = 0; i < sizeof shapes / sizeof *shapes; i++) for (int path = 0; path < PATHS; path++) for (size_t j = 0; j < sizeof endings / sizeof *endings; j++) for (int neighbour = 0; neighbour < 2; neighbour++)
+        if (has_path(path) && !(path != READ_BACK && (endings[j].copy || endings[j].fails)))
+            @autoreleasepool { snprintf(g_case, sizeof g_case, "%s, %s, %s%s", shapes[i].what, path_name[path], endings[j].what, neighbour ? ", neighbour" : ""); run(&shapes[i], path, &endings[j], neighbour); }
+}
+
 int main(void) {
     start(10);
     setenv("TOTK_GPU_ALLOW_SUBMIT", "1", 1); setenv("PSV_GPU_ALLOW_SUBMIT", "1", 1);   // nogpu(): the stand-in's command buffers are committed and waited for
     g_dev = (id)[FakeDevice new]; g_q = (id)[FakeCommands new]; g_keep = [NSMutableArray array];   // mtl_init has nothing left to do
     shared_pages(0); shared_pages(1); shared_pages(3);
-    for (size_t i = 0; i < sizeof shapes / sizeof *shapes; i++) for (int path = 0; path < PATHS; path++) for (size_t j = 0; j < sizeof endings / sizeof *endings; j++) for (int neighbour = 0; neighbour < 2; neighbour++)
-        if (has_path(path) && !(path != READ_BACK && (endings[j].copy || endings[j].fails)))
-            @autoreleasepool { snprintf(g_case, sizeof g_case, "%s, %s, %s%s", shapes[i].what, path_name[path], endings[j].what, neighbour ? ", neighbour" : ""); run(&shapes[i], path, &endings[j], neighbour); }
+    every_ending();
+#ifdef GAME_TOTK2
+    g_steps.on = 1; every_ending();
+#endif
     printf("%s: %d checks, %d wrong\n", g_bad ? "FAILED" : "ok", g_checked, g_bad);
     return g_bad != 0;
 }

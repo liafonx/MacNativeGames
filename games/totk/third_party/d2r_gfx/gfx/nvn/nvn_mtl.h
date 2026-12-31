@@ -17,6 +17,13 @@ void bf_want_note(const char *key);
 // Memory pool: [mem, mem+size) is expanded outward to page boundaries to build a zero-copy buffer; look up the buffer and offset by GPU address (= CPU address)
 void mtl_pool_add(const void *mem, uint64_t size);
 void mtl_pool_del(const void *mem);
+#ifdef GAME_TOTK2
+/* mtl_pool_del in two steps. The first, from any thread: no lookup and no write-back finds the pool any more; 0: there was
+   none. The second, in the replay section: its buffer, and the storage and the renderings noted in its memory. */
+typedef struct { uintptr_t lo, hi; void *buf; int res; } mtl_pool_gone;
+int mtl_pool_unpublish(const void *mem, mtl_pool_gone *g);
+void mtl_pool_drop(const mtl_pool_gone *g);
+#endif
 // Issued GPU addresses belong to the NVN pool lifetime, not its replaceable Metal wrapper.
 void mtl_pool_addressed(const void *owner, const void *mem, uint64_t size);
 void mtl_pool_forget_address(const void *owner);

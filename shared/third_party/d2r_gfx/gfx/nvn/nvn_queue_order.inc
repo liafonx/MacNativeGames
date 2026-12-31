@@ -449,6 +449,57 @@ static void qo_texrel_sweep(void) {
     pthread_mutex_unlock(&g_qo_mu);
     for (size_t i = 0; i < nr; i++) { void live_del_x(const tex_t *o); live_del_x(&run[i].tex); mtl_tex_release(&run[i].tex); }
 }
+#ifdef GAME_TOTK2
+/* The end of a memory pool (nvnMemoryPoolFinalize). It took the replay section, which the queue-order thread holds for a
+   whole frame here: while Link leaves a place the game ends 10 to 20 pools in a frame, and its frames took 45 to 50 ms.
+   At once now: the pages are writable (nvn_dirty.c expects that from any thread) and nothing finds the pool any more, as
+   the game may give the memory back or use it for something else. What Metal holds for it goes once the submissions made
+   before have been replayed, as a finalized texture's does (qo_texrel). A new pool over the memory waits for that
+   (qo_poolend_settle). TOTK_POOL_END_QUEUED=0: every end takes the section, as before. */
+typedef struct { uint64_t after; mtl_pool_gone pool; } qo_poolend;
+static qo_poolend *g_qo_poolend; static size_t g_qo_cpoolend; static _Atomic size_t g_qo_npoolend;
+static int qo_poolend_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("TOTK_POOL_END_QUEUED"); on = !(e && !strcmp(e, "0")); } return on; }
+static int qo_poolend_over(const qo_poolend *e, uintptr_t lo, uintptr_t hi) { return e->pool.lo < hi && e->pool.hi > lo; }
+/* Replay section held, g_qo_mu not: the due ones; with a range the ones in it, whatever is still queued. An entry leaves
+   the list after its pool's things have gone, so that qo_poolend_settle waits for one that is ending right now. */
+static void qo_poolend_run(uintptr_t lo, uintptr_t hi) {
+    for (size_t i = 0;;) {
+        mtl_pool_gone p; int found = 0;
+        pthread_mutex_lock(&g_qo_mu);
+        const uint64_t done = qo_replayed_locked();
+        for (; i < g_qo_npoolend && !found; i += !found) { const qo_poolend *e = &g_qo_poolend[i]; if (hi ? qo_poolend_over(e, lo, hi) : e->after <= done) { p = e->pool; found = 1; } }
+        pthread_mutex_unlock(&g_qo_mu);
+        if (!found) return;
+        mtl_pool_drop(&p);
+        pthread_mutex_lock(&g_qo_mu); g_qo_poolend[i] = g_qo_poolend[--g_qo_npoolend]; pthread_mutex_unlock(&g_qo_mu);   /* only the section's holder takes one out: i is still that entry */
+    }
+}
+static void qo_pool_end(const uint8_t *mem) {
+    mtl_pool_gone p; int later = 0; const int wait = !qo_replay_async() || !qo_poolend_on();
+    if (wait) replay_enter();
+    nvn_dirty_remove_range(mem);
+    const int had = mtl_pool_unpublish(mem, &p);
+    if (had && !wait) {
+        pthread_mutex_lock(&g_qo_mu);
+        if (qo_replayed_locked() < g_qo_seq) {
+            if (g_qo_npoolend == g_qo_cpoolend) { g_qo_cpoolend = g_qo_cpoolend ? 2 * g_qo_cpoolend : 64; g_qo_poolend = realloc(g_qo_poolend, sizeof *g_qo_poolend * g_qo_cpoolend); if (!g_qo_poolend) die("queued pool ends"); }
+            g_qo_poolend[g_qo_npoolend++] = (qo_poolend){g_qo_seq, p}; later = 1;
+        }
+        pthread_mutex_unlock(&g_qo_mu);
+    }
+    if (had && !later) { replay_enter(); mtl_pool_drop(&p); replay_leave(); }
+    if (wait) replay_leave();
+}
+static void qo_poolend_settle(const uint8_t *mem, size_t size) {
+    const uintptr_t lo = (uintptr_t)mem, hi = lo + size;
+    if (!g_qo_npoolend) return;
+    int over = 0;
+    pthread_mutex_lock(&g_qo_mu);
+    for (size_t i = 0; i < g_qo_npoolend && !over; i++) over = qo_poolend_over(&g_qo_poolend[i], lo, hi);
+    pthread_mutex_unlock(&g_qo_mu);
+    if (over) { replay_enter(); qo_poolend_run(lo, hi); replay_leave(); }
+}
+#endif
 static int qo_pending_locked(void) { return qo_pending(); }
 /* The queue-order thread: woken by a flush, a CPU signal, a sync wait or a present; otherwise every millisecond (events
    set by GPU completion, the safety valve). The replay section is released between items. */
@@ -652,7 +703,11 @@ static void *qo_worker(void *unused) {
         if (!pend) continue;
         for (;;) {
             if (g_qo_port) { atomic_store(&g_qo_busy_item, ++items); atomic_store(&g_qo_busy_since, now_ns()); }
-            replay_enter(); int r = qo_pump_n(1); if (g_qo_ntexrel) qo_texrel_sweep(); replay_leave();
+            replay_enter(); int r = qo_pump_n(1); if (g_qo_ntexrel) qo_texrel_sweep();
+#ifdef GAME_TOTK2
+            if (g_qo_npoolend) qo_poolend_run(0, 0);
+#endif
+            replay_leave();
             if (g_qo_port) atomic_store(&g_qo_busy_since, 0);
             if (!r) break;
         }

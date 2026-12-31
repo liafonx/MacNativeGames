@@ -1423,6 +1423,32 @@ static void wb_drop_range(uintptr_t lo, uintptr_t hi);
 static void wb_fly_drop_range(uintptr_t lo, uintptr_t hi);
 static void stor_sweep(uint64_t fence);
 static void pool_gone_note(uintptr_t lo, uintptr_t hi);   // for a crash report: defined with mng_crash_pool_at
+#ifdef GAME_TOTK2
+int mtl_pool_unpublish(const void *mem, mtl_pool_gone *g) {
+    pidx_ent ent;
+    g_reg_gen++;
+    pthread_mutex_lock(&g_mu);
+    const int had = pidx_remove(&g_pools, mem, &ent);
+    if (had) {
+        pidx_query_invalidate(&g_pool_queries); atomic_store_explicit(&g_pool_drop_gen, atomic_fetch_add_explicit(&g_pool_gen, 1, memory_order_release) + 1, memory_order_release);
+        g_pool_bytes -= ent.hi - ent.lo; pool_gone_note(ent.lo, ent.hi); pool_parts_drop(mem);
+        *g = (mtl_pool_gone){ent.lo, ent.hi, ent.buf, ent.res};
+    }
+    pthread_mutex_unlock(&g_mu);
+    return had;
+}
+void mtl_pool_drop(const mtl_pool_gone *g) {
+    pthread_mutex_lock(&g_mu);
+    __unsafe_unretained id<MTLBuffer> buf = (__bridge id<MTLBuffer>)g->buf;
+    if (g->res) { res_remove(buf); g_pool_res_n--; g_pool_res_bytes -= g->hi - g->lo; }
+    [g_keep removeObjectIdenticalTo:buf];
+    pthread_mutex_unlock(&g_mu);
+    const uint64_t saved_cut = t_retire_cut, cur_f = __atomic_load_n(&g_fence, __ATOMIC_ACQUIRE);   // as in mtl_pool_del below
+    t_retire_cut = (g_cb ? cur_f + 1 : cur_f) + 1;
+    stor_drop_range(g->lo, g->hi); wb_drop_range(g->lo, g->hi); wb_fly_drop_range(g->lo, g->hi);
+    t_retire_cut = saved_cut; retire_idle_kick();
+}
+#endif
 void mtl_pool_del(const void *mem) {
     g_reg_gen++;
     uintptr_t lo = 0, hi = 0;
