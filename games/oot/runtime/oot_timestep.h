@@ -11,15 +11,28 @@
    Page layout: pinned seconds (+0, zero = native measured duration), framework
    pointer (+8), logic-update count (+16), accumulated logic seconds (+24),
    latest input/logic ratios (+32/+36). The latter fields support live checks.
-   framestep <ms> pins seconds for diagnostics; framestep 0 restores real time. */
+   A frame that the display paced pins the time from picture to picture
+   (runtime_frame_turn_step). framestep <ms> pins seconds for diagnostics;
+   framestep 0 ends that. */
 #include "physics_steps.h"
 static _Atomic uint32_t *oot_step_pin;
+static _Atomic uint32_t oot_step_fixed;   /* framestep <ms>: its seconds, as the bits of a float; 0: none */
 void runtime_frame_step_pin(double ms) {
     if (!oot_step_pin) return;
     float seconds = (float)(ms / 1000.0); uint32_t bits;
     memcpy(&bits, &seconds, sizeof bits);
+    atomic_store(&oot_step_fixed, bits);
     atomic_store_explicit(oot_step_pin, bits, memory_order_relaxed);
     fprintf(stderr, "[oot] time step: %s (pin %.6f ms)\n", ms ? "diagnostic fixed duration" : "framework elapsed ticks", ms);
+}
+/* A frame whose start the display paced (nvn_pace_lead.h) moves the game by the time from picture to picture, not by its own
+   length: one that starts early to make up for a late frame is shorter. 0: the measured length. */
+void runtime_frame_turn_step(double seconds);
+void runtime_frame_turn_step(double seconds) {
+    if (!oot_step_pin) return;
+    const float s = (float)seconds; uint32_t bits = atomic_load(&oot_step_fixed);
+    if (!bits) memcpy(&bits, &s, sizeof bits);
+    atomic_store_explicit(oot_step_pin, bits, memory_order_relaxed);
 }
 static uint32_t oot_step_branch(uint64_t from, uint64_t to) {
     int64_t d = (int64_t)to - (int64_t)from;

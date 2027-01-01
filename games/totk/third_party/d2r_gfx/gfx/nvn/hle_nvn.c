@@ -27,9 +27,6 @@
 #include "nvn_hmap.h"
 #include "nvn_mtl.h"
 #include "nvn_pace.h"
-#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
-#include "nvn_pace_lead.h"
-#endif
 #include "nvn_diag_range.h"
 #include "../../host/front.h"
 #include "nvn_dirty.h"
@@ -4276,6 +4273,9 @@ static void sleep_until_ns(uint64_t dl);
 static uint64_t present_period(const win_t *o);
 static unsigned present_ticks(const win_t *o);
 extern void runtime_frame_step_update(uint64_t now_ns) __attribute__((weak_import));
+#if defined(PACE_LEAD) && defined(GAME_OOT)
+extern void runtime_frame_turn_step(double seconds) __attribute__((weak_import));   /* games/oot/runtime/oot_timestep.h */
+#endif
 extern void movie_host_tick(void) __attribute__((weak_import));   /* TOTK runtime/movie_host.c: pre-rendered cutscenes at their own frame rate */
 __attribute__((weak)) void dm_main_yield_stats(uint64_t *n, uint64_t *ns) { *n = 0; *ns = 0; }   // 宿主 hle_thread.c 提供真值；图形单测里为 0 | The host's hle_thread.c provides the ground truth; 0 in graphics unit tests
 __attribute__((weak)) uint32_t dm_guest_work_qos(unsigned *count) { if (count) *count = 0; return QOS_CLASS_UNSPECIFIED; }
@@ -4302,12 +4302,12 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
         rt_comp_tick(period);
         int link_paced = mtl_link_active() && !uncapped_now() && !mfx_own_clock();
         mtl_link_paced_ticks(link_paced ? present_ticks(o) : 0);   // the display link holds this frame's picture for its whole-refresh period when it spans two or more (#2389, nvn_mtl.m)
-#ifdef GAME_TOTK2
+#if defined(GAME_TOTK2) || defined(PACE_LEAD)
         const uint64_t pace0 = now_ns();
 #endif
         if (link_paced) { if (mtl_link_wait_tick(period ? 2 * period : 33333333ull, present_ticks(o))) o->follow = pace_follow_on(); else if (wait) sleep_until_ns(at); }   // DM_PRESENT_LINK：节拍完全跟显示节拍（跑得快就等下一拍，落后立刻走）；自己的 60 Hz 时钟只作等不到节拍时的兜底 | DM_PRESENT_LINK: pacing fully follows the display link (wait for the next display-link tick when running fast, go immediately when behind); our own 60 Hz clock is only the fallback when no display-link tick arrives
         else if (wait) sleep_until_ns(at);
-#ifdef GAME_TOTK2
+#if defined(GAME_TOTK2) || defined(PACE_LEAD)
         trow(g_frame, "@pace_ms", (now_ns() - pace0) / 1e6);   // the spare time of this frame: what it waited to keep the frame rate
 #endif
     } else {   // DM_DETCLOCK_PACE=1（画面闸门用）：客体时钟按帧走的同时，每帧墙钟不短于一个步长——帧数与游戏内时间确定，后台加载线程每帧至少有一个步长的墙钟可用； | DM_DETCLOCK_PACE=1 (used by the screenshot gate): while the guest clock advances per frame, each frame's wall clock is no shorter than one step -- frame count and in-game time are deterministic, and the background loading thread has at least one step of wall clock available per frame;
@@ -4861,7 +4861,7 @@ static void present_exec(win_t *o, int idx, double period, const int crop[4], ui
     { void mtl_shot_at_present(const tex_t *t, const int crop[4]); if (idx >= 0 && idx < o->ntex && idx < 4) mtl_shot_at_present(CTX(o->tex[idx]), crop); }
     if (idx >= 0 && idx < o->ntex && idx < 4) o->ticket[idx] = mtl_present(CTX(o->tex[idx]), period, (int *)crop);   // 只入队，立即返回 | enqueue only, return immediately
     if (frame) mtl_set_frame(frame);
-#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+#ifdef PACE_LEAD
     mtl_lead_ran();
 #endif
     gfx_leave();
@@ -4892,7 +4892,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     qtrace("present", q, idx, 0); win_t *o = (win_t *)w; o->presents++;
     if (runtime_frametrace_event) runtime_frametrace_event(9);
     totk_tl_frame(o->presents); totk_tl(TL_PRES_IN, (uint64_t)idx, 0);
-#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+#if defined(PACE_LEAD) && defined(GAME_OOT)
+    { static double last; const double turn = mtl_lead_turn(); if (runtime_frame_turn_step) runtime_frame_turn_step(nvn_lead_step(last, turn, mtl_link_hz())); last = turn; }   // the motion follows the pictures' turns on the display
+#elif defined(PACE_LEAD)
     { static nvn_lead_clock c; if (runtime_frame_step_update) runtime_frame_step_update(nvn_lead_clock_at(&c, now_ns(), mtl_lead_turn())); }   // the motion follows the pictures' turns on the display
 #else
     if (runtime_frame_step_update) runtime_frame_step_update(now_ns());
@@ -4929,7 +4931,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     present_cfg(o);
     uint64_t t0 = now_ns();
     PSTEP(PS_CFG);
-#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
+#ifdef PACE_LEAD
     mtl_lead_called();   // this frame's picture is under way (nvn_pace_lead.h)
 #endif
     if (async_replay()) {   // TOTK: the present (and the replay frame number below) run on the translation thread, after this frame's submits

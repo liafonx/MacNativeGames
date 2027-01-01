@@ -27497,12 +27497,19 @@ static void present_again(id<CAMetalDrawable> dr) {   // display-link thread, g_
     [q signalDrawable:dr]; [dr present];
     if (g_repeat_n == 1 || g_repeat_n % 1200 == 0) MLOG("[repeat] %llu pictures shown again; %llu refreshes of delay given back", (unsigned long long)g_repeat_n, (unsigned long long)g_give_back_n);
 }
-#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
-#define PACE_LEAD 1
-#include "nvn_pace_lead.h"
-/* TOTK_PACE_LEAD_MS (default 33; 0: a frame starts a whole frame period after the last one, as before): nvn_pace_lead.h.
-   The owner's plays of 29 and 30 December (10 hours, every late frame logged) replayed: 2,785 pictures stayed up too long at
-   the old pace, 1,810 with 25 ms, 1,220 with 33 and 807 with 41, for 8, 16 and 24 ms more between input and picture. */
+#ifdef PACE_LEAD
+/* TOTK_PACE_LEAD_MS (0: a frame starts a whole frame period after the last one, as before): nvn_pace_lead.h.
+   Tears of the Kingdom NS2, 33: the owner's plays of 29 and 30 December (10 hours, every late frame logged) replayed: 2,785
+   pictures stayed up too long at the old pace, 1,810 with 25 ms, 1,220 with 33 and 807 with 41, for 8, 16 and 24 ms more
+   between input and picture.
+   Ocarina of Time, 25: six recorded routes (M1 Pro, 30 pictures a second) replayed had 86 late pictures a minute at the old
+   pace, 46 with 16 ms, 37 with 25, 32 with 33 and 28 with 41. From the start of a frame to the screen it takes 100 ms with 25,
+   83 at the old pace. With macOS Game Mode the display asks for a picture two refreshes later: there 41 ms does the same. */
+#ifdef GAME_OOT
+enum { LEAD_DEFAULT_MS = 25 };
+#else
+enum { LEAD_DEFAULT_MS = 33 };
+#endif
 static uint64_t g_lead_called, g_lead_ran, g_lead_in;   // g_pq_mu: presents the game called; those that ran (their picture is queued or was left out); g_pq_in by then
 static uint64_t g_link_took;                            // g_pq_mu: the refresh that took the last game frame
 static double g_link_tts, g_lead_turn;                  // when the pictures of the last refresh go up (g_link_mu); the turn of the frame that started last (the game's presenting thread)
@@ -27516,7 +27523,7 @@ static uint64_t lead_before(uint64_t *took) {   // and the refresh that took the
 }
 static double lead_ms(void) {
     static double v = -1;
-    if (v < 0) { const char *e = getenv("TOTK_PACE_LEAD_MS"); v = e && *e ? fmax(0, atof(e)) : 33; MLOG("[pace] a frame starts up to %.0f ms and its own time before its picture's turn (TOTK_PACE_LEAD_MS)", v); }
+    if (v < 0) { const char *e = getenv("TOTK_PACE_LEAD_MS"); v = e && *e ? fmax(0, atof(e)) : LEAD_DEFAULT_MS; MLOG("[pace] a frame starts up to %.0f ms and its own time before its picture's turn (TOTK_PACE_LEAD_MS)", v); }
     return v;
 }
 static unsigned lead_ticks(unsigned step) { return mfx_enabled() ? 0 : nvn_lead_ticks(lead_ms(), mtl_link_hz(), step); }
@@ -28128,7 +28135,7 @@ int mtl_link_wait_tick(uint64_t timeout_ns, unsigned frame_ticks) {
        advances game time by exactly that interval, so presenting faster would speed the game up. */
     const uint64_t step = (uint64_t)(g_dm_present_link == 2 ? 2 : 1) * (frame_ticks ? frame_ticks : 1);   // 一帧占几拍：游戏出图间隔 × 每个 60 Hz 节拍对应的节拍数（120 Hz 节拍为 2） | Ticks per frame: the game's present interval times display-link ticks per 60 Hz tick (2 at 120 Hz)
 #ifdef PACE_LEAD
-    const unsigned lead = lead_ticks((unsigned)step);
+    const unsigned lead = atomic_load(&g_present_hold) ? 0 : lead_ticks((unsigned)step);   // a picture that is held back has no turn: its frame starts by the last start and takes its measured length
 #endif
     pthread_mutex_lock(&g_link_mu);
 #ifdef PACE_LEAD

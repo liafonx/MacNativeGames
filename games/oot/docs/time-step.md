@@ -13,8 +13,18 @@ producers. The native VFR update at `main+0x3b4e300` still applies the game's
 pause, time-scale and domain settings. SDK clocks, GPU timestamps, frame
 pacing, resolution and rendering work are unchanged. No rolling estimate
 of FPS or global clock multiplier is used. A zero initial duration retains
-the original division. Very long frame durations are not artificially
-clamped; loading, pause transitions and long hitches need separate coverage.
+the original division. A longer frame counts as 1/30 s, the game's own slowest
+step: a loading hitch of 2.3 s taken as one step overran Havok's memory limit.
+`OOT_REALTIME_MAX_MS=<ms>` changes the limit.
+
+A frame that the display paced (`nvn_pace_lead.h`) gets the time between the
+turns of its picture and the one before it, a whole number of refreshes, in
+place of its own length. A frame that starts early to make up for a late one is
+shorter than its picture stays up. A turn is where the display is due to show
+the picture when the frame starts. A picture that then misses its turn moves
+the turns of the later ones. The limit of 1/30 s holds for this step too. The
+host writes it into the pin of the data page at each present, and 0 (the
+measured length) for a frame that the display did not pace.
 
 The patch checks the complete instruction contexts and text layout before
 writing. It rejects occupied veneer/data space. It is excluded from iOS

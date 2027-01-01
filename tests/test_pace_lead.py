@@ -1,4 +1,4 @@
-"""Tears of the Kingdom NS2: a frame starts when its picture's turn on the display is near, so the game catches up after a late frame."""
+"""Tears of the Kingdom NS2 and Ocarina of Time: a frame starts when its picture's turn on the display is near, so the game catches up after a late frame."""
 import subprocess
 import tempfile
 import unittest
@@ -6,6 +6,27 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 NVN = ROOT / 'games/totk/third_party/d2r_gfx/gfx/nvn'
+
+
+STEP_PROBE = r"""
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+%s
+static _Atomic uint32_t pin;
+static float now(void) { const uint32_t b = pin; float f; memcpy(&f, &b, sizeof f); return f; }
+int main(void) {
+    runtime_frame_turn_step(4 / 120.); runtime_frame_step_pin(10);   /* before the game's page is there: nothing */
+    oot_step_pin = &pin;
+    runtime_frame_turn_step(4 / 120.); if (now() != (float)(4 / 120.)) return 1;
+    runtime_frame_step_pin(10); if (now() != 0.01f) return 2;
+    pin = 0;                                                         /* a present that had read the old state writes last */
+    runtime_frame_turn_step(4 / 120.); if (now() != 0.01f) return 3; /* framestep <ms> stays in force */
+    runtime_frame_step_pin(0); runtime_frame_turn_step(5 / 120.); if (now() != (float)(5 / 120.)) return 4;
+    runtime_frame_turn_step(0); return now() != 0 ? 5 : 0;           /* no turn: the measured length */
+}
+"""
 
 
 class PaceLead(unittest.TestCase):
@@ -19,18 +40,32 @@ class PaceLead(unittest.TestCase):
 
     def test_wiring(self):
         mtl, hle = (NVN / 'nvn_mtl.m').read_text(), (NVN / 'hle_nvn.c').read_text()
-        self.assertIn('#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE\n#define PACE_LEAD 1', mtl, 'the other games keep their pace')
+        self.assertIn('#if (defined(GAME_TOTK2) || defined(GAME_OOT)) && !TARGET_OS_IPHONE\n#define PACE_LEAD 1', (NVN / 'nvn_obj.h').read_text(), 'the other games keep their pace')
         wait = mtl[mtl.index('int mtl_link_wait_tick('):]
         wait = wait[:wait.index('\n}\n')]
         self.assertIn('nvn_lead_due(g_link_tick_n, took, before, (unsigned)step, lead)', wait)
         self.assertIn('return mfx_enabled() ? 0 : nvn_lead_ticks(', mtl, 'interpolated pictures keep their own pace')
         self.assertIn('mtl_link_paced_ticks(0);', wait, 'a frame that starts while the display link is silent does not queue behind the older ones')
+        self.assertIn('lead = atomic_load(&g_present_hold) ? 0 : lead_ticks((unsigned)step);', wait, 'pictures that are held back have no turn: the game would run without a pace')
         self.assertIn('before = nvn_lead_before(g_lead_called, g_lead_ran, g_lead_in, g_pq_read); *took = g_link_took;', mtl, 'one look at the display and the queue')
         # every present the game calls is counted once more when its picture is queued or left out, or `before` would drift
         self.assertEqual(hle.count('mtl_lead_called();'), 1)
         self.assertEqual(hle.count('mtl_lead_ran();'), 1)
         run = hle[hle.index('static void present_exec(win_t *o, int idx, double period, const int crop[4], uint64_t frame) {'):]
         self.assertIn('mtl_lead_ran();', run[:run.index('\n}\n')])
+
+    def test_the_step_of_ocarina_of_time(self):
+        """A frame that starts early to make up for a late one is short, but the game moves on by the time from picture to picture."""
+        present = (NVN / 'hle_nvn.c').read_text()
+        present = present[present.index('NVN(nvnQueuePresentTexture, void,'):]
+        self.assertIn('runtime_frame_turn_step(nvn_lead_step(last, turn, mtl_link_hz())); last = turn;', present[:present.index('\n}\n')])
+        step = (ROOT / 'games/oot/runtime/oot_timestep.h').read_text()
+        step = step[step.index('static _Atomic uint32_t *oot_step_pin;'):step.index('static uint32_t oot_step_branch(')]
+        with tempfile.TemporaryDirectory() as tmp:
+            src, exe = Path(tmp) / 'step.c', Path(tmp) / 'step'
+            src.write_text(STEP_PROBE.replace('%s', step, 1))
+            subprocess.run(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Wno-missing-prototypes', str(src), '-o', str(exe)], check=True)
+            self.assertEqual(subprocess.run([str(exe)], capture_output=True).returncode, 0)
 
     def test_a_late_picture_is_waited_for(self):
         mtl = (NVN / 'nvn_mtl.m').read_text()

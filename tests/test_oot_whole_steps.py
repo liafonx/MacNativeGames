@@ -68,6 +68,10 @@ int main(void) {
         CHECK(fabs(sum - real) < 0.3, "16, 1 and 33 ms in turn: %.3f steps in %.3f sixtieths", sum, real);
         const float pin = 0.75f / 60; memcpy(step_state, &pin, 4);
         CHECK(fabsf(step(logic, 16.6, 60) - 0.75f) < 1e-5f, "a pinned step stays what it was pinned to");
+        for (int hz = 60; hz <= 240; hz += 60) for (int k = 1; k <= hz / 30; k++) {   /* a frame the display paced: k refreshes, whatever its own length (oot_timestep.h runtime_frame_turn_step) */
+            const float turn = (float)(k / (double)hz); memcpy(step_state, &turn, 4);
+            CHECK(step(logic, 25, 60) == k * 60.0f / hz && step(logic, 41.7, 60) == k * 60.0f / hz, "%d refreshes at %d Hz: a step of %.7f", k, hz, step(logic, 25, 60));
+        }
         memset(step_state, 0, 4);
     }
     if (!bad) puts("ok");
