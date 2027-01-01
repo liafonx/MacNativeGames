@@ -4302,12 +4302,12 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
         rt_comp_tick(period);
         int link_paced = mtl_link_active() && !uncapped_now() && !mfx_own_clock();
         mtl_link_paced_ticks(link_paced ? present_ticks(o) : 0);   // the display link holds this frame's picture for its whole-refresh period when it spans two or more (#2389, nvn_mtl.m)
-#ifdef PACE_LEAD
+#if defined(GAME_TOTK2) || defined(PACE_LEAD)
         const uint64_t pace0 = now_ns();
 #endif
         if (link_paced) { if (mtl_link_wait_tick(period ? 2 * period : 33333333ull, present_ticks(o))) o->follow = pace_follow_on(); else if (wait) sleep_until_ns(at); }   // DM_PRESENT_LINK：节拍完全跟显示节拍（跑得快就等下一拍，落后立刻走）；自己的 60 Hz 时钟只作等不到节拍时的兜底 | DM_PRESENT_LINK: pacing fully follows the display link (wait for the next display-link tick when running fast, go immediately when behind); our own 60 Hz clock is only the fallback when no display-link tick arrives
         else if (wait) sleep_until_ns(at);
-#ifdef PACE_LEAD
+#if defined(GAME_TOTK2) || defined(PACE_LEAD)
         trow(g_frame, "@pace_ms", (now_ns() - pace0) / 1e6);   // the spare time of this frame: what it waited to keep the frame rate
 #endif
     } else {   // DM_DETCLOCK_PACE=1（画面闸门用）：客体时钟按帧走的同时，每帧墙钟不短于一个步长——帧数与游戏内时间确定，后台加载线程每帧至少有一个步长的墙钟可用； | DM_DETCLOCK_PACE=1 (used by the screenshot gate): while the guest clock advances per frame, each frame's wall clock is no shorter than one step -- frame count and in-game time are deterministic, and the background loading thread has at least one step of wall clock available per frame;

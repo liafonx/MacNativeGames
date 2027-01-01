@@ -28135,7 +28135,7 @@ int mtl_link_wait_tick(uint64_t timeout_ns, unsigned frame_ticks) {
        advances game time by exactly that interval, so presenting faster would speed the game up. */
     const uint64_t step = (uint64_t)(g_dm_present_link == 2 ? 2 : 1) * (frame_ticks ? frame_ticks : 1);   // 一帧占几拍：游戏出图间隔 × 每个 60 Hz 节拍对应的节拍数（120 Hz 节拍为 2） | Ticks per frame: the game's present interval times display-link ticks per 60 Hz tick (2 at 120 Hz)
 #ifdef PACE_LEAD
-    const unsigned lead = lead_ticks((unsigned)step);
+    const unsigned lead = atomic_load(&g_present_hold) ? 0 : lead_ticks((unsigned)step);   // a picture that is held back has no turn: its frame starts by the last start and takes its measured length
 #endif
     pthread_mutex_lock(&g_link_mu);
 #ifdef PACE_LEAD

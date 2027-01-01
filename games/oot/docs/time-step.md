@@ -19,9 +19,11 @@ clamped; loading, pause transitions and long hitches need separate coverage.
 A frame that the display paced (`nvn_pace_lead.h`) gets the time between the
 turns of its picture and the one before it, a whole number of refreshes, in
 place of its own length. A frame that starts early to make up for a late one is
-shorter than its picture stays up. The host writes that time into the pin of
-the data page at each present, and 0 (the measured length) for a frame that the
-display did not pace.
+shorter than its picture stays up. A turn is where the display is due to show
+the picture when the frame starts. A picture that then misses its turn moves
+the turns of the later ones. The step has the same limit as a measured one
+(1/30 s). The host writes it into the pin of the data page at each present, and
+0 (the measured length) for a frame that the display did not pace.
 
 The patch checks the complete instruction contexts and text layout before
 writing. It rejects occupied veneer/data space. It is excluded from iOS
