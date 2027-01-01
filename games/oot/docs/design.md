@@ -22,8 +22,8 @@ runs.
 | Pipelines made ahead | `p` rows of `assets/shader_list.tsv`, `N/nvn_warm_resident.h` | an app without `build/pso_play.tsv` | The start makes the pipelines that most places draw, so a new place makes few in play. |
 | Memory | `N/nvn_pool_parts.inc`, `runtime/oot_texture_heap.h` | `OOT_POOL_PARTS=0`, `OOT_TEXTURE_HEAP=0` | Only the used parts of a large pool stay in GPU memory. The game compacts its texture heap only when the largest hole is small. |
 | 3D size by GPU time | `runtime/oot_drs.h`, `N/oot_full_target.h` | `OOT_DRS_MIN=100`, `flag oot_scale 10000` | The 3D goes from 100 to 80 percent per axis in steps of 5 while a frame does not fit. Menus and the picture keep their size. Each size has a MetalFX scaler of its own (`mfxup_build_ahead`): the 3D keeps 100 percent until all are built. |
-| Start of a frame | `N/nvn_pace_lead.h`, `N/nvn_mtl.m` (`mtl_link_wait_tick`) | `TOTK_PACE_LEAD_MS=0` | A frame starts when the turn of its picture on the display is its own period and 41 ms away, not by the start of the frame before it. After a late frame the next ones start early until a picture is in hand again. At a 30 fps lock on a 120 Hz display with Game Mode the turn is 100 ms after the start (M1 Pro). The game's step is the time between the turns of two pictures ([time-step.md](time-step.md)). |
-| Queue for the copy to the screen | `N/nvn_mtl.m` (`PRESENT_QUEUE`) | `TOTK_PRESENT_QUEUE=0` | macOS Game Mode asks for a picture 25 ms before it goes up, and the copy must end 17 ms before. On a Metal queue of its own the copy does not wait behind the next frame's work. |
+| Start of a frame | `N/nvn_pace_lead.h`, `N/nvn_mtl.m` (`mtl_link_wait_tick`) | `TOTK_PACE_LEAD_MS=0` | A frame starts when the turn of its picture on the display is its own period and 25 ms away, not by the start of the frame before it. After a late frame the next ones start early until a picture is in hand again. At a 30 fps lock on a 120 Hz display the turn is 100 ms after the start (M1 Pro). The game's step is the time between the turns of two pictures ([time-step.md](time-step.md)). |
+| Queue for the copy to the screen | `N/nvn_mtl.m` (`PRESENT_QUEUE`) | `TOTK_PRESENT_QUEUE=0` | The copy must end 17 ms before the picture goes up. On a Metal queue of its own it does not wait behind the next frame's work. |
 
 ## Rules that a change must keep
 
@@ -42,8 +42,10 @@ runs.
 - Write ranges: a proof may be too wide, never too narrow. After a change in `RawWriteProof.cs` run `tests/raw_write_proof.py`, then a route
   with `OOT_RAW_WRITE_DOMAIN_CHECK=1`: the GPU checks each write against the proof in use.
 - Copy to the screen: a frame lock leaves no ring of pictures, so the copy reads the game's window image. The game gets that image back only when
-  the copy has ended. Game Mode (`LSSupportsGameMode` in `build.py`) leaves the copy 17 ms less time. Without the copy's own queue and the
-  lead of 41 ms it shows more late pictures than no Game Mode.
+  the copy has ended.
+- Game Mode (`LSSupportsGameMode` in `build.py`) stays off. With it the display asks for a picture 25 ms before it goes up, without it
+  42 ms. That leaves the copy 8 ms, and in a heavy place the copy takes up to 19 ms. On an M1 Pro, over a route of 170 s, 3 to 61 pictures
+  a minute were late in play with it (seven runs), 9 to 16 without it (six runs).
 - Libraries: a change in `shader_opt/` rewrites all texts at the next build. The pipeline archive takes a pipeline only with
   the library it was made from.
 

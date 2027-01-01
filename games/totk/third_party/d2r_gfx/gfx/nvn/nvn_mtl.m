@@ -27502,11 +27502,11 @@ static void present_again(id<CAMetalDrawable> dr) {   // display-link thread, g_
    Tears of the Kingdom NS2, 33: the owner's plays of 29 and 30 December (10 hours, every late frame logged) replayed: 2,785
    pictures stayed up too long at the old pace, 1,810 with 25 ms, 1,220 with 33 and 807 with 41, for 8, 16 and 24 ms more
    between input and picture.
-   Ocarina of Time, 41, at 30 pictures a second with macOS Game Mode: six recorded routes replayed had 132 late pictures a minute
-   at the old pace, 59 with 25 ms, 48 with 33, 41 with 41 and 36 with 50. From the start of a frame to the screen it takes 100 ms
-   then, 68 at the old pace. Without Game Mode macOS asks for a picture two refreshes earlier: there 25 ms does the same. */
+   Ocarina of Time, 25: six recorded routes (M1 Pro, 30 pictures a second) replayed had 86 late pictures a minute at the old
+   pace, 46 with 16 ms, 37 with 25, 32 with 33 and 28 with 41. From the start of a frame to the screen it takes 100 ms with 25,
+   83 at the old pace. With macOS Game Mode the display asks for a picture two refreshes later: there 41 ms does the same. */
 #ifdef GAME_OOT
-enum { LEAD_DEFAULT_MS = 41 };
+enum { LEAD_DEFAULT_MS = 25 };
 #else
 enum { LEAD_DEFAULT_MS = 33 };
 #endif
