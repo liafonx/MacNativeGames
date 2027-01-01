@@ -16,6 +16,13 @@ of FPS or global clock multiplier is used. A zero initial duration retains
 the original division. Very long frame durations are not artificially
 clamped; loading, pause transitions and long hitches need separate coverage.
 
+A frame that the display paced (`nvn_pace_lead.h`) gets the time between the
+turns of its picture and the one before it, a whole number of refreshes, in
+place of its own length. A frame that starts early to make up for a late one is
+shorter than its picture stays up. The host writes that time into the pin of
+the data page at each present, and 0 (the measured length) for a frame that the
+display did not pace.
+
 The patch checks the complete instruction contexts and text layout before
 writing. It rejects occupied veneer/data space. It is excluded from iOS
 runtime and `TOTK_EXPORT_IOS`. Other NS2 titles retain their original path.

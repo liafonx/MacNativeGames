@@ -11,7 +11,9 @@
    Page layout: pinned seconds (+0, zero = native measured duration), framework
    pointer (+8), logic-update count (+16), accumulated logic seconds (+24),
    latest input/logic ratios (+32/+36). The latter fields support live checks.
-   framestep <ms> pins seconds for diagnostics; framestep 0 restores real time. */
+   A frame that the display paced pins the time from picture to picture
+   (runtime_frame_turn_step). framestep <ms> pins seconds for diagnostics;
+   framestep 0 ends that. */
 #include "physics_steps.h"
 static _Atomic uint32_t *oot_step_pin;
 static _Atomic int oot_step_fixed;   /* framestep <ms> is in force */
