@@ -14,12 +14,23 @@
    framestep <ms> pins seconds for diagnostics; framestep 0 restores real time. */
 #include "physics_steps.h"
 static _Atomic uint32_t *oot_step_pin;
+static _Atomic int oot_step_fixed;   /* framestep <ms> is in force */
 void runtime_frame_step_pin(double ms) {
     if (!oot_step_pin) return;
+    atomic_store(&oot_step_fixed, ms != 0);
     float seconds = (float)(ms / 1000.0); uint32_t bits;
     memcpy(&bits, &seconds, sizeof bits);
     atomic_store_explicit(oot_step_pin, bits, memory_order_relaxed);
     fprintf(stderr, "[oot] time step: %s (pin %.6f ms)\n", ms ? "diagnostic fixed duration" : "framework elapsed ticks", ms);
+}
+/* A frame whose start the display paced (nvn_pace_lead.h) moves the game by the time from picture to picture, not by its own
+   length: one that starts early to make up for a late frame is shorter. 0: the measured length. */
+void runtime_frame_turn_step(double seconds);
+void runtime_frame_turn_step(double seconds) {
+    if (!oot_step_pin || atomic_load(&oot_step_fixed)) return;
+    const float s = (float)seconds; uint32_t bits;
+    memcpy(&bits, &s, sizeof bits);
+    atomic_store_explicit(oot_step_pin, bits, memory_order_relaxed);
 }
 static uint32_t oot_step_branch(uint64_t from, uint64_t to) {
     int64_t d = (int64_t)to - (int64_t)from;

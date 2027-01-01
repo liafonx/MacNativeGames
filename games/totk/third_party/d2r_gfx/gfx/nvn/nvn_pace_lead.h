@@ -3,7 +3,7 @@
 #include <math.h>
 #include <stdint.h>
 
-/* When a game held to a frame rate may start its next frame (Tears of the Kingdom NS2, nvn_mtl.m mtl_link_wait_tick).
+/* When a game held to a frame rate may start its next frame (nvn_mtl.m mtl_link_wait_tick).
 
    The display shows a picture for `step` refreshes. A frame used to start at least that long after the one before it, so a
    late frame moved every later one back: the pictures waiting for the display, which a late frame uses up, never came
@@ -33,6 +33,13 @@ static inline uint64_t nvn_lead_before(uint64_t called, uint64_t ran, uint64_t i
 /* The picture a refresh takes: the oldest, so that none is left out. With more waiting than a lead can make (the game was
    paced another way until now): the newest, as without a lead. */
 static inline uint64_t nvn_lead_ticket(uint64_t read, uint64_t in) { return in - read > NVN_LEAD_QUEUE + 1 ? in : read + 1; }
+
+/* The game's time step for a game that takes one a frame: from the last picture's turn to this one's, in whole refreshes. A frame
+   that starts early to make up for a late one is shorter than its picture stays up. In seconds; 0: one of the two had no turn. */
+static inline double nvn_lead_step(double last, double turn, int hz) {
+    const double n = last > 0 && turn > 0 && hz > 0 ? floor((turn - last) * hz + 0.5) : 0;
+    return n > 0 ? n / hz : 0;
+}
 
 /* The display link's callback found no picture: whether one is due at the target tts, so that it is worth a wait (nvn_mtl.m late_take).
    shown: the target of the last picture; ticks: the refreshes it stays up. A game that has brought none for a while (a load, a

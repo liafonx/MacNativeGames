@@ -672,8 +672,10 @@ int mtl_warm_wait(int timeout_ms);
 int mtl_link_active(void);
 /* frame_ticks: 60 Hz ticks one game frame occupies (the game's present interval; 1 in display mode). */
 int mtl_link_wait_tick(uint64_t timeout_ns, unsigned frame_ticks);
-#ifdef GAME_TOTK2
-void mtl_lead_called(void); void mtl_lead_ran(void); double mtl_lead_turn(void);   // Tears of the Kingdom NS2 on the Mac (nvn_pace_lead.h): a present was called; its picture is queued, or was left out; when the picture of the frame that started last has its turn (0: not known)
+#if (defined(GAME_TOTK2) || defined(GAME_OOT)) && !TARGET_OS_IPHONE
+#define PACE_LEAD 1   // Tears of the Kingdom NS2 and Ocarina of Time on the Mac: a frame starts by the turn of its picture on the display
+#include "nvn_pace_lead.h"
+void mtl_lead_called(void); void mtl_lead_ran(void); double mtl_lead_turn(void);   // a present was called; its picture is queued, or was left out; when the picture of the frame that started last has its turn (0: not known)
 #endif
 double mtl_presented_time(uint64_t n);
 int mtl_present_diag(uint64_t n, double *t_in, double *tick, double *target, double *blit_end, int *merged);   // the display link's pacing of present n (DM_NVN_TSV @pq_*)

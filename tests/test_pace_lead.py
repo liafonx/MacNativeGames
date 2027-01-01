@@ -1,4 +1,4 @@
-"""Tears of the Kingdom NS2: a frame starts when its picture's turn on the display is near, so the game catches up after a late frame."""
+"""Tears of the Kingdom NS2 and Ocarina of Time: a frame starts when its picture's turn on the display is near, so the game catches up after a late frame."""
 import subprocess
 import tempfile
 import unittest
@@ -19,7 +19,7 @@ class PaceLead(unittest.TestCase):
 
     def test_wiring(self):
         mtl, hle = (NVN / 'nvn_mtl.m').read_text(), (NVN / 'hle_nvn.c').read_text()
-        self.assertIn('#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE\n#define PACE_LEAD 1', mtl, 'the other games keep their pace')
+        self.assertIn('#if (defined(GAME_TOTK2) || defined(GAME_OOT)) && !TARGET_OS_IPHONE\n#define PACE_LEAD 1', (NVN / 'nvn_obj.h').read_text(), 'the other games keep their pace')
         wait = mtl[mtl.index('int mtl_link_wait_tick('):]
         wait = wait[:wait.index('\n}\n')]
         self.assertIn('nvn_lead_due(g_link_tick_n, took, before, (unsigned)step, lead)', wait)
@@ -31,6 +31,17 @@ class PaceLead(unittest.TestCase):
         self.assertEqual(hle.count('mtl_lead_ran();'), 1)
         run = hle[hle.index('static void present_exec(win_t *o, int idx, double period, const int crop[4], uint64_t frame) {'):]
         self.assertIn('mtl_lead_ran();', run[:run.index('\n}\n')])
+
+    def test_the_step_of_ocarina_of_time(self):
+        """A frame that starts early to make up for a late one is short, but the game moves on by the time from picture to picture."""
+        present = (NVN / 'hle_nvn.c').read_text()
+        present = present[present.index('NVN(nvnQueuePresentTexture, void,'):]
+        self.assertIn('runtime_frame_turn_step(nvn_lead_step(last, turn, mtl_link_hz())); last = turn;', present[:present.index('\n}\n')])
+        step = (ROOT / 'games/oot/runtime/oot_timestep.h').read_text()
+        turn = step[step.index('void runtime_frame_turn_step(double seconds) {'):]
+        turn = turn[:turn.index('\n}\n')]
+        self.assertIn('atomic_load(&oot_step_fixed)) return;', turn, 'framestep <ms> stays in force')
+        self.assertIn('atomic_store_explicit(oot_step_pin, bits, memory_order_relaxed);', turn)
 
     def test_a_late_picture_is_waited_for(self):
         mtl = (NVN / 'nvn_mtl.m').read_text()

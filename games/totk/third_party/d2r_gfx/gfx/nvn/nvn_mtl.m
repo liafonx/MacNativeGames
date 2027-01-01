@@ -27497,12 +27497,17 @@ static void present_again(id<CAMetalDrawable> dr) {   // display-link thread, g_
     [q signalDrawable:dr]; [dr present];
     if (g_repeat_n == 1 || g_repeat_n % 1200 == 0) MLOG("[repeat] %llu pictures shown again; %llu refreshes of delay given back", (unsigned long long)g_repeat_n, (unsigned long long)g_give_back_n);
 }
-#if defined(GAME_TOTK2) && !TARGET_OS_IPHONE
-#define PACE_LEAD 1
-#include "nvn_pace_lead.h"
-/* TOTK_PACE_LEAD_MS (default 33; 0: a frame starts a whole frame period after the last one, as before): nvn_pace_lead.h.
-   The owner's plays of 29 and 30 December (10 hours, every late frame logged) replayed: 2,785 pictures stayed up too long at
-   the old pace, 1,810 with 25 ms, 1,220 with 33 and 807 with 41, for 8, 16 and 24 ms more between input and picture. */
+#ifdef PACE_LEAD
+/* TOTK_PACE_LEAD_MS (0: a frame starts a whole frame period after the last one, as before): nvn_pace_lead.h.
+   Tears of the Kingdom NS2, 33: the owner's plays of 29 and 30 December (10 hours, every late frame logged) replayed: 2,785
+   pictures stayed up too long at the old pace, 1,810 with 25 ms, 1,220 with 33 and 807 with 41, for 8, 16 and 24 ms more
+   between input and picture.
+   Ocarina of Time, 8. */
+#ifdef GAME_OOT
+enum { LEAD_DEFAULT_MS = 8 };
+#else
+enum { LEAD_DEFAULT_MS = 33 };
+#endif
 static uint64_t g_lead_called, g_lead_ran, g_lead_in;   // g_pq_mu: presents the game called; those that ran (their picture is queued or was left out); g_pq_in by then
 static uint64_t g_link_took;                            // g_pq_mu: the refresh that took the last game frame
 static double g_link_tts, g_lead_turn;                  // when the pictures of the last refresh go up (g_link_mu); the turn of the frame that started last (the game's presenting thread)
@@ -27516,7 +27521,7 @@ static uint64_t lead_before(uint64_t *took) {   // and the refresh that took the
 }
 static double lead_ms(void) {
     static double v = -1;
-    if (v < 0) { const char *e = getenv("TOTK_PACE_LEAD_MS"); v = e && *e ? fmax(0, atof(e)) : 33; MLOG("[pace] a frame starts up to %.0f ms and its own time before its picture's turn (TOTK_PACE_LEAD_MS)", v); }
+    if (v < 0) { const char *e = getenv("TOTK_PACE_LEAD_MS"); v = e && *e ? fmax(0, atof(e)) : LEAD_DEFAULT_MS; MLOG("[pace] a frame starts up to %.0f ms and its own time before its picture's turn (TOTK_PACE_LEAD_MS)", v); }
     return v;
 }
 static unsigned lead_ticks(unsigned step) { return mfx_enabled() ? 0 : nvn_lead_ticks(lead_ms(), mtl_link_hz(), step); }
