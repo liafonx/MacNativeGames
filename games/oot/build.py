@@ -706,9 +706,11 @@ def package_app(work,tree,out,game_data_mode='app',game_data_folder=None,shared=
     # builds it from its pinned source), so the App carries no dylib for it, only its license.
     clone_file(GAME/'third_party/dav1d-COPYING',res/'licenses/dav1d-COPYING')
     # Game Mode: macOS keeps other programs away from the game's threads. With it the display asks for a picture 25 ms before the
-    # picture goes up, without it 42 ms, so the copy into the drawable has a Metal queue of its own (nvn_mtl.m PRESENT_QUEUE).
-    # M1 Pro, 3456x1944, 30 fps lock, 2026-12-31: 50 late pictures a minute, 135 without Game Mode. On an M4 Max (60 fps lock,
-    # 2K, 2026-12-27) it put the GPU in a slow state about half a minute into play; the M1 Pro's GPU time is the same either way.
+    # picture goes up, without it 42 ms. So the copy into the drawable has a Metal queue of its own (nvn_mtl.m PRESENT_QUEUE), and
+    # a frame starts up to 41 ms ahead (LEAD_DEFAULT_MS); without Game Mode 25 ms are enough.
+    # M1 Pro, 3456x1944, 30 fps lock: beside programs that use two cores 82 late pictures a minute, 135 without Game Mode; on a
+    # quiet Mac both are the same. On an M4 Max (60 fps lock, 2K, 2026-12-27) it put the GPU in a slow state about half a minute
+    # into play; the M1 Pro's GPU time is the same either way.
     info=dict(CFBundleDevelopmentRegion='en',CFBundleExecutable='OcarinaOfTime',CFBundleIdentifier='org.macnativegames.oot',CFBundleName='Ocarina of Time',CFBundleDisplayName='Ocarina of Time',CFBundlePackageType='APPL',CFBundleShortVersionString='131072',CFBundleVersion='131072',LSMinimumSystemVersion='26.0',NSHighResolutionCapable=True,LSSupportsGameMode=True,GCSupportsControllerUserInteraction=True,CFBundleLocalizations=list(APP_LOCALIZATIONS))
     icon=tree/'build/AppIcon.icns'   # the game's icon (assets/app-icon-original.json, made by build), as build_app.py puts it in the app
     if icon.is_file():clone_file(icon,res/'AppIcon.icns');info['CFBundleIconFile']='AppIcon'
